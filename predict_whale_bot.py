@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """
-Predict.fun 大额成交 / 大额盘口 Telegram 监控机器人。
+Predict.fun 大额成交 Telegram 监控机器人。
 
 Railway 部署：
   startCommand = "python -u predict_whale_bot.py"
 
-推荐先用 MODE=matches，只监控真实成交大单。
+轮询 /v1/orders/matches，成交额超过阈值就推到主告警频道 + 各私聊订阅者。
 """
 
 from __future__ import annotations
 
 import asyncio
+import bisect
+import dataclasses
+import functools
 import hashlib
 import html
 import json
@@ -25,7 +28,8 @@ from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
-from typing import Any, Dict, List, Optional, Tuple
+from itertools import chain
+from typing import Any, Awaitable, Callable, Deque, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
@@ -151,10 +155,9 @@ class Config:
             # 仍能覆盖突发；真追不上时 hit_max 会有 warning。
             matches_page_size=int(os.getenv("MATCHES_PAGE_SIZE", "30")),
             matches_max_pages=int(os.getenv("MATCHES_MAX_PAGES", "5")),
-            # 默认开：seen 持久化后，重启不会重复推送，所以 startup 告警是安全的。
-            # 真正的"首次空 seen"会有特殊路径，不会刷屏。
-            # 默认 false：刚启动只 seed 不补推历史。用户体验：bot 一打开就只
-            # 推"打开之后"的真实新单，不会一上来就刷一屏旧单。
+            # 只影响"首次部署 / seen 文件丢失"这一种启动：默认 false = 只 seed 不补推
+            # 历史，bot 一打开只推"打开之后"的真实新单，不会一上来就刷一屏旧单。
+            # 有 seen 文件的重启续跑不看这个开关，停机期间的新单照常补推。
             alert_on_startup=env_bool("ALERT_ON_STARTUP", False),
             max_seen_ids=int(os.getenv("MAX_SEEN_IDS", "10000")),
             # 默认指向 /data，配合 Railway Volume 才能真正跨重启持久化。
@@ -226,14 +229,20 @@ class RuntimeState:
     main_chat_id: str = ""
     # 私聊订阅者：chat_id → {"threshold_usdt": str, "lang": "zh"|"en", "created_at", "last_seen"}
     # 每个私聊用户保存自己的阈值/语言，告警时按各自门槛分发。持久化在 runtime_state.json。
+    # 另有可选的 "unreachable": True —— Telegram 明确回了 403（用户拉黑 bot / 注销 /
+    # bot 被踢出群）时打上，fanout 跳过；对方再发任何命令 / 点任何按钮时自动清掉。
     subscribers: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     # 地址 → 用户起的别名。匹配 signer 后在告警里显示成 "<别名> · 0xabc…123"。
     # 持久化在 runtime_state.json。Key 全部小写。
     address_labels: Dict[str, str] = field(default_factory=dict)
-    # 内存里维护"本会话每个钱包大单计数"。重启清零（不持久化），FIFO 限 5000。
-    cumulative_trades: "OrderedDict[str, int]" = field(default_factory=OrderedDict)
-    # 滚动窗口：最近被告警过的成交，用于摘要聚合。重启清零（短窗口数据，不需持久化）。
-    recent_matches: List[Dict[str, Any]] = field(default_factory=list)
+    # 滚动窗口：最近进入分发的成交（≥ 所有 chat 里最低的那个门槛），给摘要和卡片上的
+    # "近 1H 次数"用。读的时候再按各 chat 自己的门槛过滤，所以分两档存：
+    #   recent_matches — 入库时 ≥ 主频道阈值的大单（主频道摘要的数据源，保 1 天）
+    #   recent_minor   — 低于主频道阈值、只有门槛更低的私聊订阅者关心的小单
+    # 分开存是为了某个订阅者把门槛调到 $10 之后，海量小单不会把真正的大单挤出窗口。
+    # 重启清零（短窗口数据，不需持久化）。
+    recent_matches: "Deque[Dict[str, Any]]" = field(default_factory=deque)
+    recent_minor: "Deque[Dict[str, Any]]" = field(default_factory=deque)
     # 监控心跳：monitor_matches 每轮把最新一轮统计放这里，方便日后再加诊断命令
     # 直接读取。重启清零，不持久化。
     last_iter_stats: Dict[str, Any] = field(default_factory=dict)
@@ -246,20 +255,8 @@ class RuntimeState:
     market_meta: "OrderedDict[str, str]" = field(default_factory=OrderedDict)
     _path: str = ""  # 仅内部用，不参与持久化
 
-    _CUMULATIVE_CAP = 5000
     _RECENT_MATCHES_CAP = 5000  # ~ 容纳极端情况下的 1 天大单（实际远超够用）
-
-    def bump_cumulative(self, signer: str) -> int:
-        """大单触发后递增。返回这是该签名地址本轮第几笔（>=1）。"""
-        if not signer:
-            return 0
-        key = signer.lower()
-        n = self.cumulative_trades.get(key, 0) + 1
-        self.cumulative_trades[key] = n
-        # FIFO 限上限避免长跑内存泄漏
-        while len(self.cumulative_trades) > self._CUMULATIVE_CAP:
-            self.cumulative_trades.popitem(last=False)
-        return n
+    _RECENT_MINOR_CAP = 5000    # 低于主频道阈值的小单，只服务门槛更低的订阅者
 
     def add_match_for_summary(
         self,
@@ -271,21 +268,35 @@ class RuntimeState:
         signer: str,
         timestamp: datetime,
     ) -> None:
-        """每笔被告警的大单都进入这个滚动窗口；摘要任务读它做聚合。"""
-        self.recent_matches.append({
+        """每笔进入分发的成交都记进滚动窗口；摘要 / 卡片计数读它，读时再按门槛过滤。"""
+        slug = market_slug or ""
+        mid = market_id or ""
+        entry = {
             "title": market_title or "?",
-            "slug": market_slug or "",
-            "mid": market_id or "",
+            "slug": slug,
+            "mid": mid,
             "value": value,
-            "signer": signer or "",
+            "signer": (signer or "").lower(),
             "ts": timestamp,
-        })
-        # 上限保护；同时定期把 1 天前的事件也修剪掉
+            # 预先算好的比对键：之后扫窗口时不用每条再 lower() / 再算屏蔽 token
+            "slug_l": slug.lower(),
+            "tok": market_block_token(mid, slug),
+        }
+        if value >= self.threshold_usdt:
+            window, cap = self.recent_matches, self._RECENT_MATCHES_CAP
+        else:
+            window, cap = self.recent_minor, self._RECENT_MINOR_CAP
+        window.append(entry)
+        while len(window) > cap:
+            window.popleft()
+        self.prune_recent()
+
+    def prune_recent(self) -> None:
+        """丢掉 1 天前的记录。两个窗口都是按时间追加的，从左边弹到不过期为止即可。"""
         cutoff = datetime.now(timezone.utc) - timedelta(days=1)
-        if len(self.recent_matches) > self._RECENT_MATCHES_CAP or len(self.recent_matches) % 100 == 0:
-            self.recent_matches = [m for m in self.recent_matches if m["ts"] >= cutoff]
-        if len(self.recent_matches) > self._RECENT_MATCHES_CAP:
-            self.recent_matches = self.recent_matches[-self._RECENT_MATCHES_CAP:]
+        for window in (self.recent_matches, self.recent_minor):
+            while window and window[0]["ts"] < cutoff:
+                window.popleft()
 
     def get_summary_baseline(self) -> Optional[datetime]:
         """解析 summary_baseline_iso（None / 解析失败都返回 None）。"""
@@ -296,13 +307,22 @@ class RuntimeState:
         self.summary_baseline_iso = datetime.now(timezone.utc).isoformat()
 
     def summarize_window(
-        self, window_seconds: int, *, respect_baseline: bool = False,
+        self,
+        window_seconds: int,
+        *,
+        respect_baseline: bool = False,
+        min_value: Optional[Decimal] = None,
+        blocked: Optional[Dict[str, str]] = None,
     ) -> Optional[Dict[str, Any]]:
         """聚合最近 window 秒内的成交。无数据返回 None。
 
         respect_baseline=True 时（自动 summary_runner 用），下界 = max(now-window,
         summary_baseline_ts)。这样用户"打开"汇总后第一次推送只算激活后产生的大单，
         不会带历史回放。手动 /summary 按钮不传，给用户看真正的过去 N 秒。
+
+        min_value / blocked：只统计 ≥ 该门槛、且不在屏蔽表里的成交。滚动窗口里存的是
+        "过了所有 chat 里最低门槛"的成交，不按接收方过滤的话，只要有一个订阅者把
+        门槛调低，主频道的摘要就会混进一堆它根本没推过的小单。
         """
         if window_seconds <= 0:
             return None
@@ -311,7 +331,13 @@ class RuntimeState:
             baseline = self.get_summary_baseline()
             if baseline and baseline > cutoff:
                 cutoff = baseline
-        within = [m for m in self.recent_matches if m["ts"] >= cutoff]
+        floor = min_value if min_value is not None else Decimal("0")
+        within = [
+            m for m in chain(self.recent_matches, self.recent_minor)
+            if m["ts"] >= cutoff
+            and m["value"] >= floor
+            and not (blocked and m["tok"] in blocked)
+        ]
         if not within:
             return None
 
@@ -343,35 +369,45 @@ class RuntimeState:
             "window_seconds": window_seconds,
         }
 
-    def count_signer_alerts(self, signer: str, hours: int = 1) -> int:
-        """近 N 小时内该 signer 触发过几次告警（含当前这笔，所以 +1）。
-        当前这笔在 format_match_alert 渲染时还没 add_match_for_summary，所以补 1。"""
-        if not signer:
-            return 0
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
-        sig_lower = signer.lower()
-        n = sum(
-            1 for m in self.recent_matches
-            if m["ts"] >= cutoff and str(m.get("signer", "")).lower() == sig_lower
+    def summarize_for(
+        self, chat_id: Any, window_seconds: int, *, respect_baseline: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """按某个 chat 自己的门槛 + 屏蔽表聚合：摘要 = 这个 chat 实际会收到的那些告警。"""
+        return self.summarize_window(
+            window_seconds,
+            respect_baseline=respect_baseline,
+            min_value=self.get_threshold_for(chat_id),
+            blocked=self.get_blocked_markets_for(chat_id),
         )
-        return n + 1
 
-    def count_market_alerts(
-        self, slug: str = "", market_id: str = "", hours: int = 1
-    ) -> int:
-        """近 N 小时该 market 触发过几次告警。优先用 slug 比对，缺 slug 用 market_id。"""
+    def recent_values_for(
+        self, signer: str, slug: str = "", market_id: str = "", hours: int = 1,
+    ) -> Tuple[List[Decimal], List[Decimal]]:
+        """扫一遍滚动窗口，返回近 N 小时内 (同一 signer 的成交额, 同一市场的成交额)，升序。
+
+        卡片上的"近 1H 次数"要按每个接收方自己的门槛数。这里不直接给次数，而是给
+        排好序的金额列表：每个接收方 bisect 一下就知道 ≥ 自己门槛的有几笔，
+        fanout 时不用每人再扫一遍窗口。市场优先按 slug 比对，没有 slug 才按 market_id。
+        """
         cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
-        slug_lower = (slug or "").lower()
-        mid_str = str(market_id or "")
-        n = 0
-        for m in self.recent_matches:
+        sig = (signer or "").lower()
+        slug_l = (slug or "").lower()
+        mid = str(market_id or "")
+        by_signer: List[Decimal] = []
+        by_market: List[Decimal] = []
+        for m in chain(self.recent_matches, self.recent_minor):
             if m["ts"] < cutoff:
                 continue
-            if slug_lower and str(m.get("slug", "")).lower() == slug_lower:
-                n += 1
-            elif not slug_lower and mid_str and str(m.get("mid", "")) == mid_str:
-                n += 1
-        return n + 1
+            if sig and m["signer"] == sig:
+                by_signer.append(m["value"])
+            if slug_l:
+                if m["slug_l"] == slug_l:
+                    by_market.append(m["value"])
+            elif mid and m["mid"] == mid:
+                by_market.append(m["value"])
+        by_signer.sort()
+        by_market.sort()
+        return by_signer, by_market
 
     @property
     def threshold_usdt_wei(self) -> int:
@@ -430,6 +466,8 @@ class RuntimeState:
                                 for k, v in info["blocked_markets"].items()
                             } if isinstance(info.get("blocked_markets"), dict) else {},
                         }
+                        if info.get("unreachable"):
+                            valid[str(cid)]["unreachable"] = True
                     state.subscribers = valid
                 if "blocked_markets" in saved and isinstance(saved["blocked_markets"], dict):
                     state.blocked_markets = {
@@ -592,6 +630,9 @@ class RuntimeState:
             self.subscribers[key] = existing
             LOG.info("[subscribers] 新订阅 chat_id=%s 默认阈值=%s", key, existing["threshold_usdt"])
         existing["last_seen"] = now
+        # 对方主动发了命令 / 点了按钮，说明 bot 又能给它发消息了 → 恢复推送
+        if existing.pop("unreachable", None):
+            LOG.info("[subscribers] chat_id=%s 重新可达，恢复推送", key)
         if threshold_usdt is not None:
             existing["threshold_usdt"] = str(threshold_usdt)
         if lang in {"zh", "en"}:
@@ -604,6 +645,19 @@ class RuntimeState:
             del self.subscribers[key]
             return True
         return False
+
+    def mark_unreachable(self, chat_id: Any) -> bool:
+        """Telegram 明确拒收（拉黑 / 注销 / 被踢）的订阅者打上标记，fanout 之后跳过它。
+
+        不删订阅：阈值、语言、屏蔽表都留着，对方回来发任何命令就自动恢复（见
+        upsert_subscriber）。返回 True 表示这次是新打的标记（调用方据此决定要不要写盘）。
+        主告警频道不在订阅表里，永远不会被标记。
+        """
+        info = self.subscribers.get(str(chat_id))
+        if not info or info.get("unreachable"):
+            return False
+        info["unreachable"] = True
+        return True
 
     # ---------- 地址别名 ----------
 
@@ -730,13 +784,28 @@ def check_persistence_writable(cfg: "Config") -> bool:
         return False
 
 
-def to_decimal(value: Any, decimals: int = 18, *, wei_hint: bool = True) -> Decimal:
+# 每份价格的上限是 1 USDT，所以不带小数点、且 ≥ 2 的"价格"只可能是 wei 编码。
+PRICE_WEI_FLOOR = Decimal(2)
+
+
+def to_decimal(
+    value: Any,
+    decimals: int = 18,
+    *,
+    wei_hint: bool = True,
+    wei_floor: Optional[Decimal] = None,
+) -> Decimal:
     """
     把 API 里的数字转成 Decimal。
 
     - "123.45" 直接作为 Decimal
     - 很大的整数字符串按 wei / 1e18 处理
-    - 空值或异常值返回 0
+    - 空值或异常值（含 NaN / Infinity）返回 0
+
+    wei_floor：整数字符串 ≥ 这个值才按 wei 缩放，默认 10^(decimals-2)（即 0.01 个单位）。
+    这个默认值是给"不确定是不是 wei"的金额字段留的余地；对值域已知的字段应该传
+    更准的下限 —— 比如价格传 PRICE_WEI_FLOOR，否则 1¢ 以下的价格（wei 值 < 1e16）
+    会被当成"没编码的大整数"，算出 1e15 量级的离谱单价。
     """
     if value is None:
         return Decimal("0")
@@ -757,10 +826,16 @@ def to_decimal(value: Any, decimals: int = 18, *, wei_hint: bool = True) -> Deci
     except InvalidOperation:
         return Decimal("0")
 
+    # "sNaN" / "Infinity" 这类 Decimal 认、但一比较或 quantize 就抛异常的值，统一当 0。
+    if not out.is_finite():
+        return Decimal("0")
+
     # Predict 的金额参数叫 minValueUsdtWei，通常是整数 wei。
     # 对没有小数点且数量级很大的值做自动缩放。
-    if wei_hint and "." not in s and abs(out) >= Decimal(10) ** max(decimals - 2, 1):
-        out = out / (Decimal(10) ** decimals)
+    if wei_hint and "." not in s:
+        floor = wei_floor if wei_floor is not None else Decimal(10) ** max(decimals - 2, 1)
+        if abs(out) >= floor:
+            out = out / (Decimal(10) ** decimals)
 
     return out
 
@@ -791,8 +866,10 @@ def fmt_qty(x: Decimal) -> str:
     return f"{x.quantize(Decimal('0.01'), rounding=ROUND_DOWN):,.2f}"
 
 
+@functools.lru_cache(maxsize=8)
 def get_display_tz(name: str) -> Tuple[Any, str]:
-    """根据 IANA 名解析时区。失败回退 UTC。返回 (tzinfo, label)。"""
+    """根据 IANA 名解析时区。失败回退 UTC。返回 (tzinfo, label)。
+    带缓存：每张卡片都会调，配置写错时"无法解析"的 warning 只打一次而不是每单一次。"""
     if name and name.upper() != "UTC":
         try:
             return ZoneInfo(name), name
@@ -862,8 +939,10 @@ def save_seen(path: str, seen: "OrderedDict[str, None]") -> None:
     tmp = f"{path}.tmp"
     try:
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        # 先在内存里编码好再一次 write（json.dump(obj, f) 是逐元素调 f.write，略慢）。
+        payload = json.dumps(list(seen), separators=(",", ":"))
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(list(seen.keys()), f, ensure_ascii=False)
+            f.write(payload)
         os.replace(tmp, path)
     except Exception as exc:
         LOG.warning("保存 seen 状态失败 (%s): %s", path, exc)
@@ -1001,13 +1080,22 @@ def stable_event_id(event: Dict[str, Any]) -> str:
     变化、嵌套 market 对象的 title/slug 改名时，就会把同一笔成交当成新成交
     导致重复推送。这里改成只取已知 stable 的字段，按固定顺序拼接后 hash。
     """
-    market = event.get("market") or {}
-    taker = event.get("taker") if isinstance(event.get("taker"), dict) else {}
-    outcome = taker.get("outcome") if isinstance(taker.get("outcome"), dict) else {}
-    makers = event.get("makers") or []
+    # 每轮轮询会对整页（默认 30 条）各算一次，字段各只查一次。
+    market = event.get("market")
+    if not isinstance(market, dict):
+        market = {}
+    taker = event.get("taker")
+    if not isinstance(taker, dict):
+        taker = {}
+    outcome = taker.get("outcome")
+    if not isinstance(outcome, dict):
+        outcome = {}
+    makers = event.get("makers")
+    if not isinstance(makers, list):
+        makers = []
 
     maker_sigs = "|".join(sorted(
-        str((m or {}).get("signer") or "")
+        str(m.get("signer") or "")
         for m in makers
         if isinstance(m, dict)
     ))
@@ -1237,10 +1325,15 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
 }
 
 
-def t(state: "RuntimeState", key: str) -> str:
-    """运行期翻译查找。state.lang 不在表里则回退中文。"""
-    table = TRANSLATIONS.get(state.lang) or TRANSLATIONS["zh"]
+def tr(lang: str, key: str) -> str:
+    """按语言代码查翻译。lang 不在表里则回退中文。"""
+    table = TRANSLATIONS.get(lang) or TRANSLATIONS["zh"]
     return table.get(key) or TRANSLATIONS["zh"].get(key) or key
+
+
+def t(state: "RuntimeState", key: str) -> str:
+    """运行期翻译查找，用 state.lang（主频道 / 全局语言）。"""
+    return tr(state.lang, key)
 
 
 def chunk_html_safely(text: str, limit: int = 3900) -> List[str]:
@@ -1282,19 +1375,110 @@ def chunk_html_safely(text: str, limit: int = 3900) -> List[str]:
 
 
 class Telegram:
+    # 每个 chat 最多积压多少条待发告警。超了丢最旧的：告警讲究实时，一个 chat 被
+    # Telegram 限流（群/频道 20 条/分钟）堵住时，与其把几分钟前的旧单排队发完，
+    # 不如保证轮到它时发出去的是最新的。30 条 ≈ 群聊限速下 90 秒的量。
+    OUTBOX_MAX_PENDING = 30
+
     def __init__(self, cfg: Config, client: httpx.AsyncClient) -> None:
         self.cfg = cfg
         self.client = client
         self.base = f"https://api.telegram.org/bot{cfg.tg_bot_token}"
         # 按 chat 一把锁：同一 chat 内串行（保消息顺序、共享限流退避），
-        # 不同 chat 之间可以真正并行 —— fanout 的 asyncio.gather 才有意义。
+        # 不同 chat 之间可以真正并行。
         self._chat_locks: Dict[str, asyncio.Lock] = {}
+        # 告警出站队列（见 enqueue）：chat → 待发的 (text, reply_markup, silent)，
+        # 每个有积压的 chat 一个后台 worker 按顺序发。
+        self._outbox: Dict[str, Deque[Tuple[str, Optional[Dict[str, Any]], bool]]] = {}
+        self._outbox_workers: Dict[str, "asyncio.Task[None]"] = {}
+        self._outbox_dropped: Dict[str, int] = {}
+        # Telegram 明确表示"这个 chat 再也发不进去"（403 / chat not found）时回调，
+        # 参数 (chat_id, 错误描述)。main() 里接到 RuntimeState.mark_unreachable。
+        self.on_chat_unreachable: Optional[Callable[[str, str], None]] = None
 
     def _lock_for(self, chat_id: str) -> asyncio.Lock:
         lock = self._chat_locks.get(chat_id)
         if lock is None:
             lock = self._chat_locks[chat_id] = asyncio.Lock()
         return lock
+
+    # ---------- 告警出站队列 ----------
+
+    def enqueue(
+        self,
+        text: str,
+        *,
+        silent: bool = False,
+        reply_markup: Optional[Dict[str, Any]] = None,
+        chat_id: Optional[Any] = None,
+    ) -> None:
+        """告警专用的"发了就走"：入队立即返回，由该 chat 自己的后台 worker 顺序发送。
+
+        监控循环不再等 Telegram 的应答，所以：
+        - 一个 chat 被限流（429 要等几十秒）或网络慢，只堵它自己的队列，
+          不会拖住主频道、其它订阅者和下一轮轮询；
+        - 同一 chat 内仍然严格按入队顺序发（worker 串行，且和 send() 共用 chat 锁）。
+        命令应答这类需要 message_id / 需要"发完再继续"的场景继续用 send()。
+        """
+        target = str(chat_id) if chat_id is not None else self.cfg.tg_chat_id
+        queue = self._outbox.get(target)
+        if queue is None:
+            queue = self._outbox[target] = deque()
+        queue.append((text, reply_markup, silent))
+        if len(queue) > self.OUTBOX_MAX_PENDING:
+            queue.popleft()
+            dropped = self._outbox_dropped.get(target, 0) + 1
+            self._outbox_dropped[target] = dropped
+            # 1、2、4、8… 次时各提醒一次，持续拥堵也不会刷屏
+            if dropped & (dropped - 1) == 0:
+                LOG.warning(
+                    "[outbox] chat %s 积压超过 %d 条（多半被 Telegram 限流），"
+                    "已丢弃最旧的告警，累计丢弃 %d 条",
+                    target, self.OUTBOX_MAX_PENDING, dropped,
+                )
+        if target not in self._outbox_workers:
+            self._outbox_workers[target] = asyncio.create_task(self._drain_chat(target))
+
+    async def _drain_chat(self, target: str) -> None:
+        """把某个 chat 的出站队列按顺序发完就退出；之后再有新告警会重新起一个。"""
+        queue = self._outbox[target]
+        try:
+            while queue:
+                text, reply_markup, silent = queue.popleft()
+                try:
+                    message_id = await self.send(
+                        text, silent=silent, reply_markup=reply_markup, chat_id=target,
+                    )
+                except Exception:
+                    LOG.exception("[outbox] 发给 chat %s 异常（已跳过这条）", target)
+                    continue
+                if message_id is None:
+                    LOG.warning("[outbox] 发给 chat %s 失败（原因见上一条日志）", target)
+        finally:
+            # 从"队列空了"到这里之间没有 await，enqueue 不会插进来，不会漏起 worker
+            self._outbox_workers.pop(target, None)
+            if not queue:
+                self._outbox.pop(target, None)
+
+    def pending_alerts(self) -> int:
+        """还没发出去的告警条数（排队中的，不含正在发的那条）。"""
+        return sum(len(q) for q in self._outbox.values())
+
+    async def flush(self, timeout: float) -> None:
+        """退出前把出站队列尽量发完；超时就放弃剩下的（只记日志）。"""
+        workers = list(self._outbox_workers.values())
+        if not workers:
+            return
+        _, still_running = await asyncio.wait(workers, timeout=timeout)
+        if still_running:
+            left = self.pending_alerts()
+            for task in still_running:
+                task.cancel()
+            await asyncio.gather(*still_running, return_exceptions=True)
+            LOG.warning(
+                "[outbox] 退出时 %d 个 chat 的告警没发完（约 %d 条排队中），已放弃",
+                len(still_running), left,
+            )
 
     async def send(
         self,
@@ -1315,12 +1499,15 @@ class Telegram:
         # 同一 chat 串行发送（保顺序 + 避免对单 chat 并发触发 Telegram 限流）。
         async with self._lock_for(target_chat):
             for idx, chunk in enumerate(chunks):
+                # 只在同一条消息的分片之间稍等，保证分片顺序；单片消息（绝大多数告警）
+                # 发完立刻返回，不再白等 50ms。
+                if idx:
+                    await asyncio.sleep(0.05)
                 # markup 只附在最后一片，否则按钮会被前面的分片覆盖。
                 markup = reply_markup if idx == len(chunks) - 1 else None
                 last_message_id = await self._send_one(
                     chunk, silent=silent, reply_markup=markup, chat_id=target_chat,
                 )
-                await asyncio.sleep(0.05)
 
         return last_message_id
 
@@ -1394,6 +1581,21 @@ class Telegram:
                         )
                     except Exception as exc:
                         LOG.error("Telegram 纯文本回退异常: %s", exc)
+                    return None
+
+                # 403（被拉黑 / 用户注销 / bot 被踢）和 "chat not found" 是对方那边的
+                # 永久状态，重试、下一条再发都只会得到同样的结果。告诉上层别再往这发了。
+                if resp.status_code == 403 or (
+                    resp.status_code == 400 and "chat not found" in body.lower()
+                ):
+                    LOG.warning(
+                        "Telegram 拒收 chat=%s: %s %s", payload["chat_id"], resp.status_code, body,
+                    )
+                    if self.on_chat_unreachable is not None:
+                        try:
+                            self.on_chat_unreachable(str(payload["chat_id"]), body)
+                        except Exception:
+                            LOG.exception("on_chat_unreachable 回调异常（忽略）")
                     return None
 
                 # 4xx 一般是请求本身的问题（比如格式错误），重试也修不了。
@@ -1478,21 +1680,35 @@ class Predict:
     # 地址→用户名缓存：命中名字缓存 24h，未命中（空）缓存 1h 让用户改名后能续到
     _USERNAME_TTL_HIT = 24 * 3600
     _USERNAME_TTL_MISS = 3600
+    _USERNAME_CACHE_MAX = 5000
+    # GraphQL 熔断：连续失败这么多次后歇一会儿。用户名查询排在"发告警"前面等结果，
+    # 接口挂了的时候不熔断的话，每一批新钱包的告警都要白等满 1.5s 超时。
+    _GRAPHQL_FAIL_LIMIT = 3
+    _GRAPHQL_COOLDOWN_SEC = 60.0
 
     def __init__(self, cfg: Config, client: httpx.AsyncClient) -> None:
         self.cfg = cfg
         self.client = client
+        self.headers: Dict[str, str] = (
+            {"x-api-key": cfg.predict_api_key} if cfg.predict_api_key else {}
+        )
         # 滑动窗口：API 请求时间戳，用来周期性报实际 req/min
         self._request_log: "deque[float]" = deque()
         self._rate_log_last = 0.0
-        # address_lower → (name, fetched_at_monotonic)
+        # address_lower → (name, fetched_at_monotonic)。按写入顺序淘汰，限 _USERNAME_CACHE_MAX 条
         self._username_cache: Dict[str, Tuple[str, float]] = {}
+        self._graphql_fails = 0
+        self._graphql_down_until = 0.0
 
-    @property
-    def headers(self) -> Dict[str, str]:
-        if self.cfg.predict_api_key:
-            return {"x-api-key": self.cfg.predict_api_key}
-        return {}
+    def _graphql_failed(self) -> None:
+        self._graphql_fails += 1
+        if self._graphql_fails >= self._GRAPHQL_FAIL_LIMIT:
+            self._graphql_fails = 0
+            self._graphql_down_until = time.monotonic() + self._GRAPHQL_COOLDOWN_SEC
+            LOG.warning(
+                "[graphql] 连续 %d 次失败，暂停用户名查询 %.0fs（期间告警直接显示短地址）",
+                self._GRAPHQL_FAIL_LIMIT, self._GRAPHQL_COOLDOWN_SEC,
+            )
 
     async def resolve_username(self, address: str) -> str:
         """从 graphql.predict.fun 查 account.name，返回用户名，找不到返回空串。
@@ -1507,6 +1723,9 @@ class Predict:
             ttl = self._USERNAME_TTL_HIT if name else self._USERNAME_TTL_MISS
             if now - ts < ttl:
                 return name
+        stale = cached[0] if cached else ""
+        if now < self._graphql_down_until:
+            return stale  # 熔断中：不发请求，有旧值用旧值
         payload = {
             "query": "query G($a: Address!) { account(address: $a) { name } }",
             "variables": {"a": address},
@@ -1520,17 +1739,25 @@ class Predict:
             )
         except Exception as exc:
             LOG.warning("[graphql] resolve_username %s 网络异常: %s", address[:10], exc)
-            return cached[0] if cached else ""
+            self._graphql_failed()
+            return stale
         if resp.status_code != 200:
             LOG.warning("[graphql] resolve_username %s status=%s", address[:10], resp.status_code)
-            return cached[0] if cached else ""
+            self._graphql_failed()
+            return stale
         try:
             data = resp.json()
         except Exception:
-            return cached[0] if cached else ""
+            self._graphql_failed()
+            return stale
+        self._graphql_fails = 0
         account = ((data.get("data") or {}).get("account") or {}) if isinstance(data, dict) else {}
         name = str(account.get("name") or "").strip()
+        # 先删再写：刷新过的条目排到最后，淘汰时先丢最久没更新的
+        self._username_cache.pop(key, None)
         self._username_cache[key] = (name, now)
+        while len(self._username_cache) > self._USERNAME_CACHE_MAX:
+            del self._username_cache[next(iter(self._username_cache))]
         return name
 
     def cached_username(self, address: str) -> str:
@@ -1641,8 +1868,13 @@ class Predict:
         会把"低份额 × 高单价"的真大单（如 100 shares × $50 = $5000）一并丢掉。
         因此服务端不过滤，全部交给客户端按 notional value 过滤。
 
+        "遇到 seen 即停"指的是停止往后翻页，而不是停止看当前这一页：同一页里排在
+        已 seen 成交后面的，仍可能是晚一拍才入库的新成交（同一区块的多笔成交分批
+        写库、executedAt 并列时排序不稳定等）。整页反正已经拉回来了，全部过一遍
+        不花任何额外请求，却能避免这类成交被永久漏掉。
+
         seen_ids 直接以只读方式做成员判断（O(1)），不复制。
-        返回 (按时间倒序排列的 (event_id, event) 列表, 是否翻满 max_pages 仍未追上)。
+        返回 (接口原始顺序即时间倒序的 (event_id, event) 列表, 是否翻满 max_pages 仍未追上)。
         event_id 在这里算好一次，调用方直接复用，避免重复 sha256。
         """
         out: List[Tuple[str, Dict[str, Any]]] = []
@@ -1654,18 +1886,22 @@ class Predict:
                 params["after"] = after
 
             data = await self.get("/v1/orders/matches", params=params)
-            rows = list(data.get("data") or data.get("matches") or [])
+            rows = data.get("data") or data.get("matches") or []
             if not rows:
                 return out, False
 
+            caught_up = False
             for ev in rows:
+                if not isinstance(ev, dict):
+                    continue  # 防御：一条畸形记录不该让整轮轮询抛异常、之后每轮都卡在它上面
                 eid = stable_event_id(ev)
                 if eid in seen_ids:
-                    return out, False
+                    caught_up = True
+                    continue
                 out.append((eid, ev))
 
-            # 不到一页说明已经到尽头
-            if len(rows) < page_size:
+            # 这一页里已经出现处理过的成交，或者不到一页（到尽头了）→ 不用再往后翻
+            if caught_up or len(rows) < page_size:
                 return out, False
 
             page_info = data.get("pageInfo") or {}
@@ -1734,22 +1970,11 @@ def dataclass_replace_lang(state: RuntimeState, lang: str) -> RuntimeState:
     """生成一个 lang 不同的浅拷贝 state，用来给翻译函数传上下文。"""
     if lang == state.lang:
         return state
-    # 不能简单复制 OrderedDict / list 的 default_factory 字段；这里只 view 用
-    clone = RuntimeState(
-        threshold_usdt=state.threshold_usdt,
-        usdt_wei_decimals=state.usdt_wei_decimals,
-        telegram_offset=state.telegram_offset,
-        lang=lang,
-        summary_interval_sec=state.summary_interval_sec,
-        main_chat_id=state.main_chat_id,
-        subscribers=state.subscribers,
-        cumulative_trades=state.cumulative_trades,
-        recent_matches=state.recent_matches,
-        blocked_markets=state.blocked_markets,
-        market_meta=state.market_meta,
-        _path="",  # 不让 view 副本碰盘
-    )
-    return clone
+    # dataclasses.replace 是浅拷贝：所有字段原样带过来（容器字段与原 state 共享同一个
+    # 对象），只换 lang。以前这里手工列字段，漏了 address_labels / paused / name_display
+    # 等，导致语言跟主频道不同的订阅者，卡片上看不到地址别名。
+    # _path 置空：view 副本永远不碰盘。
+    return dataclasses.replace(state, lang=lang, _path="")
 
 
 def _menu_keyboard(state: RuntimeState, *, chat_id: Optional[Any] = None) -> Dict[str, Any]:
@@ -1957,6 +2182,10 @@ class TelegramBot:
         except (TypeError, ValueError):
             return False
 
+    def _t(self, chat_id: Any, key: str) -> str:
+        """按"这个 chat 自己的语言"取翻译：主频道 = 全局语言，私聊 = 订阅者各自的语言。"""
+        return tr(self.state.get_lang_for(chat_id), key)
+
     async def run(self, stop: asyncio.Event) -> None:
         LOG.info("Telegram 命令机器人启动，主告警 chat_id=%s（命令接受来自任意 chat）", self._main_chat_id)
 
@@ -2024,6 +2253,10 @@ class TelegramBot:
             updates = payload.get("result") or []
             for update in updates:
                 offset = int(update.get("update_id", 0)) + 1
+                # 先把 offset 记进内存再处理：进程在处理中途被停掉（部署时的 SIGTERM）时，
+                # 退出前的最后一次 persist 会带上它，重启后不会把这条 update 再执行一遍
+                # ——"暂停/恢复""屏蔽"这类开关型按钮重放一次就等于被悄悄翻回去了。
+                self.state.telegram_offset = offset
                 try:
                     await self._handle_update(update)
                 except Exception:
@@ -2031,7 +2264,6 @@ class TelegramBot:
 
             # 处理完一批就把 offset 落盘（即便没有 update 也无所谓，文件 atomic write 很便宜）。
             if updates:
-                self.state.telegram_offset = offset
                 self.state.persist()
 
     async def _prepare(self) -> None:
@@ -2262,7 +2494,7 @@ class TelegramBot:
             )
         elif cmd == "/help":
             await self.tg.send(
-                t(self.state, "help_text"),
+                self._t(chat_id, "help_text"),
                 reply_markup=_persistent_keyboard(),
                 chat_id=src,
             )
@@ -2366,6 +2598,10 @@ class TelegramBot:
             try:
                 secs = int(data.split(":", 2)[2])
             except (ValueError, IndexError):
+                secs = -1
+            # callback_data 是客户端传回来的，不能当成"一定是我们按钮上那几个值"：
+            # 只接受预设档位，否则改包发个 dfreq:set:1 就能让摘要每 10 秒刷一次主频道。
+            if secs not in {preset for preset, _ in DIGEST_FREQ_PRESETS}:
                 await self.tg.answer_callback_query(cb_id, "无效操作")
                 return
             self.state.summary_interval_sec = secs
@@ -2373,10 +2609,10 @@ class TelegramBot:
             self.state.reset_summary_baseline()
             self.state.persist()
             if secs == 0:
-                ack = t(self.state, "dfreq_set_off_ok")
+                ack = self._t(chat_id, "dfreq_set_off_ok")
             else:
-                ack = t(self.state, "dfreq_set_ok_fmt").format(
-                    label=_format_duration_label(secs, self.state.lang),
+                ack = self._t(chat_id, "dfreq_set_ok_fmt").format(
+                    label=_format_duration_label(secs, self.state.get_lang_for(chat_id)),
                 )
             LOG.info(
                 "[dfreq] summary_interval_sec → %ds by user=%s(id=%s)",
@@ -2465,7 +2701,7 @@ class TelegramBot:
                 return
             self.state.clear_blocked_for(chat_id)
             self.state.persist()
-            await self.tg.answer_callback_query(cb_id, t(self.state, "blocked_cleared"))
+            await self.tg.answer_callback_query(cb_id, self._t(chat_id, "blocked_cleared"))
             if message_id:
                 await self.tg.edit_message(
                     message_id,
@@ -2482,7 +2718,7 @@ class TelegramBot:
             token = data.split(":", 1)[1]
             self.state.unblock_token_for(chat_id, token)
             self.state.persist()
-            await self.tg.answer_callback_query(cb_id, t(self.state, "blocked_ack_off"))
+            await self.tg.answer_callback_query(cb_id, self._t(chat_id, "blocked_ack_off"))
             if message_id:
                 await self.tg.edit_message(
                     message_id,
@@ -2500,12 +2736,12 @@ class TelegramBot:
             if self.state.is_token_blocked_for(chat_id, token):
                 self.state.unblock_token_for(chat_id, token)
                 now_blocked = False
-                ack = t(self.state, "blocked_ack_off")
+                ack = self._t(chat_id, "blocked_ack_off")
             else:
                 title = self.state.market_meta.get(token, "")
                 self.state.block_token_for(chat_id, token, title)
                 now_blocked = True
-                ack = t(self.state, "blocked_ack_on")
+                ack = self._t(chat_id, "blocked_ack_on")
             self.state.persist()
             await self.tg.answer_callback_query(cb_id, ack)
             # 就地翻转卡片上那颗按钮的文案（保留其它 url 按钮）
@@ -2513,8 +2749,9 @@ class TelegramBot:
                 existing = (cb.get("message") or {}).get("reply_markup") or {}
                 kb = existing.get("inline_keyboard")
                 if isinstance(kb, list):
-                    new_label = t(
-                        self.state,
+                    # 卡片本身是按这个 chat 的语言渲染的，翻转按钮时也得用同一种语言
+                    new_label = self._t(
+                        chat_id,
                         "btn_unblock_market" if now_blocked else "btn_block_market",
                     )
                     for row in kb:
@@ -2613,42 +2850,47 @@ class TelegramBot:
         )
 
     async def _send_summary(self, *, reply_chat_id: Optional[Any] = None) -> None:
-        """渲染当前窗口摘要并发到指定 chat（无指定 = 主告警频道）。"""
+        """渲染当前窗口摘要并发到指定 chat（无指定 = 主告警频道）。
+        统计口径跟着这个 chat 走：它自己的门槛、屏蔽表和语言。"""
+        chat = reply_chat_id if reply_chat_id is not None else self.state.main_chat_id
+        lang = self.state.get_lang_for(chat)
         # 用当前自动间隔做窗口；间隔 = 0（关闭）时仍按"过去 1 小时"快查
         window = self.state.summary_interval_sec or 3600
-        summary = self.state.summarize_window(window)
+        summary = self.state.summarize_for(chat, window)
         if not summary:
-            label = _format_duration_label(window, self.state.lang)
+            label = _format_duration_label(window, lang)
             await self.tg.send(
-                t(self.state, "summary_none_fmt").format(label=label),
+                tr(lang, "summary_none_fmt").format(label=label),
                 chat_id=reply_chat_id,
             )
             return
-        text = format_summary_alert(summary, self.cfg, self.state)
+        text = format_summary_alert(summary, self.cfg, self.state, lang=lang)
         await self.tg.send(text, chat_id=reply_chat_id)
 
     async def _handle_set_summary(
         self, raw: str, *, reply_chat_id: Optional[Any] = None
     ) -> None:
         """改自动摘要间隔；admin 已由调用方校验。"""
+        chat = reply_chat_id if reply_chat_id is not None else self.state.main_chat_id
+        lang = self.state.get_lang_for(chat)
         if not raw:
-            await self.tg.send(t(self.state, "summary_set_help"), chat_id=reply_chat_id)
+            await self.tg.send(tr(lang, "summary_set_help"), chat_id=reply_chat_id)
             return
         secs = _parse_duration(raw)
         if secs is None:
             await self.tg.send(
-                t(self.state, "summary_set_invalid") + "\n" + t(self.state, "summary_set_help"),
+                tr(lang, "summary_set_invalid") + "\n" + tr(lang, "summary_set_help"),
                 chat_id=reply_chat_id,
             )
             return
         self.state.summary_interval_sec = secs
         self.state.persist()
         if secs == 0:
-            await self.tg.send(t(self.state, "summary_set_off"), chat_id=reply_chat_id)
+            await self.tg.send(tr(lang, "summary_set_off"), chat_id=reply_chat_id)
         else:
-            label = _format_duration_label(secs, self.state.lang)
+            label = _format_duration_label(secs, lang)
             await self.tg.send(
-                t(self.state, "summary_set_ok_fmt").format(label=label),
+                tr(lang, "summary_set_ok_fmt").format(label=label),
                 chat_id=reply_chat_id,
             )
 
@@ -2669,6 +2911,7 @@ class TelegramBot:
                 f"${fmt_decimal(amt, 0)} · "
                 f"{info.get('lang', 'zh')} · "
                 f"last_seen=<code>{html.escape(str(info.get('last_seen', '?'))[:19])}</code>"
+                + (" · ⛔ 发不进去（已拉黑 bot / 注销），暂停推送" if info.get("unreachable") else "")
             )
         await self.tg.send("\n".join(lines), chat_id=reply_chat_id)
 
@@ -2785,8 +3028,7 @@ class TelegramBot:
 
     async def _send_test_alert(self, *, reply_chat_id: Optional[Any] = None) -> None:
         """构造一笔假成交，按当前阈值/语言渲染一遍。用于验证消息样式 + 通道。
-        故意填上 makers 多人、手续费、刚刚的 executedAt、cumulative=3，让 🧪 一键
-        看到所有增强字段的样子。不调 bump_cumulative，避免污染真实计数器。"""
+        不进滚动窗口，不影响真实的摘要和"近 1H 次数"。"""
         # 用当前 match 阈值 + 0.5 价格凑整（threshold/$0.5 = 份额）
         sample_notional = self.state.threshold_usdt
         sample_price = Decimal("0.5")  # 50¢
@@ -2827,11 +3069,13 @@ class TelegramBot:
             ],
         }
 
-        # 演示"本轮第 N 笔"行（不通过 bump_cumulative，避免污染真实计数器）
-        text, markup = format_match_alert(fake_event, self.cfg, self.state, cumulative=3)
+        text, markup = format_match_alert(fake_event, self.cfg, self.state)
         # 加个"测试推送"前缀，让用户分清这不是真单
         text = f"{t(self.state, 'test_caption')}\n\n{text}"
         await self.tg.send(text, reply_markup=markup, chat_id=reply_chat_id)
+
+
+_notional_fallback_logged = False  # event_value_usdt 的兜底路径只在第一次打 INFO
 
 
 def event_value_usdt(event: Dict[str, Any], cfg: Config) -> Decimal:
@@ -2890,16 +3134,32 @@ def event_value_usdt(event: Dict[str, Any], cfg: Config) -> Decimal:
     # 被禁用，但禁用后没有 valueUsdt / takerAmountFilled 的事件会被静默过滤掉，
     # 整个 bot 沉默。这里加一道"合理范围"护栏：
     #  - 单笔 < 1B USDT 才用兜底（trump-china 那种 6.88e16 会被拦下）
-    #  - 用了兜底就 LOG 一条，方便排查
+    #  - 第一次用兜底 LOG 一条 INFO 方便排查，之后降为 DEBUG（否则每笔成交一行）
+    # 价格用 PRICE_WEI_FLOOR 解码：1¢ 以下的价格 wei 值 < 1e16，按 to_decimal 的默认
+    # 下限会被当成"没编码的整数"原样返回，amount × price 直接变成 1e15+ 量级 ——
+    # 上面那种天文数字正是这个量级。修正后低价（冷门 / 长尾）市场的大单能正常算出金额。
     amount = to_decimal(event.get("amountFilled") or taker.get("amount"), cfg.shares_wei_decimals)
-    price = to_decimal(event.get("priceExecuted") or taker.get("price"), cfg.usdt_wei_decimals)
+    price = to_decimal(
+        event.get("priceExecuted") or taker.get("price"),
+        cfg.usdt_wei_decimals,
+        wei_floor=PRICE_WEI_FLOOR,
+    )
     if amount > 0 and price > 0:
         fallback_notional = amount * price
         if 0 < fallback_notional < Decimal("1000000000"):
-            LOG.info(
-                "[notional fallback] %s × %s = $%s (event keys=%s)",
-                amount, price, fallback_notional, sorted(event.keys()),
-            )
+            global _notional_fallback_logged
+            if not _notional_fallback_logged:
+                _notional_fallback_logged = True
+                LOG.info(
+                    "[notional fallback] 接口没给直接的 USDT 成交额字段，按 amount × price 计算："
+                    "%s × %s = $%s (event keys=%s)。之后同类日志降为 DEBUG。",
+                    amount, price, fallback_notional, sorted(event.keys()),
+                )
+            elif LOG.isEnabledFor(logging.DEBUG):
+                LOG.debug(
+                    "[notional fallback] %s × %s = $%s (event keys=%s)",
+                    amount, price, fallback_notional, sorted(event.keys()),
+                )
             return fallback_notional
         else:
             LOG.warning(
@@ -2946,30 +3206,217 @@ def _render_template(template: str, **kwargs: Any) -> str:
         return ""
 
 
-def format_match_alert(
+def _market_of(event: Dict[str, Any]) -> Dict[str, Any]:
+    market = event.get("market")
+    return market if isinstance(market, dict) else {}
+
+
+def _market_slug_of(market: Dict[str, Any]) -> str:
+    return str(
+        market.get("slug") or market.get("urlSlug") or market.get("categorySlug") or ""
+    )
+
+
+def _infer_parent_title(slug: str, raw_title: str) -> str:
+    """父市场推断：slug 转标题，再把尾部的 raw_title 切掉。
+
+    例：slug=la-liga-winner-real-madrid + title=Real Madrid → parent=La Liga Winner
+    单结果市场（slug 整个就是 title）→ 返回空串，卡片直接显示 title。
+    """
+    parent_full = slug_to_label(slug)
+    if not parent_full:
+        return ""
+    if not raw_title:
+        return parent_full
+
+    # 词级正则切尾
+    m = re.search(r"\s+" + re.escape(raw_title) + r"$", parent_full, re.IGNORECASE)
+    if m:
+        return parent_full[: m.start()].rstrip()
+
+    # norm 比较：去掉所有标点空格后字符相同 = 同一个市场
+    def _norm(text: str) -> str:
+        return re.sub(r"[^0-9a-z]", "", text.lower())
+
+    norm_p, norm_t = _norm(parent_full), _norm(raw_title)
+    if norm_p and norm_p == norm_t:
+        return ""  # 单结果市场，title 已完整
+    if norm_p and norm_t and norm_p.endswith(norm_t):
+        # 字符层匹配但词层正则没匹上（标点不同）。按 norm_t 长度反推切点：
+        # 从右往左累计 alnum 字符直到等于 norm_t 长度，记录下切点
+        cut = len(parent_full)
+        acc = 0
+        for i in range(len(parent_full) - 1, -1, -1):
+            if parent_full[i].isalnum():
+                acc += 1
+            if acc >= len(norm_t):
+                cut = i
+                break
+        return parent_full[:cut].rstrip(" -_")
+
+    # 词集合包含：title 的每个词都在 parent 里（即 slug 只是把 title 的所有词拼了
+    # 进去再加点限定词，比如多了"2026"），此时父行只是冗余，直接跳过。比 endswith
+    # 更宽松，能处理 parent 里在 title 词中间塞了年份/分类的情况。
+    title_words = {_norm(w) for w in raw_title.split()}
+    title_words.discard("")
+    parent_words = {_norm(w) for w in parent_full.split()}
+    parent_words.discard("")
+    if title_words and title_words.issubset(parent_words):
+        return ""
+    return parent_full
+
+
+@dataclass
+class MatchCard:
+    """一笔成交里"跟接收方无关"的全部渲染素材，由 build_match_card 算一次。
+
+    fanout 时主频道 + 每个订阅者共用同一个 card，各自只做一次很便宜的 render()
+    （语言 / 交易者显示模式 / 各自门槛下的近 1H 次数）；组合相同的直接复用缓存。
+    以前是每个接收方都完整跑一遍 format：重新解析金额、推断父市场、扫两遍滚动窗口，
+    订阅者一多，单笔成交就能把事件循环卡住几百毫秒。
+    """
+
+    market_block: str             # 📊 市场两行（已 HTML 转义）
+    action_key: str               # buy / sell / trade
+    notional_str: str
+    price_str: str
+    qty_str: str
+    time_str: str                 # 展示时区的 HH:MM:SS
+    delay_str: str                # 成交 → 渲染时刻的秒数，如 "1.4"
+    has_signer: bool
+    label: str                    # 用户给这个地址起的别名（最高优先）
+    username: str                 # GraphQL 解析名 / 事件自带的用户名
+    short: str                    # 短地址 0xabc…123
+    market_link: str
+    user_link: str
+    tx_link: str
+    block_token: str
+    signer_values: List[Decimal]  # 近 1H 同一钱包的历史成交额，升序（不含本笔）
+    market_values: List[Decimal]  # 近 1H 同一市场的历史成交额，升序（不含本笔）
+    _rendered: Dict[Tuple[Any, ...], Tuple[str, Optional[Dict[str, Any]]]] = field(
+        default_factory=dict, repr=False,
+    )
+
+    @staticmethod
+    def _count(values: List[Decimal], threshold: Optional[Decimal]) -> int:
+        """历史里 ≥ 门槛的笔数，再 +1 算上当前这笔（它此刻还没进滚动窗口）。"""
+        if threshold is None:
+            return len(values) + 1
+        return len(values) - bisect.bisect_left(values, threshold) + 1
+
+    def render(
+        self,
+        lang: str,
+        *,
+        name_mode: str = "name",
+        threshold: Optional[Decimal] = None,
+        blocked: bool = False,
+    ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """
+        flamy.gg 风格的巨鲸告警卡片，紧凑：
+
+            🐳 <b>巨鲸提醒</b>
+            <b>ioup</b> 进行了一笔交易：
+
+            📊 <b>La Liga Winner</b>
+            Real Madrid — No
+
+            🟢 <b>买入 $480.97 @ 99.3¢</b> · 484.36 份额
+            👤 钱包出现次数：近 1H 2 次
+            📊 市场大额次数：近 1H 5 笔
+            <i>20:14:15 · 延迟 1.4s</i>
+
+        底部按钮：查看市场 / 查看钱包 / 交易哈希，第二行屏蔽该市场。
+        threshold：接收方自己的门槛，"近 1H 次数"只数 ≥ 它的成交（即它实际收到过的）。
+        返回的 markup 会被多个接收方共用，调用方不要原地修改。
+        """
+        signer_n = self._count(self.signer_values, threshold)
+        market_n = self._count(self.market_values, threshold)
+        key = (lang, name_mode, signer_n, market_n, blocked)
+        cached = self._rendered.get(key)
+        if cached is not None:
+            return cached
+
+        # ---- 抬头：交易者名称（点开钱包链接） + 「进行了一笔交易：」 ----
+        # 优先级：用户别名 > [name 模式] GraphQL 解析名 / 事件 username > 短地址。
+        # name_mode="addr" 时强制跳过用户名，直接显示短地址（别名仍优先）。
+        if name_mode == "addr":
+            display_name = (self.label or self.short).strip()
+        else:
+            display_name = (self.label or self.username or self.short).strip()
+        if display_name:
+            name_html = f"<b>{normalize_text(display_name)}</b>"
+            if self.user_link:
+                name_html = (
+                    f'<a href="{html.escape(self.user_link, quote=True)}">{name_html}</a>'
+                )
+        else:
+            name_html = f"<b>{tr(lang, 'card_anon_wallet')}</b>"
+
+        # ---- 动作行：方向色点 + 动作 + 金额 + 价格 + 数量 ----
+        # 方向：Ask = SELL → 红，Bid = BUY → 绿
+        dir_emoji = (
+            "🟢" if self.action_key == "buy" else "🔴" if self.action_key == "sell" else "⚪️"
+        )
+        action_line = (
+            f"{dir_emoji} <b>{tr(lang, self.action_key)} {self.notional_str} @ {self.price_str}</b>"
+            f" · {self.qty_str} {tr(lang, 'shares')}"
+        )
+
+        # ---- 频次脚注 + 时间（小字斜体，不抢戏）。signer 缺失时跳过钱包行 ----
+        window_label = tr(lang, "window_1h")
+        lines: List[str] = [
+            tr(lang, "whale_title"),
+            f"{name_html} {tr(lang, 'made_trade')}",
+            "",
+            self.market_block,
+            "",
+            action_line,
+        ]
+        if self.has_signer:
+            lines.append(
+                tr(lang, "count_signer_fmt").format(window=window_label, n=signer_n)
+            )
+        lines.append(tr(lang, "count_market_fmt").format(window=window_label, n=market_n))
+        delay = tr(lang, "card_delay_fmt").format(n=self.delay_str)
+        lines.append(f"<i>{self.time_str} · {delay}</i>")
+        text = "\n".join(lines)
+
+        # 三个按钮：市场 / 钱包 / 交易哈希
+        buttons: List[Dict[str, str]] = []
+        if self.market_link:
+            buttons.append({"text": tr(lang, "view_market"), "url": self.market_link})
+        if self.user_link:
+            buttons.append({"text": tr(lang, "view_wallet"), "url": self.user_link})
+        if self.tx_link:
+            buttons.append({"text": tr(lang, "view_tx"), "url": self.tx_link})
+
+        # 第二行：屏蔽 / 取消屏蔽该市场
+        rows: List[List[Dict[str, str]]] = []
+        if buttons:
+            rows.append(buttons)
+        if self.block_token:
+            block_key = "btn_unblock_market" if blocked else "btn_block_market"
+            rows.append([{
+                "text": tr(lang, block_key),
+                "callback_data": f"blk:{self.block_token}",
+            }])
+        markup: Optional[Dict[str, Any]] = {"inline_keyboard": rows} if rows else None
+
+        self._rendered[key] = (text, markup)
+        return text, markup
+
+
+def build_match_card(
     event: Dict[str, Any],
     cfg: Config,
     state: "RuntimeState",
     *,
-    cumulative: int = 0,
+    notional: Optional[Decimal] = None,
     resolved_username: str = "",
-    chat_id: Optional[Any] = None,
-) -> Tuple[str, Optional[Dict[str, Any]]]:
-    """
-    flamy.gg 风格的巨鲸告警卡片，紧凑：
-
-        🐳 <b>巨鲸提醒</b>
-        <b>ioup</b> 进行了一笔交易：
-
-        📊 <b>La Liga Winner</b>
-        Real Madrid — No
-
-        🟢 <b>买入 $480.97 @ 99.3¢</b> · 484.36 份额
-        <i>20:14:15 · 延迟 1.4s</i>
-
-    底部按钮：查看市场 / 查看钱包。
-    """
-    market = event.get("market") or {}
+) -> MatchCard:
+    """解析一笔成交，产出与接收方无关的卡片素材。notional 传了就不再重复解码。"""
+    market = _market_of(event)
     taker = event.get("taker") if isinstance(event.get("taker"), dict) else {}
 
     outcome_raw = taker.get("outcome") or event.get("outcome")
@@ -2980,7 +3427,7 @@ def format_match_alert(
     else:
         outcome_name = "-"
 
-    raw_title = (
+    raw_title = str(
         market.get("title")
         or market.get("question")
         or market.get("name")
@@ -2989,85 +3436,30 @@ def format_match_alert(
     )
     mid = market.get("id") or event.get("marketId")
     mid_str = str(mid) if mid is not None else ""
-    slug = (
-        market.get("slug")
-        or market.get("urlSlug")
-        or market.get("categorySlug")
-        or ""
-    )
+    slug = _market_slug_of(market)
     if not raw_title:
         raw_title = f"Market #{mid_str}" if mid_str else "Unknown market"
 
-    # 父市场推断：slug 转标题，再把尾部的 raw_title 切掉。
-    # 例：slug=la-liga-winner-real-madrid + title=Real Madrid → parent=La Liga Winner
-    # 单结果市场（slug 整个就是 title）→ 不显示父，直接显示 title。
-    parent_full = slug_to_label(slug)
-    parent_clean = ""
-    if parent_full and raw_title:
-        # 词级正则切尾
-        m = re.search(
-            r"\s+" + re.escape(raw_title) + r"$", parent_full, re.IGNORECASE
-        )
-        if m:
-            parent_clean = parent_full[: m.start()].rstrip()
-        else:
-            # norm 比较：去掉所有标点空格后字符相同 = 同一个市场
-            def _norm(s: str) -> str:
-                return re.sub(r"[^0-9a-z]", "", s.lower())
-            norm_p, norm_t = _norm(parent_full), _norm(raw_title)
-            if norm_p and norm_p == norm_t:
-                parent_clean = ""  # 单结果市场，title 已完整
-            elif norm_p and norm_t and norm_p.endswith(norm_t):
-                # 字符层匹配但词层正则没匹上（标点不同）。按 norm_t 长度反推切点。
-                cut = len(parent_full)
-                acc = 0
-                # 从右往左累计 alnum 字符直到等于 norm_t 长度，记录下切点
-                for i in range(len(parent_full) - 1, -1, -1):
-                    if parent_full[i].isalnum():
-                        acc += 1
-                    if acc >= len(norm_t):
-                        cut = i
-                        break
-                parent_clean = parent_full[:cut].rstrip(" -_")
-            else:
-                # 词集合包含：title 的每个词都在 parent 里（即 slug 只是把
-                # title 的所有词拼了进去再加点限定词，比如多了"2026"），
-                # 此时父行只是冗余，直接跳过。比 endswith 更宽松，能处理
-                # parent 里在 title 词中间塞了年份/分类的情况。
-                title_words = {_norm(w) for w in raw_title.split()}
-                title_words.discard("")
-                parent_words = {_norm(w) for w in parent_full.split()}
-                parent_words.discard("")
-                if title_words and title_words.issubset(parent_words):
-                    parent_clean = ""
-                else:
-                    parent_clean = parent_full
-    elif parent_full:
-        parent_clean = parent_full
+    parent_clean = _infer_parent_title(slug, raw_title)
 
     # 市场两行：父市场（粗体） + 子标题（outcome 或 raw_title — outcome）
     title_safe = normalize_text(raw_title)
     outcome_safe = normalize_text(outcome_name)
-    has_outcome = outcome_name and outcome_name != "-"
+    has_outcome = bool(outcome_name) and outcome_name != "-"
     if parent_clean:
-        market_top = f"📊 <b>{normalize_text(parent_clean)}</b>"
-        if has_outcome:
-            market_sub = f"{title_safe} — {outcome_safe}"
-        else:
-            market_sub = title_safe
-        market_block = f"{market_top}\n{market_sub}"
+        market_block = f"📊 <b>{normalize_text(parent_clean)}</b>\n" + (
+            f"{title_safe} — {outcome_safe}" if has_outcome else title_safe
+        )
     else:
-        market_top = f"📊 <b>{title_safe}</b>"
-        if has_outcome:
-            market_block = f"{market_top}\n{outcome_safe}"
-        else:
-            market_block = market_top
+        market_block = f"📊 <b>{title_safe}</b>" + (
+            f"\n{outcome_safe}" if has_outcome else ""
+        )
 
     amount = to_decimal(event.get("amountFilled") or taker.get("amount"), cfg.shares_wei_decimals)
-    notional = event_value_usdt(event, cfg)
+    if notional is None:
+        notional = event_value_usdt(event, cfg)
     price = event_price_usdt(event, notional, amount)
 
-    # 方向：Ask = SELL → 红，Bid = BUY → 绿
     quote_type = str(taker.get("quoteType") or event.get("quoteType") or "").strip().lower()
     if quote_type in {"bid", "buy"}:
         action_key = "buy"
@@ -3075,121 +3467,78 @@ def format_match_alert(
         action_key = "sell"
     else:
         action_key = "trade"
-    action_label = t(state, action_key)
-    dir_emoji = "🟢" if action_key == "buy" else "🔴" if action_key == "sell" else "⚪️"
 
-    signer = extract_signer(event) or ""
-    username_raw = extract_username(event)
-    short = short_addr(signer) if signer else ""
-    # 优先级：用户别名 > [name 模式] GraphQL 解析名 / 事件 username > 短地址。
-    # name_display="addr" 时强制跳过 GraphQL 名字，直接显示短地址（label 仍优先）。
-    label = state.address_labels.get(signer.lower()) if signer else ""
-    mode = state.get_name_display_for(chat_id)
-    if mode == "addr":
-        display_name = (label or short).strip()
-    else:
-        display_name = (label or resolved_username or username_raw or short).strip()
+    signer = extract_signer(event)
+    username = resolved_username or extract_username(event)
+    label = (state.address_labels.get(signer.lower()) or "") if signer else ""
 
     tx = extract_tx_hash(event)
     market_link = _render_template(cfg.market_url_template, id=mid_str, slug=slug, title=raw_title)
     user_link = (
-        _render_template(
-            cfg.user_url_template,
-            address=signer,
-            username=resolved_username or username_raw,
-        )
+        _render_template(cfg.user_url_template, address=signer, username=username)
         if signer
         else ""
     )
     tx_link = _render_template(cfg.tx_url_template, hash=tx) if tx else ""
 
-    # ---- 抬头：交易者名称（点开钱包链接） + 「进行了一笔交易：」 ----
-    if display_name:
-        name_html = f"<b>{normalize_text(display_name)}</b>"
-        if user_link:
-            name_html = (
-                f'<a href="{html.escape(user_link, quote=True)}">{name_html}</a>'
-            )
-    else:
-        name_html = f"<b>{t(state, 'card_anon_wallet')}</b>"
-    subject_line = f"{name_html} {t(state, 'made_trade')}"
-
-    # ---- 动作行：方向色点 + 动作 + 金额 + 价格 + 数量 ----
-    notional_str = fmt_money_full(notional)
-    price_cents = price * Decimal("100")
-    price_str = f"{fmt_decimal(price_cents, 1)}¢" if price > 0 else "-"
-    qty_str = fmt_qty(amount)
-    action_line = (
-        f"{dir_emoji} <b>{action_label} {notional_str} @ {price_str}</b>"
-        f" · {qty_str} {t(state, 'shares')}"
-    )
-
-    # ---- Footer：本地时间 + 延迟（小字斜体，不抢戏）----
+    # 本地时间 + 延迟
     tzinfo, _tz_label = get_display_tz(cfg.display_tz)
-    ts_dt = parse_iso_ts(event.get("executedAt") or event.get("createdAt"))
-    if ts_dt is None:
-        ts_dt = datetime.now(timezone.utc)
-    local_dt = ts_dt.astimezone(tzinfo)
-    delay_secs = max(0.0, (datetime.now(timezone.utc) - ts_dt).total_seconds())
-    delay_str = t(state, "card_delay_fmt").format(n=f"{delay_secs:.1f}")
-    time_footer = f"<i>{local_dt.strftime('%H:%M:%S')} · {delay_str}</i>"
+    now_utc = datetime.now(timezone.utc)
+    ts_dt = parse_iso_ts(event.get("executedAt") or event.get("createdAt")) or now_utc
+    delay_secs = max(0.0, (now_utc - ts_dt).total_seconds())
 
-    # 频次脚注：近 1H 该 signer / 该市场 触发了几次告警。recent_matches 是内存窗口，
-    # 遍历 ≤5000 项几十微秒，对热路径无影响。signer 缺失时跳过 signer 行避免显示
-    # "0 次" 误导。
-    window_label = t(state, "window_1h")
-    market_count = state.count_market_alerts(slug=slug, market_id=mid_str, hours=1)
-    count_market_line = t(state, "count_market_fmt").format(
-        window=window_label, n=market_count,
+    # 近 1H 该 signer / 该市场 的历史成交额：整个窗口只扫这一遍，
+    # 各接收方按自己的门槛在 render() 里 bisect 取次数。
+    signer_values, market_values = state.recent_values_for(
+        signer, slug=slug, market_id=mid_str, hours=1,
     )
-    body_lines: List[str] = [
-        t(state, "whale_title"),
-        subject_line,
-        "",
-        market_block,
-        "",
-        action_line,
-    ]
-    if signer:
-        signer_count = state.count_signer_alerts(signer, hours=1)
-        body_lines.append(
-            t(state, "count_signer_fmt").format(window=window_label, n=signer_count)
-        )
-    body_lines.extend([count_market_line, time_footer])
-    text = "\n".join(body_lines)
 
-    # 三个按钮：市场 / 钱包 / 交易哈希
-    buttons: List[Dict[str, str]] = []
-    if market_link:
-        buttons.append({"text": t(state, "view_market"), "url": market_link})
-    if user_link:
-        buttons.append({"text": t(state, "view_wallet"), "url": user_link})
-    if tx_link:
-        buttons.append({"text": t(state, "view_tx"), "url": tx_link})
-
-    # 第二行：屏蔽 / 取消屏蔽该市场。token 记进内存缓存，点按钮时回调能取到标题。
-    rows: List[List[Dict[str, str]]] = []
-    if buttons:
-        rows.append(buttons)
+    # 屏蔽 token 记进内存缓存，点「屏蔽该市场」按钮时回调能取到标题
     block_token = market_block_token(mid_str, slug)
     if block_token:
-        block_title = (parent_clean or raw_title or "").strip()
-        state.remember_market(block_token, block_title)
-        already = state.is_token_blocked_for(chat_id, block_token)
-        block_key = "btn_unblock_market" if already else "btn_block_market"
-        rows.append([{
-            "text": t(state, block_key),
-            "callback_data": f"blk:{block_token}",
-        }])
+        state.remember_market(block_token, (parent_clean or raw_title or "").strip())
 
-    markup: Optional[Dict[str, Any]] = (
-        {"inline_keyboard": rows} if rows else None
+    return MatchCard(
+        market_block=market_block,
+        action_key=action_key,
+        notional_str=fmt_money_full(notional),
+        price_str=f"{fmt_decimal(price * Decimal('100'), 1)}¢" if price > 0 else "-",
+        qty_str=fmt_qty(amount),
+        time_str=ts_dt.astimezone(tzinfo).strftime("%H:%M:%S"),
+        delay_str=f"{delay_secs:.1f}",
+        has_signer=bool(signer),
+        label=label,
+        username=username,
+        short=short_addr(signer) if signer else "",
+        market_link=market_link,
+        user_link=user_link,
+        tx_link=tx_link,
+        block_token=block_token,
+        signer_values=signer_values,
+        market_values=market_values,
     )
 
-    return text, markup
+
+def format_match_alert(
+    event: Dict[str, Any],
+    cfg: Config,
+    state: "RuntimeState",
+    *,
+    resolved_username: str = "",
+    chat_id: Optional[Any] = None,
+) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """给单个接收方渲染一张卡片的便捷入口（测试推送用）。语言取 state.lang。
+    真正的 fanout 走 build_match_card + MatchCard.render，一笔成交只解析一次。"""
+    card = build_match_card(event, cfg, state, resolved_username=resolved_username)
+    return card.render(
+        state.lang,
+        name_mode=state.get_name_display_for(chat_id),
+        threshold=state.get_threshold_for(chat_id) if chat_id is not None else state.threshold_usdt,
+        blocked=state.is_token_blocked_for(chat_id, card.block_token),
+    )
 
 
-async def _dispatch_match(
+def _dispatch_match(
     ev: Dict[str, Any],
     cfg: Config,
     state: "RuntimeState",
@@ -3199,53 +3548,35 @@ async def _dispatch_match(
 ) -> Tuple[bool, int]:
     """
     分发一笔成交告警：主频道（过全局阈值）+ 私聊订阅者（按各自门槛）。
-    单笔的所有副作用都封装在这里，让 monitor_matches 干净。
+
+    只做"定接收方 → 渲染 → 入队"，全程同步、不等 Telegram 应答：真正的发送由
+    Telegram.enqueue 的每 chat 后台 worker 完成，所以这里不会被任何一个慢 / 被限流
+    的 chat 拖住，监控循环可以马上回去拉下一轮。
     notional 由调用方在过滤阶段算好传入，避免重复解析。
-    返回 (是否发到主频道, 发到几个订阅者)。
+    返回 (是否入了主频道的队, 入了几个订阅者的队)。
     """
-    signer = extract_signer(ev) or ""
-    n = state.bump_cumulative(signer) if signer else 0
-
+    signer = extract_signer(ev)
+    market = _market_of(ev)
+    mid = str(market.get("id") or ev.get("marketId") or "")
+    slug = _market_slug_of(market)
     # 市场屏蔽 token：主频道和每个订阅者各自判断是否屏蔽了这个市场。
-    ev_market = ev.get("market") or {}
-    ev_mid = str(ev_market.get("id") or ev.get("marketId") or "")
-    ev_slug = str(
-        ev_market.get("slug")
-        or ev_market.get("urlSlug")
-        or ev_market.get("categorySlug")
-        or ""
-    )
-    block_token = market_block_token(ev_mid, ev_slug)
-
-    # 读已缓存的 GraphQL 用户名（缓存预热由 monitor_matches 在分发前并行做完）。
-    # 这里走同步缓存读取而不是 await，避免 GraphQL 慢/挂时拖垮 dispatch 导致
-    # 事件来不及发就被 max_alert_age_sec 过滤掉、或抛异常时事件已入 seen 永久丢失。
-    resolved_username = predict.cached_username(signer)
-
-    sent_main = False
-    sent_subs = 0
-
-    # 收集本笔事件所有要发的 (target_label, send_coro)。target_label="__main__"
-    # 标记主频道，其它就是 sub_chat_id。先全部构造完，再 asyncio.gather 一次性
-    # 并行发出，把"主+N 订阅者"的发送时间从 sum 压成 max，显著降低人感延迟。
-    targets: List[Tuple[str, Any]] = []
+    block_token = market_block_token(mid, slug)
 
     # 主告警频道：过全局阈值才发；state.paused 时全局静默；屏蔽的市场跳过
-    if (
+    to_main = (
         notional >= state.threshold_usdt
         and not state.paused
         and not state.is_token_blocked_for(state.main_chat_id, block_token)
-    ):
-        text, markup = format_match_alert(
-            ev, cfg, state, cumulative=n,
-            resolved_username=resolved_username,
-            chat_id=state.main_chat_id,
-        )
-        targets.append(("__main__", tg.send(text, reply_markup=markup)))
+    )
 
-    # 私聊订阅者：按各自门槛分发；订阅者 paused 时跳过
-    for sub_chat_id, info in list(state.subscribers.items()):
-        if info.get("paused"):
+    # 私聊订阅者：按各自门槛分发；暂停的、Telegram 已拒收的、屏蔽了该市场的跳过
+    subs: List[Tuple[str, str, str, Decimal]] = []  # (chat_id, lang, name_mode, threshold)
+    for sub_chat_id, info in state.subscribers.items():
+        if info.get("paused") or info.get("unreachable"):
+            continue
+        if sub_chat_id == state.main_chat_id:
+            # 主频道已经在上面按全局设置处理过了。它出现在订阅表里只有一种来历：
+            # TG_CHAT_ID 后来改成了某个以前私聊订阅过的 chat —— 不跳过的话每单发两遍。
             continue
         try:
             sub_threshold = Decimal(str(info.get("threshold_usdt", "0")))
@@ -3253,72 +3584,74 @@ async def _dispatch_match(
             continue
         if notional < sub_threshold:
             continue
-        if state.is_token_blocked_for(sub_chat_id, block_token):
+        sub_blocked = info.get("blocked_markets")
+        if block_token and isinstance(sub_blocked, dict) and block_token in sub_blocked:
             continue
         sub_lang = info.get("lang", state.lang)
-        view = (
-            state if sub_lang == state.lang
-            else dataclass_replace_lang(state, sub_lang)
-        )
-        text, markup = format_match_alert(
-            ev, cfg, view, cumulative=n,
-            resolved_username=resolved_username,
-            chat_id=sub_chat_id,
-        )
-        targets.append(
-            (str(sub_chat_id), tg.send(text, reply_markup=markup, chat_id=sub_chat_id))
-        )
+        sub_mode = info.get("name_display")
+        subs.append((
+            str(sub_chat_id),
+            sub_lang,
+            sub_mode if sub_mode in {"name", "addr"} else "name",
+            sub_threshold,
+        ))
 
-    if targets:
-        results = await asyncio.gather(
-            *(coro for _, coro in targets), return_exceptions=True,
+    if to_main or subs:
+        # 用户名读缓存（缓存预热由 monitor_matches 在分发前并行做完），不在这里 await。
+        card = build_match_card(
+            ev, cfg, state,
+            notional=notional,
+            resolved_username=predict.cached_username(signer),
         )
-        for (label, _), result in zip(targets, results):
-            if isinstance(result, Exception):
-                if label == "__main__":
-                    LOG.warning("[fanout] 主频道发送异常: %s", result)
-                else:
-                    LOG.warning("[fanout] 发给 chat %s 异常: %s", label, result)
-                continue
-            if label == "__main__":
-                sent_main = True
-            else:
-                if result is not None:
-                    sent_subs += 1
-                else:
-                    LOG.warning(
-                        "[fanout] 发给 chat %s 失败（4xx/timeout）— bot 可能被 block 或 chat 失效",
-                        label,
-                    )
+        if to_main:
+            text, markup = card.render(
+                state.lang,
+                name_mode=state.get_name_display_for(state.main_chat_id),
+                threshold=state.threshold_usdt,
+            )
+            tg.enqueue(text, reply_markup=markup)
+        for sub_chat_id, sub_lang, sub_mode, sub_threshold in subs:
+            text, markup = card.render(sub_lang, name_mode=sub_mode, threshold=sub_threshold)
+            tg.enqueue(text, reply_markup=markup, chat_id=sub_chat_id)
 
-    # 记入摘要滚动窗口（聚合用），不影响 alert 发送
+    # 记入滚动窗口（摘要 + 之后卡片上的近 1H 次数），不影响告警发送。
+    # 必须放在渲染之后：卡片上的次数是"历史 + 本笔"，本笔此刻还不能在窗口里。
     if notional > 0:
         try:
-            market = ev.get("market") or {}
-            mid_id = market.get("id") or ev.get("marketId") or ""
-            slug = (
-                market.get("slug")
-                or market.get("urlSlug")
-                or market.get("categorySlug")
-                or ""
-            )
-            title = market_title_of(market) if isinstance(market, dict) else "?"
-            ts = (
-                parse_iso_ts(ev.get("executedAt") or ev.get("createdAt"))
-                or datetime.now(timezone.utc)
-            )
             state.add_match_for_summary(
-                market_title=title,
+                market_title=market_title_of(market),
                 market_slug=slug,
-                market_id=str(mid_id),
+                market_id=mid,
                 value=notional,
                 signer=signer,
-                timestamp=ts,
+                timestamp=(
+                    parse_iso_ts(ev.get("executedAt") or ev.get("createdAt"))
+                    or datetime.now(timezone.utc)
+                ),
             )
         except Exception:
             LOG.exception("[summary] add_match_for_summary 异常（忽略）")
 
-    return sent_main, sent_subs
+    return to_main, len(subs)
+
+
+# seen 落盘节流。本轮有过阈值的成交 → 立刻写，保证重启后绝不重复推送；
+# 只有小单的轮次攒着，最多隔这么久写一次：小单的 seen 丢了也无妨（重启后重新拉到，
+# 重新判断还是不过阈值），没必要为它们每轮整写一遍几百 KB 的文件。
+SEEN_SAVE_INTERVAL_SEC = 10.0
+# 没有过阈值成交时，隔这么久打一行汇总心跳（代替以前每轮一行的日志）。
+MONITOR_HEARTBEAT_SEC = 60.0
+
+
+async def _sleep_or_stop(stop: asyncio.Event, seconds: float) -> None:
+    """睡 seconds 秒，stop 置位就提前醒。seconds <= 0 时也让出一次事件循环。"""
+    if seconds <= 0:
+        await asyncio.sleep(0)
+        return
+    try:
+        await asyncio.wait_for(stop.wait(), timeout=seconds)
+    except asyncio.TimeoutError:
+        pass
 
 
 async def monitor_matches(
@@ -3328,27 +3661,30 @@ async def monitor_matches(
     tg: Telegram,
     stop: asyncio.Event,
 ) -> None:
-    seen: "OrderedDict[str, None]" = load_seen(cfg.seen_state_path, cfg.max_seen_ids)
+    # seen 至少要装得下"一轮最多能拉回来的条数"的两倍：每轮都会把拉回来的整页过一遍，
+    # 页里的旧成交必须还在 seen 里，否则会被当成新成交反复推送。默认的 10000 远大于
+    # 这个下限，这里只是防 MAX_SEEN_IDS 被配得比一页还小。
+    seen_cap = max(cfg.max_seen_ids, 2 * cfg.matches_page_size * cfg.matches_max_pages)
+    seen: "OrderedDict[str, None]" = load_seen(cfg.seen_state_path, seen_cap)
     # 从磁盘加载到了 seen，说明这是重启续跑（不是空白首次部署）。续跑场景下
     # 历史事件已经在 seen 里了，"新事件"自然就是上次保存之后才发生的，可以直接告警。
     resumed_from_disk = bool(seen)
     startup = True
     raw_logged = False  # 只对第一笔事件记一次原始字段，便于调试解码
-
-    await tg.send(
-        f"{t(state, 'match_started')}\n"
-        f"{t(state, 'threshold')}: <b>${fmt_decimal(state.threshold_usdt, 2)} USDT</b>\n"
-        f"Mode: <code>matches</code> ｜ Poll: <code>{cfg.poll_interval_sec}s</code>\n"
-        f"{t(state, 'open_menu_hint')}",
-        silent=True,
-        reply_markup=_persistent_keyboard(),
-    )
+    seen_dirty = False
+    last_seen_save = time.monotonic()
+    consecutive_errors = 0
+    heartbeat = dict.fromkeys(("polls", "new", "filtered", "main", "subs"), 0)
+    heartbeat_since = time.monotonic()
 
     while not stop.is_set():
+        round_started = time.monotonic()
+        backoff = 0.0
         try:
             # 首次启动且 seen 为空时，只拉一页 seed，避免 fetch_new_matches 因为
             # 没有"已知"事件而连翻 max_pages 把全站历史都拉下来。
-            max_pages = 1 if (startup and not resumed_from_disk) else cfg.matches_max_pages
+            seeding = startup and not resumed_from_disk
+            max_pages = 1 if seeding else cfg.matches_max_pages
 
             fetched, hit_max = await predict.fetch_new_matches(
                 seen_ids=seen,
@@ -3356,7 +3692,8 @@ async def monitor_matches(
                 max_pages=max_pages,
             )
 
-            if hit_max:
+            # seed 那一轮只拉一页、必然"翻满"，不算追不上
+            if hit_max and not seeding:
                 LOG.warning(
                     "fetch_new_matches 翻满 %d 页仍未追上 seen — "
                     "成交速率高于轮询能力，考虑减小 POLL_INTERVAL_SEC 或增大 MATCHES_MAX_PAGES",
@@ -3373,12 +3710,16 @@ async def monitor_matches(
                     raw_dump = repr(ev0)
                 LOG.info("[match raw event] %s", raw_dump[:4000])
                 # 列出我们目前提取出来的关键字段，跟原始 JSON 对照
+                taker0 = ev0.get("taker") if isinstance(ev0.get("taker"), dict) else {}
                 LOG.info(
                     "[match parsed] tx=%s signer=%s amount=%s price=%s notional=%s",
                     extract_tx_hash(ev0),
                     extract_signer(ev0),
-                    to_decimal(ev0.get("amountFilled") or (ev0.get("taker") or {}).get("amount"), cfg.shares_wei_decimals),
-                    to_decimal(ev0.get("priceExecuted") or (ev0.get("taker") or {}).get("price"), cfg.usdt_wei_decimals),
+                    to_decimal(ev0.get("amountFilled") or taker0.get("amount"), cfg.shares_wei_decimals),
+                    to_decimal(
+                        ev0.get("priceExecuted") or taker0.get("price"),
+                        cfg.usdt_wei_decimals, wei_floor=PRICE_WEI_FLOOR,
+                    ),
                     event_value_usdt(ev0, cfg),
                 )
                 raw_logged = True
@@ -3386,34 +3727,50 @@ async def monitor_matches(
             # 关键：所有拉到的事件先记 seen（不管金额大小）。否则低于阈值的小单
             # 永远不进 seen，会被下一轮重复拉取、重复解析、重复打日志——
             # 行情清淡时等于每轮都在做无用功，还可能虚假触发 hit_max。
+            # 接口按时间倒序返回，这里反过来按"旧 → 新"处理：seen 的淘汰顺序、
+            # 后面的发送顺序都跟成交的先后一致。
             fetched_n = len(fetched)
             new_events: List[Dict[str, Any]] = []
-            for eid, ev in fetched:
+            for eid, ev in reversed(fetched):
                 if eid in seen:
                     continue
                 seen[eid] = None
                 new_events.append(ev)
             new_n = len(new_events)
+            if new_n:
+                seen_dirty = True
 
-            while len(seen) > cfg.max_seen_ids:
+            while len(seen) > seen_cap:
                 seen.popitem(last=False)
 
             # 客户端按 notional value 过滤。门槛取"全局 + 所有订阅者中最低值"，
             # 让每个订阅者都能拿到 ≥ 自己门槛的成交。后续在分发处再按各自门槛二次筛。
             # notional 在这里算一次，随事件一路传到 _dispatch_match，不再重复解析。
+            # 绝大多数轮次没有新成交，那时连最低门槛都不用算。
             min_threshold = state.threshold_usdt
-            for _info in state.subscribers.values():
-                try:
-                    sub_th = Decimal(str(_info.get("threshold_usdt", "0")))
-                    if sub_th > 0 and sub_th < min_threshold:
-                        min_threshold = sub_th
-                except (InvalidOperation, ValueError, TypeError):
-                    continue
             fresh: List[Tuple[Dict[str, Any], Decimal]] = []
-            for ev in new_events:
-                notional = event_value_usdt(ev, cfg)
-                if notional >= min_threshold:
-                    fresh.append((ev, notional))
+            if new_events:
+                for _cid, _info in state.subscribers.items():
+                    # Telegram 已拒收的订阅者、主频道残留的订阅条目都不会被分发，
+                    # 不参与拉低门槛
+                    if _info.get("unreachable") or _cid == state.main_chat_id:
+                        continue
+                    try:
+                        sub_th = Decimal(str(_info.get("threshold_usdt", "0")))
+                        if sub_th > 0 and sub_th < min_threshold:
+                            min_threshold = sub_th
+                    except (InvalidOperation, ValueError, TypeError):
+                        continue
+                for ev in new_events:
+                    try:
+                        notional = event_value_usdt(ev, cfg)
+                    except Exception:
+                        # 单笔解码异常不能连累同一批的其它成交（它们已经进了 seen，
+                        # 这一轮不处理就再也不会被处理）
+                        LOG.exception("[matches] 成交金额解码异常，跳过这一笔")
+                        continue
+                    if notional >= min_threshold:
+                        fresh.append((ev, notional))
             filtered_n = len(fresh)
 
             # 实时性过滤：丢掉 executedAt 距 now 超过 max_alert_age_sec 的事件。
@@ -3443,12 +3800,7 @@ async def monitor_matches(
             # - startup + 有 seen 文件（重启续跑）→ "fresh" 是上次保存后的新单 → 发
             # - startup + 无 seen 文件（首次部署 / 状态丢失）→ 默认静默 seed，
             #   除非显式 ALERT_ON_STARTUP=true 让用户主动选择补推历史
-            if not startup:
-                should_alert = True
-            elif resumed_from_disk:
-                should_alert = True
-            else:
-                should_alert = cfg.alert_on_startup  # 默认 False → 静默 seed
+            should_alert = (not seeding) or cfg.alert_on_startup
 
             sent_main = 0
             sent_subs = 0
@@ -3459,8 +3811,8 @@ async def monitor_matches(
                     len(fresh),
                 )
             elif fresh:
-                # 分发前并行预热 GraphQL 用户名缓存：dispatch 热路径只读缓存
-                # 不再 await，避免任何 GraphQL 抖动影响发推。所有异常吞掉，
+                # 分发前并行预热 GraphQL 用户名缓存：dispatch 只读缓存不 await，
+                # 避免任何 GraphQL 抖动影响发推。所有异常吞掉，
                 # 拿不到用户名的事件自然 fallback 到短地址。
                 unique_signers = {extract_signer(ev) for ev, _ in fresh}
                 unique_signers.discard("")
@@ -3470,22 +3822,24 @@ async def monitor_matches(
                         return_exceptions=True,
                     )
 
-                # 接口通常按 executedAt DESC 排序，反转后按时间先后发送。
-                for ev, notional in reversed(fresh):
+                # fresh 已经是"旧 → 新"，按成交先后入队。
+                for ev, notional in fresh:
                     try:
-                        sent_to_main, sent_to_subs = await _dispatch_match(
+                        to_main, to_subs = _dispatch_match(
                             ev, cfg, state, tg, predict, notional,
                         )
-                        sent_main += int(sent_to_main)
-                        sent_subs += sent_to_subs
+                        sent_main += int(to_main)
+                        sent_subs += to_subs
                     except Exception:
                         LOG.exception(
                             "[matches] 单笔事件分发异常 tx=%s — 继续下一笔",
                             extract_tx_hash(ev)[:16],
                         )
 
-            # 每轮总结：写一行 INFO 日志 + 把统计存进 state.last_iter_stats 便于排障
-            iter_stats = {
+            # 每轮统计存进 state.last_iter_stats 便于排障。日志则只在"有过阈值的
+            # 成交"时逐轮打 INFO；其余轮次（0.2s 一轮，绝大多数什么都没发生）汇总成
+            # 每分钟一行心跳，不再每秒刷 5 行。要逐轮看就把 LOG_LEVEL 调成 DEBUG。
+            state.last_iter_stats = {
                 "ts": datetime.now(timezone.utc).isoformat(),
                 "fetched": fetched_n,
                 "new": new_n,
@@ -3497,30 +3851,67 @@ async def monitor_matches(
                 "sent_subs": sent_subs,
                 "global_threshold": str(state.threshold_usdt),
             }
-            state.last_iter_stats = iter_stats
-            LOG.info(
-                "[matches] fetched=%d new=%d filtered=%d(min_th=$%s) fresh=%d → main=%d subs=%d/%d",
+            LOG.log(
+                logging.INFO if fresh else logging.DEBUG,
+                "[matches] fetched=%d new=%d filtered=%d(min_th=$%s) fresh=%d"
+                " → 入队 main=%d subs=%d/%d",
                 fetched_n, new_n, filtered_n, min_threshold, len(fresh),
                 sent_main, sent_subs, len(state.subscribers),
             )
+            heartbeat["polls"] += 1
+            heartbeat["new"] += new_n
+            heartbeat["filtered"] += filtered_n
+            heartbeat["main"] += sent_main
+            heartbeat["subs"] += sent_subs
+            now_mono = time.monotonic()
+            if now_mono - heartbeat_since >= MONITOR_HEARTBEAT_SEC:
+                LOG.info(
+                    "[matches] 心跳：近 %.0fs 轮询 %d 次，新成交 %d 条，"
+                    "过阈值 %d 条 → 入队 main=%d subs=%d；待发 %d 条",
+                    now_mono - heartbeat_since,
+                    heartbeat["polls"], heartbeat["new"],
+                    heartbeat["filtered"], heartbeat["main"], heartbeat["subs"],
+                    tg.pending_alerts(),
+                )
+                heartbeat = dict.fromkeys(heartbeat, 0)
+                heartbeat_since = now_mono
 
             startup = False
 
             # seen 落盘放到线程池：文件可到几百 KB，同步写会卡住整个事件循环
-            # （包括 Telegram 应答和 fanout）。
-            if new_n:
+            # （包括 Telegram 应答和 fanout）。节流规则见 SEEN_SAVE_INTERVAL_SEC。
+            if seen_dirty and (
+                filtered_n or now_mono - last_seen_save >= SEEN_SAVE_INTERVAL_SEC
+            ):
                 await asyncio.to_thread(save_seen, cfg.seen_state_path, seen)
+                seen_dirty = False
+                last_seen_save = time.monotonic()
+
+            consecutive_errors = 0
 
         except Exception:
             # 监控异常只记日志，不再往 Telegram 推"中断/恢复"提醒
             # （用户反馈是噪音；API 抖动靠 get() 的退避重试自愈即可）。
-            LOG.exception("监控成交大单出错")
-            await asyncio.sleep(min(30, max(1, cfg.poll_interval_sec * 2)))
+            # 连续失败时退避拉长到最多 30s：API key 失效这类"重试也没用"的错误，
+            # 不至于每秒打一屏 traceback、每秒白发一次请求。
+            consecutive_errors += 1
+            backoff = min(30.0, float(2 ** min(consecutive_errors - 1, 5)))
+            LOG.exception(
+                "监控成交大单出错（连续第 %d 次，%.0fs 后重试）", consecutive_errors, backoff,
+            )
 
-        try:
-            await asyncio.wait_for(stop.wait(), timeout=cfg.poll_interval_sec)
-        except asyncio.TimeoutError:
-            pass
+        if backoff:
+            await _sleep_or_stop(stop, backoff)
+        else:
+            # 固定周期：从本轮开始时刻算，扣掉这一轮已经花掉的时间。以前是"干完活再睡
+            # 满一个 interval"，实际周期 = interval + 请求耗时，达不到配置的轮询频率。
+            await _sleep_or_stop(
+                stop, cfg.poll_interval_sec - (time.monotonic() - round_started),
+            )
+
+    # 走到这里是 stop 置位后的正常收尾（被 cancel 不会到这）：把攒着的 seen 写掉。
+    if seen_dirty:
+        save_seen(cfg.seen_state_path, seen)
 
 
 # -------------------- 每小时摘要 --------------------
@@ -3582,22 +3973,27 @@ def _parse_duration(raw: str) -> Optional[int]:
 
 
 def format_summary_alert(
-    summary: Dict[str, Any], cfg: Config, state: "RuntimeState"
+    summary: Dict[str, Any],
+    cfg: Config,
+    state: "RuntimeState",
+    *,
+    lang: Optional[str] = None,
 ) -> str:
-    """渲染摘要消息。"""
-    label = _format_duration_label(int(summary["window_seconds"]), state.lang)
+    """渲染摘要消息。lang 不传 = 主频道 / 全局语言；私聊里手动查摘要时传订阅者自己的。"""
+    lang = lang or state.lang
+    label = _format_duration_label(int(summary["window_seconds"]), lang)
     lines: List[str] = [
-        t(state, "summary_title"),
+        tr(lang, "summary_title"),
         "",
-        t(state, "summary_period_fmt").format(label=label),
-        f"{t(state, 'summary_total_count')}：<b>{summary['count']}</b>",
-        f"{t(state, 'summary_total_value')}：<b>${fmt_decimal(summary['total_value'], 0)}</b>",
-        f"{t(state, 'summary_max_trade')}：<b>${fmt_decimal(summary['max_value'], 0)}</b>"
+        tr(lang, "summary_period_fmt").format(label=label),
+        f"{tr(lang, 'summary_total_count')}：<b>{summary['count']}</b>",
+        f"{tr(lang, 'summary_total_value')}：<b>${fmt_decimal(summary['total_value'], 0)}</b>",
+        f"{tr(lang, 'summary_max_trade')}：<b>${fmt_decimal(summary['max_value'], 0)}</b>"
         f" · {normalize_text(summary['max_title'])}",
         "",
-        f"{t(state, 'summary_top_markets')}：",
+        f"{tr(lang, 'summary_top_markets')}：",
     ]
-    unit = t(state, "shares_unit")
+    unit = tr(lang, "shares_unit")
     for i, mkt in enumerate(summary.get("top_markets") or [], start=1):
         title_safe = normalize_text(mkt["title"])
         link = _render_template(
@@ -3654,16 +4050,18 @@ async def summary_runner(
             if window <= 0:
                 continue
             # auto summary 只算"汇总基线"之后的成交 — 用户刚切了档位/恢复推送时，
-            # 不会被历史回放刷屏
-            summary = state.summarize_window(window, respect_baseline=True)
+            # 不会被历史回放刷屏。口径 = 主频道自己的阈值 + 屏蔽表，也就是这段时间
+            # 主频道实际推过的那些大单，不掺订阅者更低门槛下的小单。
+            summary = state.summarize_for(
+                state.main_chat_id, window, respect_baseline=True,
+            )
             if not summary:
                 LOG.info(
                     "[summary] iter=%d 过去 %ds 无大单，跳过",
                     iteration, window,
                 )
-                # 同时也清掉太老的 recent_matches
-                cutoff = datetime.now(timezone.utc) - timedelta(days=1)
-                state.recent_matches = [m for m in state.recent_matches if m["ts"] >= cutoff]
+                # 同时也清掉太老的滚动窗口记录
+                state.prune_recent()
                 continue
             if state.paused:
                 LOG.info("[summary] iter=%d 主频道已暂停，跳过推送", iteration)
@@ -3680,14 +4078,63 @@ async def summary_runner(
             LOG.exception("[summary] iter=%d 失败", iteration)
 
 
-async def main() -> None:
-    cfg = Config.from_env()
-    state = RuntimeState.from_config(cfg)
+# 退出时给监控任务跑完当前这一轮、以及把出站队列发完的时间上限（秒）。
+SHUTDOWN_MONITOR_GRACE_SEC = 5.0
+SHUTDOWN_FLUSH_SEC = 5.0
+# _supervise：重启退避的上限；任务稳定跑满这么久之后再出事，退避从头算。
+SUPERVISE_MAX_BACKOFF_SEC = 300.0
+SUPERVISE_STABLE_SEC = 600.0
 
+
+async def _supervise(
+    name: str,
+    factory: Callable[[], Awaitable[None]],
+    stop: asyncio.Event,
+) -> None:
+    """守护一个常驻任务：被没兜住的异常带走时，记日志、退避后原地重启。
+
+    监控 / 命令 / 摘要三个任务的循环里各自都兜了异常，正常永远走不到这里，这是最后
+    一道保险。以前任何一个任务意外退出，进程照常活着却少了一条腿 —— 比如监控任务
+    没了但命令照样能回，看着一切正常，实际一单都不会再推，只能等人发现后手动重启。
+    任务自己正常 return 不重启：要么是收到了停止信号，要么是它主动放弃（命令机器人
+    遇到 token 无效 401）。重启只写日志，不往 Telegram 发任何提醒。
+    """
+    delay = 1.0
+    while True:
+        started = time.monotonic()
+        try:
+            await factory()
+            return
+        except Exception:
+            if stop.is_set():
+                LOG.exception("常驻任务 %s 在退出过程中抛了异常（忽略）", name)
+                return
+            if time.monotonic() - started >= SUPERVISE_STABLE_SEC:
+                delay = 1.0
+            LOG.exception("常驻任务 %s 意外退出，%.0fs 后原地重启", name, delay)
+        await _sleep_or_stop(stop, delay)
+        if stop.is_set():
+            return
+        delay = min(delay * 2, SUPERVISE_MAX_BACKOFF_SEC)
+
+
+async def main() -> None:
+    # 先读 .env、配好日志，再加载 Config / RuntimeState：LOG_LEVEL 可能就写在 .env 里；
+    # 而加载阶段打的 INFO 日志（从磁盘恢复了哪些订阅者、各自阈值多少）在 basicConfig
+    # 之前发出去是直接被丢掉的。
+    load_dotenv()
     logging.basicConfig(
         level=os.getenv("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    # httpx 在 INFO 级会把每个请求的完整 URL 打进日志。Telegram 的 URL 里带 bot token
+    # （https://api.telegram.org/bot<token>/sendMessage），等于把 token 明文写进
+    # Railway 日志；0.2s 一轮的轮询还会每秒多刷 5 行。无论 LOG_LEVEL 设多低都压到 WARNING。
+    for noisy in ("httpx", "httpcore"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+    cfg = Config.from_env()
+    state = RuntimeState.from_config(cfg)
 
     LOG.info(
         "启动配置: threshold=%s poll=%ss subscribers=%d",
@@ -3746,38 +4193,70 @@ async def main() -> None:
         predict = Predict(cfg, client)
         bot = TelegramBot(cfg, state, tg, client, predict)
 
-        tasks: List[asyncio.Task[Any]] = []
+        def _on_chat_unreachable(chat_id: str, reason: str) -> None:
+            # Telegram 明确拒收的订阅者（拉黑 / 注销 / 被踢）：打上标记，之后的 fanout
+            # 跳过它，不再每单白发一次请求、白打两行错误日志。对方回来发命令会自动恢复。
+            if state.mark_unreachable(chat_id):
+                LOG.warning(
+                    "[subscribers] chat_id=%s 发不进去（%s），暂停给它推送；"
+                    "对方再次使用 bot 时自动恢复",
+                    chat_id, reason[:120],
+                )
+                state.persist()
 
-        # 成交大单监控（始终运行，盘口监控已移除）。
-        tasks.append(
-            asyncio.create_task(
-                monitor_matches(cfg, state, predict, tg, stop)
-            )
+        tg.on_chat_unreachable = _on_chat_unreachable
+
+        # 启动通知：每个进程只发一次。（不放在 monitor_matches 里 —— 那个任务万一被
+        # _supervise 原地重启，不该再往主频道报一遍"已启动"。）
+        await tg.send(
+            f"{t(state, 'match_started')}\n"
+            f"{t(state, 'threshold')}: <b>${fmt_decimal(state.threshold_usdt, 2)} USDT</b>\n"
+            f"Mode: <code>matches</code> ｜ Poll: <code>{cfg.poll_interval_sec}s</code>\n"
+            f"{t(state, 'open_menu_hint')}",
+            silent=True,
+            reply_markup=_persistent_keyboard(),
         )
 
-        # 菜单/命令处理任务，与监控任务并行。
-        tasks.append(asyncio.create_task(bot.run(stop)))
+        def _spawn(name: str, factory: Callable[[], Awaitable[None]]) -> "asyncio.Task[None]":
+            return asyncio.create_task(_supervise(name, factory, stop), name=name)
 
+        # 成交大单监控（始终运行，盘口监控已移除）。
+        monitor_task = _spawn(
+            "monitor_matches", lambda: monitor_matches(cfg, state, predict, tg, stop),
+        )
+        # 菜单/命令处理任务，与监控任务并行。
+        bot_task = _spawn("telegram_bot", lambda: bot.run(stop))
         # 每 N 秒推一次摘要。state.summary_interval_sec=0 时任务空转直到被打开。
-        tasks.append(asyncio.create_task(summary_runner(cfg, state, tg, stop)))
+        summary_task = _spawn(
+            "summary_runner", lambda: summary_runner(cfg, state, tg, stop),
+        )
 
         await stop.wait()
 
-        for task in tasks:
-            task.cancel()
-
-        await asyncio.gather(*tasks, return_exceptions=True)
-
-        # SIGTERM 抵达后，pending Telegram callback 可能刚把订阅者阈值改完但还没
-        # 走到 self.state.persist()。这里在所有 task 退出后再强制写一次，确保
-        # 用户最后一次操作不会因为容器被强杀而丢失。
+        # 收尾按"丢了有多疼"排序：平台从发停止信号到强杀之间留的时间可能很短，
+        # 越重要的越先做。
+        # 1) 命令长轮询和摘要任务直接取消，随即把 runtime state 落盘。SIGTERM 抵达时
+        #    pending 的 Telegram callback 可能刚把订阅者阈值改完但还没走到 persist()，
+        #    这一步保证用户最后一次操作不会因为容器被强杀而丢失。
+        bot_task.cancel()
+        summary_task.cancel()
+        await asyncio.gather(bot_task, summary_task, return_exceptions=True)
         try:
             state.persist()
             LOG.info("[persist] final flush on shutdown ok")
         except Exception as exc:
             LOG.warning("[persist] final flush on shutdown 失败: %s", exc)
 
+        # 2) 监控任务留一点时间跑完当前这一轮（已经拉回来的成交照常入队、seen 落盘），
+        #    超时再强行取消。
+        await asyncio.wait({monitor_task}, timeout=SHUTDOWN_MONITOR_GRACE_SEC)
+        monitor_task.cancel()
+        await asyncio.gather(monitor_task, return_exceptions=True)
+
+        # 3) 已经入队的告警尽量发完，最后才是停止通知。
+        await tg.flush(SHUTDOWN_FLUSH_SEC)
         await tg.send(t(state, "stopped"), silent=True)
+
 
 
 if __name__ == "__main__":

@@ -29,7 +29,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from itertools import chain
-from typing import Any, Awaitable, Callable, Deque, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Deque, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
@@ -216,7 +217,7 @@ class RuntimeState:
     # 主告警频道是否暂停。True 时全局停推（fanout 仍按订阅 paused 字段为各 DM 独立判断）。
     # 持久化在 runtime_state.json，重启续跑自动恢复。
     paused: bool = False
-    # 主告警频道的"交易者展示模式": "name" = GraphQL 解析用户名优先，
+    # 主告警频道的"交易者展示模式": "name" = Predict 显示名优先（查不到才退回短地址），
     # "addr" = 直接显示短地址 0xabc…123。DM 各自在 subscribers[cid]["name_display"]。
     name_display: str = "name"
     # 摘要轮播间隔（秒），可以 /set_summary 动态改并写盘
@@ -899,6 +900,22 @@ def short_addr(addr: Any) -> str:
     return f"{s[:6]}…{s[-6:]}"
 
 
+# 钱包地址（EVM）：0x + 40 位十六进制
+_WALLET_ADDRESS_RE = re.compile(r"0x[0-9a-fA-F]{40}")
+
+
+def _header_int(headers: Any, name: str) -> Optional[int]:
+    """读一个非负整数的响应头（如 RateLimit-Remaining），没有或不是数字返回 None。"""
+    raw = headers.get(name)
+    if raw is None:
+        return None
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
 def market_block_token(market_id: Any = "", slug: Any = "") -> str:
     """为"屏蔽某市场"算一个稳定且短的 token（优先 market_id，回退 slug）。
 
@@ -946,54 +963,6 @@ def save_seen(path: str, seen: "OrderedDict[str, None]") -> None:
         os.replace(tmp, path)
     except Exception as exc:
         LOG.warning("保存 seen 状态失败 (%s): %s", path, exc)
-
-
-def extract_username(event: Dict[str, Any]) -> str:
-    """从 taker / event / user 嵌套字段里取 username，找不到返回空串。
-
-    Predict 的实际字段名不一定是 username — 一并尝试 handle / alias /
-    nickname / displayName 等常见变体，覆盖更多可能的 schema。
-    """
-    taker = event.get("taker") if isinstance(event.get("taker"), dict) else {}
-    user = taker.get("user") if isinstance(taker.get("user"), dict) else {}
-    profile = taker.get("profile") if isinstance(taker.get("profile"), dict) else {}
-    account = taker.get("account") if isinstance(taker.get("account"), dict) else {}
-
-    candidates = (
-        # taker 直接挂的
-        taker.get("username"),
-        taker.get("name"),
-        taker.get("displayName"),
-        taker.get("handle"),
-        taker.get("alias"),
-        taker.get("nickname"),
-        # taker.user.*
-        user.get("username"),
-        user.get("name"),
-        user.get("displayName"),
-        user.get("handle"),
-        user.get("nickname"),
-        # taker.profile.*
-        profile.get("username"),
-        profile.get("name"),
-        profile.get("displayName"),
-        profile.get("handle"),
-        # taker.account.*
-        account.get("username"),
-        account.get("name"),
-        account.get("handle"),
-        # event 顶层
-        event.get("takerUsername"),
-        event.get("takerName"),
-        event.get("username"),
-    )
-    for c in candidates:
-        if c:
-            s = str(c).strip()
-            # 过滤明显是地址的（0x 开头 + 长度），username 不会长这样
-            if s and not (s.startswith("0x") and len(s) >= 20):
-                return s
-    return ""
 
 
 _SLUG_ACRONYMS: frozenset = frozenset({
@@ -1676,15 +1645,26 @@ class Telegram:
 
 
 class Predict:
-    GRAPHQL_URL = "https://graphql.predict.fun/graphql"
-    # 地址→用户名缓存：命中名字缓存 24h，未命中（空）缓存 1h 让用户改名后能续到
+    # ---- 钱包地址 → Predict 显示名（告警卡片抬头用）----
+    # 成交事件里只有地址、没有名字，名字要拿地址另查：官方接口 GET /v1/account/{address}，
+    # 跟轮询成交用同一把 API key。不要改去查网站内部的 graphql.predict.fun：它在
+    # Cloudflare 防火墙后面，服务器发过去的请求会被 403 拦掉，结果就是卡片上永远只有短地址。
+    #
+    # 缓存：查到名字的记 24h；没名字的（没设置过资料 / 地址没有钱包）记 1h，
+    # 这样对方之后起了名字，1h 内就能跟上。
     _USERNAME_TTL_HIT = 24 * 3600
     _USERNAME_TTL_MISS = 3600
-    _USERNAME_CACHE_MAX = 5000
-    # GraphQL 熔断：连续失败这么多次后歇一会儿。用户名查询排在"发告警"前面等结果，
-    # 接口挂了的时候不熔断的话，每一批新钱包的告警都要白等满 1.5s 超时。
-    _GRAPHQL_FAIL_LIMIT = 3
-    _GRAPHQL_COOLDOWN_SEC = 60.0
+    _USERNAME_CACHE_MAX = 20000
+    # 查询排在"发告警"前面等结果，所以单次只等这么久、不重试；
+    # 一批告警总共最多等 _USERNAME_WARM_SEC，到点没查完的转后台，这批先按短地址发。
+    _USERNAME_TIMEOUT_SEC = 1.5
+    _USERNAME_WARM_SEC = 2.0
+    # 同时在途的查询数：一批里冒出几十个新钱包时，不把请求一口气全砸出去
+    _USERNAME_CONCURRENCY = 8
+    # 熔断：连续失败这么多次后歇一会儿。接口挂了的时候不熔断的话，
+    # 每一批新钱包的告警都要白等满超时。
+    _USERNAME_FAIL_LIMIT = 3
+    _USERNAME_COOLDOWN_SEC = 60.0
 
     def __init__(self, cfg: Config, client: httpx.AsyncClient) -> None:
         self.cfg = cfg
@@ -1697,73 +1677,181 @@ class Predict:
         self._rate_log_last = 0.0
         # address_lower → (name, fetched_at_monotonic)。按写入顺序淘汰，限 _USERNAME_CACHE_MAX 条
         self._username_cache: Dict[str, Tuple[str, float]] = {}
-        self._graphql_fails = 0
-        self._graphql_down_until = 0.0
+        # address_lower → 正在跑的查询。同一个地址不重复发请求；也负责持有后台查询的引用
+        self._username_tasks: Dict[str, "asyncio.Task[str]"] = {}
+        self._username_sem = asyncio.Semaphore(self._USERNAME_CONCURRENCY)
+        self._username_fails = 0
+        # 这个时刻之前不发查询（熔断 / 限速额度快用完），期间新钱包的告警显示短地址
+        self._username_paused_until = 0.0
 
-    def _graphql_failed(self) -> None:
-        self._graphql_fails += 1
-        if self._graphql_fails >= self._GRAPHQL_FAIL_LIMIT:
-            self._graphql_fails = 0
-            self._graphql_down_until = time.monotonic() + self._GRAPHQL_COOLDOWN_SEC
+    def _pause_usernames(self, seconds: float, reason: str) -> None:
+        now = time.monotonic()
+        already_paused = now < self._username_paused_until
+        self._username_paused_until = max(self._username_paused_until, now + seconds)
+        if not already_paused:  # 并发的几个查询会前后脚撞上同一个原因，只报一次
             LOG.warning(
-                "[graphql] 连续 %d 次失败，暂停用户名查询 %.0fs（期间告警直接显示短地址）",
-                self._GRAPHQL_FAIL_LIMIT, self._GRAPHQL_COOLDOWN_SEC,
+                "[username] %s，暂停用户名查询 %.0fs（期间新钱包的告警显示短地址）",
+                reason, seconds,
             )
 
+    def _username_failed(self) -> None:
+        self._username_fails += 1
+        if self._username_fails >= self._USERNAME_FAIL_LIMIT:
+            self._username_fails = 0
+            self._pause_usernames(
+                self._USERNAME_COOLDOWN_SEC, f"连续 {self._USERNAME_FAIL_LIMIT} 次查询失败",
+            )
+
+    def _watch_username_quota(self, resp: httpx.Response) -> None:
+        """看响应里的 RateLimit-* 头，额度见底之前先停手，等这一分钟的窗口翻篇。
+
+        Predict 按 app 限速（同一个 app 的所有 key、所有程序共用），固定一分钟一个窗口；
+        /v1/account 属于"其它接口"那一档，跟轮询成交的"交易接口"档分开计数。
+        超限返回 429 且不带 Retry-After，要等多久看 RateLimit-Reset（距窗口重置的秒数）。
+        """
+        reset = _header_int(resp.headers, "RateLimit-Reset")
+        # +1s：Reset 是取整过的秒数，踩着点重试容易还落在旧窗口里
+        wait = float(min(reset, 60) if reset is not None else 60) + 1.0
+        if resp.status_code == 429:
+            self._pause_usernames(wait, "触发 Predict 限速（429）")
+            return
+        remaining = _header_int(resp.headers, "RateLimit-Remaining")
+        limit = _header_int(resp.headers, "RateLimit-Limit")
+        if remaining is None or limit is None:
+            return
+        # 留一成不用：一是在途的并发请求也在吃额度，二是别把共用同一个 app 的其它程序挤到 429
+        reserve = min(max(2 * self._USERNAME_CONCURRENCY, limit // 10), limit // 2)
+        if remaining <= reserve:
+            self._pause_usernames(wait, f"这一分钟的接口额度只剩 {remaining}/{limit}")
+
+    def _fresh_username(self, key: str, now: float) -> Optional[str]:
+        """缓存里还没过期的名字（空串 = 查过、确实没名字）；没查过或已过期返回 None。"""
+        cached = self._username_cache.get(key)
+        if cached is None:
+            return None
+        name, ts = cached
+        ttl = self._USERNAME_TTL_HIT if name else self._USERNAME_TTL_MISS
+        return name if now - ts < ttl else None
+
     async def resolve_username(self, address: str) -> str:
-        """从 graphql.predict.fun 查 account.name，返回用户名，找不到返回空串。
-        24h 命中缓存 / 1h 未命中缓存，避免每条 alert 都打一次 GraphQL。"""
+        """查一个钱包地址在 Predict 上的显示名，没名字 / 查不到返回空串。
+
+        走官方接口 GET /v1/account/{address}：200 的 data.name 就是显示名（没设置过
+        资料的钱包是 null），404 = 这个地址在 Predict 上没有钱包。结果进缓存。
+        查询失败（超时 / 5xx / key 无效 / 限速）不抛异常：有过期的旧名字就先用旧的，
+        没有就返回空串，卡片退回显示短地址。
+        """
         if not address:
             return ""
         key = address.lower()
-        now = time.monotonic()
+        fresh = self._fresh_username(key, time.monotonic())
+        if fresh is not None:
+            return fresh
         cached = self._username_cache.get(key)
-        if cached is not None:
-            name, ts = cached
-            ttl = self._USERNAME_TTL_HIT if name else self._USERNAME_TTL_MISS
-            if now - ts < ttl:
-                return name
         stale = cached[0] if cached else ""
-        if now < self._graphql_down_until:
-            return stale  # 熔断中：不发请求，有旧值用旧值
-        payload = {
-            "query": "query G($a: Address!) { account(address: $a) { name } }",
-            "variables": {"a": address},
-        }
-        try:
-            resp = await self.client.post(
-                self.GRAPHQL_URL,
-                json=payload,
-                headers={"content-type": "application/json"},
-                timeout=httpx.Timeout(1.5),
+        if not _WALLET_ADDRESS_RE.fullmatch(address):
+            return stale  # 不是钱包地址，接口查不了；也避免把怪东西拼进 URL
+        async with self._username_sem:
+            # 暂停中：不发请求。放在拿到并发名额之后才判断，
+            # 是因为排队的这会儿，前面的查询可能刚把暂停触发了。
+            if time.monotonic() < self._username_paused_until:
+                return stale
+            try:
+                resp = await self.client.get(
+                    f"{self.cfg.predict_api_base}/v1/account/{address}",
+                    headers=self.headers,
+                    timeout=httpx.Timeout(self._USERNAME_TIMEOUT_SEC),
+                )
+            except Exception as exc:
+                LOG.warning("[username] 查询 %s 网络异常: %r", short_addr(address), exc)
+                self._username_failed()
+                return stale
+
+        self._watch_username_quota(resp)
+        status = resp.status_code
+        if status == 429:
+            return stale
+        if status == 200:
+            try:
+                body = resp.json()
+            except Exception:
+                body = None
+            data = body.get("data") if isinstance(body, dict) else None
+            if not isinstance(data, dict):
+                LOG.warning(
+                    "[username] 查询 %s 返回的不是预期格式: %s",
+                    short_addr(address), resp.text[:160],
+                )
+                self._username_failed()
+                return stale
+            # 名字是对方自己填的：压成一行；长得像完整地址的不当名字用（卡片上短地址更好认）
+            name = " ".join(str(data.get("name") or "").split())
+            if _WALLET_ADDRESS_RE.fullmatch(name):
+                name = ""
+        elif status in (404, 410):
+            name = ""
+        elif status == 400:
+            # 接口不认这个地址：当"没名字"记下来，不然这个钱包每次成交都要白查一次
+            LOG.warning(
+                "[username] 查询 %s 被接口拒绝 (400): %s", short_addr(address), resp.text[:160],
             )
-        except Exception as exc:
-            LOG.warning("[graphql] resolve_username %s 网络异常: %s", address[:10], exc)
-            self._graphql_failed()
+            name = ""
+        else:
+            hint = "（检查 PREDICT_API_KEY）" if status in (401, 403) else ""
+            LOG.warning(
+                "[username] 查询 %s 失败 status=%s%s: %s",
+                short_addr(address), status, hint, resp.text[:160],
+            )
+            self._username_failed()
             return stale
-        if resp.status_code != 200:
-            LOG.warning("[graphql] resolve_username %s status=%s", address[:10], resp.status_code)
-            self._graphql_failed()
-            return stale
-        try:
-            data = resp.json()
-        except Exception:
-            self._graphql_failed()
-            return stale
-        self._graphql_fails = 0
-        account = ((data.get("data") or {}).get("account") or {}) if isinstance(data, dict) else {}
-        name = str(account.get("name") or "").strip()
+
+        self._username_fails = 0
+        LOG.debug("[username] %s → %r", short_addr(address), name)
         # 先删再写：刷新过的条目排到最后，淘汰时先丢最久没更新的
         self._username_cache.pop(key, None)
-        self._username_cache[key] = (name, now)
+        self._username_cache[key] = (name, time.monotonic())
         while len(self._username_cache) > self._USERNAME_CACHE_MAX:
             del self._username_cache[next(iter(self._username_cache))]
         return name
 
+    def _username_task_done(self, key: str, task: "asyncio.Task[str]") -> None:
+        self._username_tasks.pop(key, None)
+        if not task.cancelled() and task.exception() is not None:
+            LOG.warning("[username] 查询 %s 意外出错: %r", key[:10], task.exception())
+
+    async def warm_usernames(self, addresses: Iterable[str]) -> None:
+        """分发一批告警之前，把还没缓存的地址并发查一遍，最多等 _USERNAME_WARM_SEC。
+
+        dispatch 只读缓存（cached_username）、不 await，所以名字要赶在分发前进缓存。
+        到点还没查完的不再等：这一批先按短地址发出去，查询留在后台跑完，
+        同一个钱包下次再成交就有名字了。永远不抛异常（取消除外）。
+        """
+        now = time.monotonic()
+        if now < self._username_paused_until:
+            return
+        waiting: List["asyncio.Task[str]"] = []
+        for address in addresses:
+            key = str(address or "").lower()
+            if not key or self._fresh_username(key, now) is not None:
+                continue
+            task = self._username_tasks.get(key)
+            if task is None:
+                task = asyncio.create_task(self.resolve_username(address))
+                self._username_tasks[key] = task
+                task.add_done_callback(functools.partial(self._username_task_done, key))
+            waiting.append(task)
+        if waiting:
+            await asyncio.wait(waiting, timeout=self._USERNAME_WARM_SEC)
+
+    def cancel_username_lookups(self) -> None:
+        """收尾用：不会再有告警要用名字了，还在后台跑的查询直接取消。"""
+        for task in list(self._username_tasks.values()):
+            task.cancel()
+
     def cached_username(self, address: str) -> str:
-        """同步读取 GraphQL 用户名缓存，永远不发请求。
-        dispatch 热路径用这个避免被 GraphQL 拖慢；缓存预热由 monitor_matches
-        在分发前用 asyncio.gather 并行 resolve_username 完成。"""
+        """同步读显示名缓存，永远不发请求（过期的旧名字也照用，总比短地址强）。
+        dispatch 热路径用这个，不会被接口拖慢；缓存由 monitor_matches 在分发前
+        调 warm_usernames 预热。"""
         if not address:
             return ""
         cached = self._username_cache.get(address.lower())
@@ -2929,7 +3017,7 @@ class TelegramBot:
             )
             return
         address, label = parts[0].strip(), parts[1].strip()
-        if not re.fullmatch(r"0x[0-9a-fA-F]{40}", address):
+        if not _WALLET_ADDRESS_RE.fullmatch(address):
             await self.tg.send(
                 f"❌ 无效地址：<code>{html.escape(address)}</code>（需要 0x 开头 40 位 hex）",
                 chat_id=reply_chat_id,
@@ -3052,7 +3140,6 @@ class TelegramBot:
             },
             "taker": {
                 "signer": "0x1234567890abcdef1234567890abcdef12345678",
-                "username": "predict_bot_test",
                 "outcome": {"name": "Yes"},
                 "quoteType": "Bid",
                 "fee": {
@@ -3069,7 +3156,9 @@ class TelegramBot:
             ],
         }
 
-        text, markup = format_match_alert(fake_event, self.cfg, self.state)
+        text, markup = format_match_alert(
+            fake_event, self.cfg, self.state, resolved_username="predict_bot_test",
+        )
         # 加个"测试推送"前缀，让用户分清这不是真单
         text = f"{t(self.state, 'test_caption')}\n\n{text}"
         await self.tg.send(text, reply_markup=markup, chat_id=reply_chat_id)
@@ -3285,7 +3374,7 @@ class MatchCard:
     delay_str: str                # 成交 → 渲染时刻的秒数，如 "1.4"
     has_signer: bool
     label: str                    # 用户给这个地址起的别名（最高优先）
-    username: str                 # GraphQL 解析名 / 事件自带的用户名
+    username: str                 # Predict 显示名（Predict.resolve_username 查到的），没有则为空
     short: str                    # 短地址 0xabc…123
     market_link: str
     user_link: str
@@ -3338,7 +3427,7 @@ class MatchCard:
             return cached
 
         # ---- 抬头：交易者名称（点开钱包链接） + 「进行了一笔交易：」 ----
-        # 优先级：用户别名 > [name 模式] GraphQL 解析名 / 事件 username > 短地址。
+        # 优先级：用户别名 > [name 模式] Predict 显示名 > 短地址。
         # name_mode="addr" 时强制跳过用户名，直接显示短地址（别名仍优先）。
         if name_mode == "addr":
             display_name = (self.label or self.short).strip()
@@ -3469,13 +3558,15 @@ def build_match_card(
         action_key = "trade"
 
     signer = extract_signer(event)
-    username = resolved_username or extract_username(event)
+    # 成交事件本身不带名字，显示名由调用方另查好传进来（Predict.resolve_username）
+    username = resolved_username
     label = (state.address_labels.get(signer.lower()) or "") if signer else ""
 
     tx = extract_tx_hash(event)
     market_link = _render_template(cfg.market_url_template, id=mid_str, slug=slug, title=raw_title)
     user_link = (
-        _render_template(cfg.user_url_template, address=signer, username=username)
+        # 名字是对方自己填的，进 URL 之前先转义
+        _render_template(cfg.user_url_template, address=signer, username=quote(username, safe=""))
         if signer
         else ""
     )
@@ -3811,16 +3902,16 @@ async def monitor_matches(
                     len(fresh),
                 )
             elif fresh:
-                # 分发前并行预热 GraphQL 用户名缓存：dispatch 只读缓存不 await，
-                # 避免任何 GraphQL 抖动影响发推。所有异常吞掉，
-                # 拿不到用户名的事件自然 fallback 到短地址。
+                # 分发前把这批成交的钱包显示名查进缓存：dispatch 只读缓存、不 await。
+                # 最多等 Predict._USERNAME_WARM_SEC；查不到 / 没查完的自然退回短地址。
+                # 名字只是锦上添花，这一步出任何岔子都不能挡住发告警。
                 unique_signers = {extract_signer(ev) for ev, _ in fresh}
                 unique_signers.discard("")
                 if unique_signers:
-                    await asyncio.gather(
-                        *(predict.resolve_username(s) for s in unique_signers),
-                        return_exceptions=True,
-                    )
+                    try:
+                        await predict.warm_usernames(unique_signers)
+                    except Exception:
+                        LOG.exception("[username] 预热用户名缓存异常，这一批按短地址发")
 
                 # fresh 已经是"旧 → 新"，按成交先后入队。
                 for ev, notional in fresh:
@@ -4252,6 +4343,7 @@ async def main() -> None:
         await asyncio.wait({monitor_task}, timeout=SHUTDOWN_MONITOR_GRACE_SEC)
         monitor_task.cancel()
         await asyncio.gather(monitor_task, return_exceptions=True)
+        predict.cancel_username_lookups()
 
         # 3) 已经入队的告警尽量发完，最后才是停止通知。
         await tg.flush(SHUTDOWN_FLUSH_SEC)

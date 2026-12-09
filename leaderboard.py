@@ -60,6 +60,7 @@ import logging
 import math
 import os
 import re
+import sys
 import threading
 import time
 from collections import OrderedDict, deque
@@ -834,6 +835,13 @@ WASH_SHARE = 0.7                  # 对倒占自己成交额至少这么多
 WASH_MIN_VOL = 200.0              # 而且对倒金额至少这么多（美元，自己这边）
 WASH_EDGE_MIN = 50.0              # 两个钱包之间对倒至少这么多，才算互为对倒对手、归成一伙
 WASH_PAIR_TTL_SEC = 3600.0        # 两人在一个市场里停手一小时（按成交时间），之前的敞口不再往回配
+# 配对必须按成交时间的先后做：敞口是一腿腿抵消的，换个顺序算出来的对倒金额不一样。所以两人之间的每一腿先排队，
+# 等"在它之前的成交都记进来了"再按时间顺序拿出来配。回补是一片片补的（片里接口给的是新的在前），补的同时
+# 实时成交也在进来，所以回补还没补到的那段之后的腿都先等着；实时成交接口可能晚十来秒才给（晚入库的、
+# 往回多拉补进来的），再留 WASH_REORDER_SEC 的余量
+WASH_REORDER_SEC = 20.0
+WASH_DRAIN_CHUNK = 500            # 一次最多配这么多腿就让出事件循环（2000 腿实测要 6–12ms）
+WASH_STALL_SEC = 600.0            # 回补最早那片这么久都没补上（一直拉不下来）：不再等它，免得队越排越长
 WASH_EXAMPLES = 8
 WASH_PARTNERS_KEEP = 12           # 存快照时每个钱包只留对倒金额最大的几个对手
 # 钱包一天的统计里第 10 项（有对倒才有；第 9 项"提前下注"没有时放 None 占位）：
@@ -1118,6 +1126,12 @@ class Board:
         # 开出这些敞口时 a 花 / 收的现金, b 的]。敞口倒回零就删掉；停手 WASH_PAIR_TTL_SEC 的也删。
         # 键用哈希省内存（不存盘，重启后从头配）
         self.pair_net: Dict[int, List[float]] = {}
+        # 排队等着按时间顺序配对的腿（见 WASH_REORDER_SEC 那段），一腿一项的堆：(成交时间, 序号, 市场 id, 细分 id,
+        # 哪天, a, b, a 的敞口变化, a 的现金, b 的现金)。里面只放数和字符串：垃圾回收看过一次就不再扫它们
+        self._wash_q: List[Tuple[Any, ...]] = []
+        self._wash_seq = 0
+        self._wash_str: Dict[str, str] = {}   # 排队的腿里同一个地址、日子只留一份字符串（回补时队里有几万腿）
+        self._wash_front: Tuple[float, float] = (-math.inf, 0.0)   # 上次看到的回补进度、从什么时候（单调钟）起没动
         self.days: Dict[str, Dict[str, List[Any]]] = {}
         self.sub_keys: List[str] = []
         self.sub_index: Dict[str, int] = {}
@@ -1319,7 +1333,8 @@ class Board:
             # 结过账的市场又冒出成交（接口晚入库到结算之后，实际几乎不会有）：不再进账
             self.stats["late_rows"] += 1
             return
-        stats = self._day_stats(self.clock.day(ts))
+        day = self.clock.day(ts)
+        stats = self._day_stats(day)
         sub_id = self._sub_id(m.group, m.sub) if stats is not None else 0
         # 短涨跌盘开盘前一小时以上的成交：吃单方（match_fills 放在最后一个）是买进的话，记"提前下注"
         lead = 0.0
@@ -1368,13 +1383,13 @@ class Board:
                         if len(ex) > EARLY_EXAMPLES:
                             del ex[0]
         if stats is not None and taker_at >= 1:
-            self._wash_legs(ts, m, fills, stats, sub_id)
+            self._wash_legs(ts, m, fills, stats, day, sub_id)
         self._dirty = True
 
-    def _wash_legs(self, ts: float, m: Market, fills: List[Fill], stats: Dict[str, List[Any]], sub_id: int) -> None:
-        """对倒：吃单方和每个挂单方之间的这一腿。两人之间在这个市场的敞口往回倒的那部分记成对倒，
-        金额 = 倒回去的这部分在这一腿的现金 + 当初开出这部分敞口时的现金（按比例），两边各记各的。
-        价格可能很极端（一边 0.999、一边 0.001 来回倒，等于把钱从一个钱包挪到另一个），所以两头都按实价算。"""
+    def _wash_legs(self, ts: float, m: Market, fills: List[Fill], stats: Dict[str, List[Any]], day: str,
+                   sub_id: int) -> None:
+        """对倒：吃单方和每个挂单方之间的这一腿。自己和自己成交的当场记；两人之间的排进队，
+        按成交时间的先后配（_wash_match）。"""
         t_wallet, _, t_token, t_d, _, _ = fills[-1]
         if not t_wallet or not t_token:
             return
@@ -1382,6 +1397,8 @@ class Board:
         if m.tok0 is None:
             m.tok0 = t_token
         tok0 = m.tok0
+        q = self._wash_q
+        same = self._wash_str
         for wallet, _, token, d, _, vol in fills[:-1]:
             shares = abs(d)
             if not wallet or shares <= 0.0:
@@ -1396,32 +1413,89 @@ class Board:
             else:
                 a, a_tok, a_d, a_cash, b, b_cash = t_wallet, t_token, t_sign * shares, t_cash, wallet, vol
             d_exp = a_d if a_tok == tok0 else -a_d
-            key = hash((a, b, m.id))
-            e = self.pair_net.get(key)
-            if e is None:
-                self.pair_net[key] = [d_exp, ts, a_cash, b_cash]
-                continue
-            net = e[0]
-            if net * d_exp < 0.0:
-                back = min(abs(d_exp), abs(net))
-                f_leg, f_open = back / abs(d_exp), back / abs(net)
-                self._wash_record(stats, a, b, f_leg * a_cash + f_open * e[2], m.id, sub_id)
-                self._wash_record(stats, b, a, f_leg * b_cash + f_open * e[3], m.id, sub_id)
-                e[2] -= f_open * e[2]
-                e[3] -= f_open * e[3]
-                if f_leg < 1.0:     # 倒过了头：多出来的部分反方向重新开
-                    e[2] += (1.0 - f_leg) * a_cash
-                    e[3] += (1.0 - f_leg) * b_cash
-            else:
-                e[2] += a_cash
-                e[3] += b_cash
-            net += d_exp
-            if abs(net) < 1e-6:
-                del self.pair_net[key]
-            else:
-                e[0] = net
-                if ts > e[1]:
-                    e[1] = ts
+            heapq.heappush(q, (ts, self._wash_seq, m.id, sub_id, same.setdefault(day, day),
+                               same.setdefault(a, a), same.setdefault(b, b), d_exp, a_cash, b_cash))
+            self._wash_seq += 1
+        if len(same) > 50000:
+            same.clear()
+
+    def _wash_limit(self, now: float) -> float:
+        """排队的腿现在能配到哪儿（不含）：回补还没补到的最早那片之前，并且给实时成交留出晚到的余量。
+        最早那片 WASH_STALL_SEC 都没补上（接口一直拉不下来这一段）就不等它了：等它补上，它的腿照样配，
+        只是排在后面配。"""
+        limit = now - WASH_REORDER_SEC
+        frontier = self._backfill_frontier()
+        if frontier == -math.inf:
+            return limit
+        mono = time.monotonic()
+        if frontier != self._wash_front[0]:
+            self._wash_front = (frontier, mono)
+        elif mono - self._wash_front[1] > WASH_STALL_SEC:
+            self._warn("washstall", "[board] 回补卡在 %s 那一片超过 %d 分钟：对倒配对先不等它",
+                       self.clock.local(frontier).strftime("%m-%d %H:%M"), WASH_STALL_SEC // 60)
+            return limit
+        return min(limit, frontier)
+
+    def _wash_drain(self, limit: float, budget: int = sys.maxsize) -> int:
+        """按成交时间顺序配掉排在 limit 之前的腿，最多 budget 个，返回配了几个。"""
+        q = self._wash_q
+        days = self.days
+        n = 0
+        while q and q[0][0] < limit and n < budget:
+            ts, _, mid, sub_id, day, a, b, d_exp, a_cash, b_cash = heapq.heappop(q)
+            # 那天已经移出内存（排队排得太久，几乎不会有）：敞口照样配，对倒记不上了
+            self._wash_match(ts, mid, sub_id, days.get(day), a, b, d_exp, a_cash, b_cash)
+            n += 1
+        if len(q) < 1000:
+            self._wash_str.clear()    # 平时队里只有最近二十秒的几百腿：不用一直攒着地址
+        return n
+
+    def wash_flush(self) -> int:
+        """不管回补补到哪儿，把排队的腿全按时间顺序配掉。退出前存盘之前用（队不存盘）。"""
+        return self._wash_drain(math.inf)
+
+    async def _wash_loop(self, stop: asyncio.Event) -> None:
+        """每秒把能配的腿配掉；一次配 WASH_DRAIN_CHUNK 个就让出事件循环（回补补完那一下队里有几万腿）。
+        存盘冻结账本时不动。"""
+        while not stop.is_set():
+            await _sleep_or_stop(stop, 1.0)
+            while not self._frozen and self._wash_drain(self._wash_limit(time.time()), WASH_DRAIN_CHUNK) >= WASH_DRAIN_CHUNK:
+                await asyncio.sleep(0)
+
+    def _wash_match(self, ts: float, mid: int, sub_id: int, stats: Optional[Dict[str, List[Any]]],
+                    a: str, b: str, d_exp: float, a_cash: float, b_cash: float) -> None:
+        """两人之间在这个市场的敞口往回倒的那部分记成对倒，金额 = 倒回去的这部分在这一腿的现金 +
+        当初开出这部分敞口时的现金（按比例），两边各记各的。价格可能很极端（一边 0.999、一边 0.001
+        来回倒，等于把钱从一个钱包挪到另一个），所以两头都按实价算。要按成交时间的先后调。"""
+        key = hash((a, b, mid))
+        e = self.pair_net.get(key)
+        if e is not None and ts - e[1] > WASH_PAIR_TTL_SEC:
+            e = None              # 停手一小时以上：之前的敞口不再往回配，从这一腿重新开
+        if e is None:
+            self.pair_net[key] = [d_exp, ts, a_cash, b_cash]
+            return
+        net = e[0]
+        if net * d_exp < 0.0:
+            back = min(abs(d_exp), abs(net))
+            f_leg, f_open = back / abs(d_exp), back / abs(net)
+            if stats is not None:
+                self._wash_record(stats, a, b, f_leg * a_cash + f_open * e[2], mid, sub_id)
+                self._wash_record(stats, b, a, f_leg * b_cash + f_open * e[3], mid, sub_id)
+            e[2] -= f_open * e[2]
+            e[3] -= f_open * e[3]
+            if f_leg < 1.0:     # 倒过了头：多出来的部分反方向重新开
+                e[2] += (1.0 - f_leg) * a_cash
+                e[3] += (1.0 - f_leg) * b_cash
+        else:
+            e[2] += a_cash
+            e[3] += b_cash
+        net += d_exp
+        if abs(net) < 1e-6:
+            del self.pair_net[key]
+        else:
+            e[0] = net
+            if ts > e[1]:
+                e[1] = ts
 
     @staticmethod
     def _wash_record(stats: Dict[str, List[Any]], wallet: str, partner: str, amount: float, mid: int, sub_id: int) -> None:
@@ -1448,10 +1522,11 @@ class Board:
                 del ex[0]
 
     def _sweep_pairs(self, now: float) -> int:
-        """删掉停手太久的两人敞口。回补没做完时按"已经补到哪儿"算：之后还会补进来的成交可能接得上。"""
-        horizon = self._backfill_frontier()
-        if horizon == -math.inf:
-            horizon = now
+        """删掉停手太久的两人敞口，省内存（配对时自己也会核对停手多久）。按"已经配到哪儿"算：
+        回补没补完的那段、还在排队的腿，之后都可能接得上。"""
+        horizon = self._wash_limit(now)
+        if self._wash_q:
+            horizon = min(horizon, self._wash_q[0][0])
         cutoff = horizon - WASH_PAIR_TTL_SEC
         dead = [k for k, e in self.pair_net.items() if e[1] < cutoff]
         for k in dead:
@@ -1785,6 +1860,9 @@ class Board:
         存盘要等入账中的片做完；片先从待补列表里拿掉，万一中途被取消（退出时），宁可少记这一片也不重复记。"""
         while self._frozen:
             await asyncio.sleep(0.05)
+        # 接口按时间倒序给：倒过来按先后记（同一秒里的也是），再稳妥地按时间排一遍（已经有序时几乎不花时间）
+        rows.reverse()
+        rows.sort(key=lambda r: r[0])
         self._applying += 1
         self._applying_slices.add(sl)
         try:
@@ -2349,6 +2427,7 @@ class Board:
             asyncio.create_task(self._guard("官方盈亏", self._official_loop, stop)),
             asyncio.create_task(self._guard("存盘", self._housekeeping_loop, stop)),
             asyncio.create_task(self._guard("名字", self._names_loop, stop)),
+            asyncio.create_task(self._guard("对倒配对", self._wash_loop, stop)),
         ]
         try:
             await stop.wait()
@@ -2370,11 +2449,18 @@ class Board:
                 await _sleep_or_stop(stop, 10.0)
 
     async def close(self, timeout: float = 15.0) -> None:
-        """退出前存一次盘（这时实时成交已经停了）。"""
+        """退出前存一次盘（这时实时成交已经停了）。排队等着配对的腿先全配掉，队是不存盘的。"""
         if not self.persist_ok:
             return
+
+        async def final() -> None:
+            while self._frozen:
+                await asyncio.sleep(0.02)
+            self.wash_flush()
+            await self.save()
+
         try:
-            await asyncio.wait_for(self.save(), timeout)
+            await asyncio.wait_for(final(), timeout)
         except asyncio.TimeoutError:
             LOG.warning("[board] 退出前存盘超时：下次启动从上一次存盘的位置续")
         except Exception as exc:

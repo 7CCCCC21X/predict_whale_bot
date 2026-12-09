@@ -15,6 +15,7 @@ import bisect
 import contextlib
 import dataclasses
 import functools
+import gzip
 import hashlib
 import html
 import json
@@ -196,11 +197,16 @@ class Config:
     board_enabled: bool = False
     # 看板网页监听的端口。Railway 给服务生成公网域名时会注入 PORT，默认跟着它走。
     board_port: int = 8080
-    # 网页只对管理员（ALLOWED_USER_IDS）开放，登录链接由 /board 私聊发出。BOARD_KEY 是签名密钥
-    # （可选，不设就从 bot token 派生）；改掉它，所有已登录的网页立刻失效。
+    # 网页只对管理员开放，两种登录办法：BOARD_PASSWORD 设了就能直接打开网页输密码；ALLOWED_USER_IDS
+    # 里的人私聊 bot 发 /board 拿登录链接。登录一次长期有效（见 leaderboard.py 的"管理员登录"）。
+    # BOARD_KEY 是签名密钥（可选，不设就从 bot token 派生）；改掉它，所有已登录的网页立刻失效。
     board_key: str = ""
+    board_password: str = ""
     # 看板的公网地址，/board 消息里给链接用。不填就用 Railway 的 RAILWAY_PUBLIC_DOMAIN。
     board_public_url: str = ""
+    # 钱包显示名缓存的存盘位置（重启后告警卡片和看板马上有名字，不用再一个个查）。
+    # 默认跟 SEEN_STATE_PATH 放同一个目录；空 = 不存盘。
+    username_state_path: str = ""
 
     @property
     def threshold_usdt_wei(self) -> int:
@@ -303,7 +309,9 @@ class Config:
             board_enabled=env_bool("BOARD_ENABLED", True),
             board_port=parse_board_port(os.getenv("BOARD_PORT") or os.getenv("PORT") or ""),
             board_key=os.getenv("BOARD_KEY", "").strip(),
+            board_password=os.getenv("BOARD_PASSWORD", "").strip(),
             board_public_url=board_public_url_from_env(),
+            username_state_path=username_state_path_from_env(),
         )
 
 
@@ -1173,6 +1181,57 @@ def save_seen(path: str, seen: Iterable[str]) -> None:
         LOG.warning("保存 seen 状态失败 (%s): %s", path, exc)
 
 
+def username_state_path_from_env() -> str:
+    """钱包显示名缓存存哪儿：USERNAME_STATE_PATH 优先；没填就放 SEEN_STATE_PATH 同一个目录
+    （SEEN_STATE_PATH 设成空 = 不存盘的话，这个也不存）。"""
+    raw = os.getenv("USERNAME_STATE_PATH")
+    if raw is not None:
+        return raw.strip()
+    seen = os.getenv("SEEN_STATE_PATH", "/data/predict_seen.json").strip()
+    return os.path.join(os.path.dirname(seen) or ".", "usernames.json.gz") if seen else ""
+
+
+def load_usernames_file(path: str) -> List[Tuple[str, str, float]]:
+    """读存盘的显示名：[(小写地址, 名字, 查到时的墙上时间)]。文件没有 / 坏了返回空表，只记日志。"""
+    if not path:
+        return []
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return []
+    except Exception as exc:
+        LOG.warning("[username] 读显示名存盘 %s 失败，从头查: %s", path, exc)
+        return []
+    out: List[Tuple[str, str, float]] = []
+    rows = data.get("names") if isinstance(data, dict) and data.get("v") == 1 else None
+    for row in rows if isinstance(rows, list) else []:
+        if (isinstance(row, list) and len(row) == 3 and isinstance(row[0], str) and isinstance(row[1], str)
+                and isinstance(row[2], (int, float)) and not isinstance(row[2], bool)):
+            out.append((row[0], row[1], float(row[2])))
+    return out
+
+
+_USERNAMES_SAVE_LOCK = threading.Lock()
+
+
+def save_usernames_file(path: str, items: List[Tuple[str, str, float]]) -> None:
+    """原子写显示名缓存（gzip JSON）。在线程池里跑，传进来的是快照。失败只记日志。"""
+    if not path:
+        return
+    tmp = f"{path}.tmp"
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        payload = json.dumps({"v": 1, "saved_at": time.time(), "names": items},
+                             ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        with _USERNAMES_SAVE_LOCK:
+            with open(tmp, "wb") as f:
+                f.write(gzip.compress(payload, 6))
+            os.replace(tmp, path)
+    except Exception as exc:
+        LOG.warning("[username] 保存显示名缓存失败 (%s): %s", path, exc)
+
+
 _SLUG_ACRONYMS: frozenset = frozenset({
     "ET", "PT", "CT", "MT", "PM", "AM", "UTC", "EST", "PST", "GMT",
     "BTC", "ETH", "SOL", "USD", "USDT", "USDC", "NFT", "FDV",
@@ -1363,9 +1422,10 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "btn_board": "🏆 盈亏榜",
         "board_off": "网页盈亏看板没有开（BOARD_ENABLED=false）。",
         "board_no_url": "（看板网页还没有公网地址：Railway → 服务 → Settings → Networking → Generate Domain；或者设 BOARD_PUBLIC_URL）",
-        "board_login": "🔐 <a href=\"{url}\">登录网页看板</a>（盈亏榜、胜率、异常地址）\n<i>链接 15 分钟内有效，只给你自己用，别转发；登录一次能用 7 天。</i>",
+        "board_login": "🔐 <a href=\"{url}\">登录网页看板</a>（盈亏榜、胜率、异常地址）\n<i>链接 15 分钟内有效，只给你自己用，别转发。登录一次长期有效，以后直接打开 {home} 就行。</i>",
+        "board_password": "🔐 网页看板：{home}\n<i>用 Railway 变量 BOARD_PASSWORD 里设的密码登录，登录一次长期有效。</i>",
         "board_login_dm": "<i>网页看板只对管理员开放，登录链接只在私聊里发：私聊我发 /board。</i>",
-        "board_need_admins": "<i>网页看板只对管理员开放：先在 Railway 变量里设 ALLOWED_USER_IDS（管理员的 Telegram 数字 ID，逗号分隔），再私聊我发 /board 拿登录链接。</i>",
+        "board_need_admins": "<i>网页看板只对管理员开放，两种开法任选：在 Railway 变量里设 BOARD_PASSWORD（至少 8 位），直接打开看板网址输密码；或者设 ALLOWED_USER_IDS（管理员的 Telegram 数字 ID，逗号分隔），再私聊我发 /board 拿登录链接。</i>",
         "test_caption": "🧪 <b>测试推送</b>（不是真实成交）",
         "card_delay_fmt": "延迟 {n}s",
         "card_anon_wallet": "匿名钱包",
@@ -1473,9 +1533,10 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "btn_board": "🏆 PnL board",
         "board_off": "The web PnL board is turned off (BOARD_ENABLED=false).",
         "board_no_url": "(The board has no public address yet: Railway → service → Settings → Networking → Generate Domain, or set BOARD_PUBLIC_URL)",
-        "board_login": "🔐 <a href=\"{url}\">Log in to the web board</a> (PnL, win rate, unusual wallets)\n<i>The link works for 15 minutes and is for you only — don't forward it. A login lasts 7 days.</i>",
+        "board_login": "🔐 <a href=\"{url}\">Log in to the web board</a> (PnL, win rate, unusual wallets)\n<i>The link works for 15 minutes and is for you only — don't forward it. You stay logged in; afterwards just open {home}.</i>",
+        "board_password": "🔐 Web board: {home}\n<i>Log in with the password set in the BOARD_PASSWORD variable on Railway; you stay logged in.</i>",
         "board_login_dm": "<i>The web board is admin-only and login links are sent in private chat only: DM me /board.</i>",
-        "board_need_admins": "<i>The web board is admin-only: set ALLOWED_USER_IDS in Railway (admins' numeric Telegram IDs, comma-separated), then DM me /board for a login link.</i>",
+        "board_need_admins": "<i>The web board is admin-only. Either set BOARD_PASSWORD in Railway (8+ characters) and open the board's address to log in with it, or set ALLOWED_USER_IDS (admins' numeric Telegram IDs, comma-separated) and DM me /board for a login link.</i>",
         "test_caption": "🧪 <b>Test alert</b> (not a real trade)",
         "card_delay_fmt": "delay {n}s",
         "card_anon_wallet": "Anon wallet",
@@ -1924,10 +1985,13 @@ class Predict:
     # Cloudflare 防火墙后面，服务器发过去的请求会被 403 拦掉，结果就是卡片上永远只有短地址。
     #
     # 缓存：查到名字的记 24h；没名字的（没设置过资料 / 地址没有钱包）记 1h，
-    # 这样对方之后起了名字，1h 内就能跟上。
+    # 这样对方之后起了名字，1h 内就能跟上。过期的名字照样拿来显示，只是下次用到时会重查。
+    # 查到的名字定期存盘（username_state_path），重启后直接读回来，不用再一个个查。
     _USERNAME_TTL_HIT = 24 * 3600
     _USERNAME_TTL_MISS = 3600
-    _USERNAME_CACHE_MAX = 20000
+    _USERNAME_CACHE_MAX = 50000
+    # 存盘的名字最多用多久以前查的：太老的不读，用到时重查（对方可能改过名）
+    _USERNAME_LOAD_MAX_AGE = 7 * 86400
     # 单次查询的硬时限、不重试。告警为等名字最多停 username_wait_sec（USERNAME_WAIT_SEC，
     # 默认 0.5s），到点没查完的转后台，这几笔先按短地址发。
     _USERNAME_TIMEOUT_SEC = 1.5
@@ -1959,6 +2023,8 @@ class Predict:
         self.username_wait_sec = cfg.username_wait_sec
         # address_lower → (name, fetched_at_monotonic)。按写入顺序淘汰，限 _USERNAME_CACHE_MAX 条
         self._username_cache: Dict[str, Tuple[str, float]] = {}
+        # 缓存每变一次加一，存盘任务看它决定要不要存
+        self.username_version = 0
         # address_lower → 正在跑的查询。同一个地址不重复发请求；也负责持有后台查询的引用
         self._username_tasks: Dict[str, "asyncio.Task[str]"] = {}
         self._username_sem = asyncio.Semaphore(self._USERNAME_CONCURRENCY)
@@ -2103,7 +2169,38 @@ class Predict:
         self._username_cache[key] = (name, time.monotonic())
         while len(self._username_cache) > self._USERNAME_CACHE_MAX:
             del self._username_cache[next(iter(self._username_cache))]
+        self.username_version += 1
         return name
+
+    def username_snapshot(self) -> List[Tuple[str, str, float]]:
+        """存盘用：缓存里查到了名字的条目，(小写地址, 名字, 查到时的墙上时间)，按查到的先后。
+        没名字的不存（只记 1h，存了也没多大用）。"""
+        now_m, now_w = time.monotonic(), time.time()
+        return [(k, n, round(now_w - (now_m - ts), 1)) for k, (n, ts) in self._username_cache.items() if n]
+
+    def load_usernames(self, items: Iterable[Tuple[str, str, float]]) -> int:
+        """启动时把存盘的名字读回缓存（已经在缓存里的不覆盖）。超过 _USERNAME_LOAD_MAX_AGE 的不要；
+        24h 以内的当新鲜的用，更老的照样显示、用到时重查。返回读回了几个。"""
+        now_m, now_w = time.monotonic(), time.time()
+        n = 0
+        for key, name, wall in sorted(items, key=lambda x: x[2]):
+            age = max(0.0, now_w - wall)
+            key = str(key).lower()
+            name = " ".join(str(name).split())
+            if (age > self._USERNAME_LOAD_MAX_AGE or not name or key in self._username_cache
+                    or not _WALLET_ADDRESS_RE.fullmatch(key) or _WALLET_ADDRESS_RE.fullmatch(name)):
+                continue
+            self._username_cache[key] = (name, now_m - age)
+            n += 1
+        while len(self._username_cache) > self._USERNAME_CACHE_MAX:
+            del self._username_cache[next(iter(self._username_cache))]
+        if n:
+            self.username_version += 1
+        return n
+
+    def username_lookups_busy(self, max_inflight: int) -> bool:
+        """低优先级的查询（看板补名字）现在起不了：暂停中（熔断 / 额度快用完），或者在途的已经有这么多。"""
+        return time.monotonic() < self._username_paused_until or len(self._username_tasks) >= max_inflight
 
     def _username_task_done(self, key: str, task: "asyncio.Task[str]") -> None:
         self._username_tasks.pop(key, None)
@@ -4279,6 +4376,11 @@ class TelegramBot:
         except (TypeError, ValueError):
             return False
 
+    @property
+    def board_password_on(self) -> bool:
+        """开了密码登录（BOARD_PASSWORD 够长；太短的看板那边不收）。"""
+        return leaderboard is not None and len(self.cfg.board_password) >= leaderboard.PASSWORD_MIN_LEN
+
     def board_login_url(self, user_id: Any) -> str:
         """给这个管理员的网页登录链接（15 分钟内有效）。没有公网地址返回空串。"""
         base = self.cfg.board_public_url
@@ -4306,11 +4408,18 @@ class TelegramBot:
                 text += "\n\n<i>" + self._t(chat_id, "board_no_url") + "</i>"
             else:
                 url = self.board_login_url(user_id)
-                text += "\n\n" + self._t(chat_id, "board_login").format(url=html.escape(url, quote=True))
+                text += "\n\n" + self._t(chat_id, "board_login").format(
+                    url=html.escape(url, quote=True), home=html.escape(self.cfg.board_public_url))
                 LOG.info("[board] 给管理员 %s 发了网页登录链接", user_id)
         elif not self._admin_user_ids and self._is_admin(user_id) and private:
-            # 没设管理员名单（老部署）：告诉能用命令的人怎么开网页
-            text += "\n\n" + self._t(chat_id, "board_need_admins")
+            # 没设管理员名单（老部署）：开了密码登录就给网址，没开就告诉能用命令的人怎么开网页
+            if not self.board_password_on:
+                text += "\n\n" + self._t(chat_id, "board_need_admins")
+            elif self.cfg.board_public_url:
+                text += "\n\n" + self._t(chat_id, "board_password").format(
+                    home=html.escape(self.cfg.board_public_url))
+            else:
+                text += "\n\n<i>" + self._t(chat_id, "board_no_url") + "</i>"
         await self.tg.send(text, chat_id=reply_chat_id)
 
     # ---------- /speed 测速 ----------
@@ -6510,6 +6619,25 @@ async def _supervise(
         delay = min(delay * 2, SUPERVISE_MAX_BACKOFF_SEC)
 
 
+USERNAME_SAVE_EVERY_SEC = 300.0
+
+
+async def username_saver(cfg: Config, predict: "Predict", stop: asyncio.Event) -> None:
+    """每 5 分钟把钱包显示名缓存存一次盘（有变化才存，在线程里写，不卡事件循环）。退出时 main() 再存一次。"""
+    if not cfg.username_state_path:
+        await stop.wait()
+        return
+    saved = predict.username_version
+    while not stop.is_set():
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(stop.wait(), timeout=USERNAME_SAVE_EVERY_SEC)
+        if stop.is_set():
+            return
+        if predict.username_version != saved:
+            saved = predict.username_version
+            await asyncio.to_thread(save_usernames_file, cfg.username_state_path, predict.username_snapshot())
+
+
 def _make_board(
     cfg: Config, predict: "Predict", client: Optional[httpx.AsyncClient],
 ) -> "Tuple[Optional[leaderboard.Board], Optional[leaderboard.BoardServer]]":
@@ -6528,27 +6656,35 @@ def _make_board(
         board = leaderboard.Board(
             board_cfg,
             client,
-            # 榜单上的名字和告警卡片共用一份缓存；榜上缺名字的钱包顺带去查，
-            # 但最多占 4 个查名字的名额，留给告警的不被挤掉
+            # 榜单上的名字和告警卡片共用一份缓存；网页上缺名字的钱包由看板在后台一个个补，
+            # 但在途的查询（连告警的一起算）到 4 个就先不起新的，留给告警的名额不被挤掉
             name_of=predict.cached_username,
             lookup_names=lambda addrs: predict.start_username_lookups(addrs, max_inflight=4),
+            name_busy=lambda: predict.username_lookups_busy(4),
         )
         admins = cfg.allowed_user_ids
         server = leaderboard.BoardServer(
             board, port=cfg.board_port, secret=board_secret_of(cfg),
-            # 每个请求都重新判断：只认 ALLOWED_USER_IDS 里的人（空名单 = 谁都进不来）
+            # Telegram 登录的会话每个请求都重新判断：只认 ALLOWED_USER_IDS 里的人（空名单 = 这条路不通）
             is_admin=lambda uid: bool(admins) and uid in admins,
+            password=cfg.board_password, telegram_login=bool(admins),
         )
     except Exception:
         LOG.exception("[board] 看板启动失败，这次不开看板（告警照常）")
         return None, None
+    ways = []
+    if server.password_on:
+        ways.append("密码（BOARD_PASSWORD）")
+    if cfg.allowed_user_ids:
+        ways.append(f"{len(cfg.allowed_user_ids)} 个管理员私聊 /board 拿登录链接")
     LOG.info(
-        "[board] 看板已开：端口 %d%s，只对 %d 个管理员开放", cfg.board_port,
+        "[board] 看板已开：端口 %d%s；登录：%s", cfg.board_port,
         "，公网地址 " + cfg.board_public_url if cfg.board_public_url else "，还没有公网地址（Railway 里 Generate Domain）",
-        len(cfg.allowed_user_ids),
+        "、".join(ways) or "没有可用的登录方式",
     )
-    if not cfg.allowed_user_ids:
-        LOG.warning("[board] 没设 ALLOWED_USER_IDS：网页看板只对管理员开放，现在谁都登录不了")
+    if not ways:
+        LOG.warning("[board] 网页看板只对管理员开放，现在谁都登录不了：设 BOARD_PASSWORD（至少 8 位）直接用密码登录，"
+                    "或者设 ALLOWED_USER_IDS 让管理员私聊 bot 发 /board 拿登录链接")
     return board, server
 
 
@@ -6585,6 +6721,13 @@ async def main() -> None:
             "⚠️⚠️ 持久化路径不可写（%s）。Railway → Settings → Volumes "
             "挂个 1GB 到 /data 才能跨重启留住订阅者/seen/阈值。",
             cfg.runtime_state_path,
+        )
+    elif leaderboard is not None and leaderboard.storage_is_ephemeral(cfg.runtime_state_path):
+        # 能写，但写在容器自己的文件系统里：Railway 每次重新部署都清空
+        LOG.error(
+            "⚠️⚠️ %s 不在 Volume 上：Railway 每次重新部署都会清空订阅者、阈值和 seen。"
+            "在 Railway 里给这个服务挂一个 Volume，挂载路径填 %s。",
+            cfg.runtime_state_path, leaderboard.volume_hint(os.path.dirname(cfg.runtime_state_path) or "."),
         )
 
     stop = asyncio.Event()
@@ -6659,6 +6802,10 @@ async def main() -> None:
         perf = SpeedStats()  # 各环节耗时的滚动统计，/speed 读它
         tg = Telegram(cfg, client, perf)
         predict = Predict(cfg, predict_client, perf)
+        # 上次存盘的钱包显示名读回来：重启后告警卡片和看板马上有名字
+        restored = predict.load_usernames(await asyncio.to_thread(load_usernames_file, cfg.username_state_path))
+        if restored:
+            LOG.info("[username] 从存盘读回 %d 个钱包的显示名", restored)
         feed = ChainFeed(cfg.bsc_rpc_url, chain_client, perf) if chain_client is not None else None
         # 看板要在监控开始之前建好：它先读上次的存盘、定好要回补哪一段，再接实时成交
         board, board_server = _make_board(cfg, predict, board_client)
@@ -6707,6 +6854,8 @@ async def main() -> None:
         summary_task = _spawn(
             "summary_runner", lambda: summary_runner(cfg, state, tg, stop),
         )
+        # 钱包显示名缓存定期存盘
+        names_task = _spawn("username_saver", lambda: username_saver(cfg, predict, stop))
 
         await stop.wait()
 
@@ -6717,7 +6866,8 @@ async def main() -> None:
         #    这一步保证用户最后一次操作不会因为容器被强杀而丢失。
         bot_task.cancel()
         summary_task.cancel()
-        await asyncio.gather(bot_task, summary_task, return_exceptions=True)
+        names_task.cancel()
+        await asyncio.gather(bot_task, summary_task, names_task, return_exceptions=True)
         try:
             state.persist()
             LOG.info("[persist] final flush on shutdown ok")
@@ -6741,6 +6891,8 @@ async def main() -> None:
         await asyncio.gather(
             tg.flush(SHUTDOWN_FLUSH_SEC),
             board.close() if board is not None else asyncio.sleep(0),
+            asyncio.to_thread(save_usernames_file, cfg.username_state_path, predict.username_snapshot())
+            if cfg.username_state_path else asyncio.sleep(0),
         )
         await tg.send(t(state, "stopped"), silent=True)
 

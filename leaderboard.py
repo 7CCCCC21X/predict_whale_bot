@@ -20,9 +20,18 @@ main() 传进来。
   正常交易几乎都在窗口开始前后几分钟，提前几小时扫单、还专挑这类盘的地址值得看一眼。记账时
   每个（钱包, 市场）只记一次，结算时按买入价反推"不知道结果的人赢这一单的概率"，用来算
   这么多单赢这么多次有多巧（Hoeffding 上界，偏保守）。
+- 对倒成交：每笔撮合里吃单方和每个挂单方之间是一腿。记下两人在每个市场里的敞口（一对 Yes+No
+  算零），一腿把敞口往回倒的那部分记成对倒，两边各记各的现金：倒回去这腿的现金 + 当初开出这部分
+  敞口时的现金（价格可能很极端，0.999 对 0.001 来回倒等于挪钱，所以两头都按实价算）。两人在
+  一个市场里停手一小时（按成交时间），之前的敞口就不再往回配。自己和自己成交整笔算对倒。
+  对倒占自己成交额七成以上、对手也是这样（或者自成交为主）的钱包列出来，互相对倒的归成一伙。
+  2026-12 的数据里有两伙各 6 个钱包，一阵一阵地铸造一对份额、几秒后合并，一天各刷 55–63 万美元
+  （各自那边的成交额加起来，99% 是对倒）；做市商的成交里来回倒手的只占两三成，对手成百上千，不会列进来。
 - 查地址：按需拉一个地址最近 72 小时的全部成交（/v1/orders/matches?signerAddress=），
   逐个市场算账（结算结果只认市场对象里的两边状态，不认这个钱包自己那一腿，否则只买了输的
-  那边的市场会看起来"还没结算"），再看下单时刻是不是卡着固定钟点、对手是不是总是同一个。
+  那边的市场会看起来"还没结算"），再看下单时刻是不是卡着固定钟点、对手是不是总是同一个，
+  和每个对手来回倒手了多少、隔多久倒回去；对手自己的对倒占比取看板今天和昨天的账，用来分
+  "互相对倒"和"对着做市商来回做短线"。
 
 网页只对管理员开放：bot 在私聊里发一个 15 分钟有效的签名登录链接，点开后换成 7 天的签名
 cookie；每次请求都重新核对这个人还在不在管理员名单里。
@@ -286,6 +295,7 @@ CLOCK_GRID_SEC = 300.0        # "整点下单"：开始下单的时刻落在整 
 CLOCK_SEC = 15.0
 BURST_GAP_SEC = 5.0           # 同一个市场里相隔不到 5 秒的吃单算一次下单（一次扫好几档）
 ONE_CP_SHARE = 0.9            # 九成以上的成交都和同一个对手做
+WASH_PARTNERS_SHOW = 8        # 查地址时列出对倒金额最大的几个对手
 
 
 def _clean_title(market: Dict[str, Any]) -> str:
@@ -300,6 +310,108 @@ def _median(values: List[float]) -> float:
     return vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2
 
 
+def _dur_zh(sec: float) -> str:
+    if sec < 90:
+        return f"{max(0, round(sec))} 秒"
+    if sec < 5400:
+        return f"{round(sec / 60)} 分钟"
+    return f"{sec / 3600:.1f} 小时"
+
+
+def _short(addr: str) -> str:
+    return f"{addr[:6]}…{addr[-4:]}" if len(addr) > 12 else addr
+
+
+def _wash_round_trips(legs: List[Tuple[float, int, str, str, float, float]]) -> Tuple[Dict[str, List[Any]], Dict[int, float]]:
+    """查地址用的对倒账，算法和 Board._wash_legs 一样，只是站在这一个钱包这边：和同一个对手在同一个市场里的
+    敞口往回倒的那部分记成对倒。legs = (时间, 市场, 对手, 这个钱包这一腿的选项, 份额变化, 现金)。
+    返回 对手 → [对倒金额, 倒回去几次, 每次倒回去隔了多久（先开的先平）, 市场集合]，和每个市场的对倒金额。"""
+    part: Dict[str, List[Any]] = {}
+    per_market: Dict[int, float] = {}
+    pairs: Dict[Tuple[str, int], List[Any]] = {}     # (对手, 市场) → [敞口, 最后成交, 开仓现金, 还开着的几笔 [份额, 时间]]
+    tok0: Dict[int, str] = {}
+    for ts, mid, partner, token, d, cash in sorted(legs, key=lambda leg: leg[0]):
+        d_exp = d if token == tok0.setdefault(mid, token) else -d
+        if d_exp == 0.0:
+            continue
+        key = (partner, mid)
+        e = pairs.get(key)
+        if e is not None and ts - e[1] > WASH_PAIR_TTL_SEC:
+            e = None            # 停手超过一小时：和看板一样，之前的敞口不再往回配
+        if e is None:
+            pairs[key] = [d_exp, ts, cash, deque([[abs(d_exp), ts]])]
+            continue
+        net = e[0]
+        if net * d_exp < 0.0:
+            back = min(abs(d_exp), abs(net))
+            f_leg, f_open = back / abs(d_exp), back / abs(net)
+            amount = f_leg * cash + f_open * e[2]
+            e[2] -= f_open * e[2]
+            lots = e[3]
+            age = 0.0
+            need = back
+            while need > 1e-9 and lots:
+                take = min(lots[0][0], need)
+                age += take * (ts - lots[0][1])
+                need -= take
+                lots[0][0] -= take
+                if lots[0][0] <= 1e-9:
+                    lots.popleft()
+            if amount > 0.0:
+                p = part.get(partner)
+                if p is None:
+                    p = part[partner] = [0.0, 0, [], set()]
+                p[0] += amount
+                p[1] += 1
+                p[2].append(age / back)
+                p[3].add(mid)
+                per_market[mid] = per_market.get(mid, 0.0) + amount
+            if f_leg < 1.0:     # 倒过了头：多出来的部分反方向重新开
+                e[2] += (1.0 - f_leg) * cash
+                lots.append([abs(d_exp) - back, ts])
+        else:
+            e[2] += cash
+            e[3].append([abs(d_exp), ts])
+        net += d_exp
+        if abs(net) < 1e-6:
+            del pairs[key]
+        else:
+            e[0] = net
+            if ts > e[1]:
+                e[1] = ts
+    return part, per_market
+
+
+def wash_flag(w: Dict[str, Any]) -> Optional[Dict[str, str]]:
+    """查地址的对倒结论。w = profile_matches 返回的 "wash"。对手带上看板记的账（partners[i]["board"]，
+    对手自己的成交里对倒占多少）以后，才分得清"互相对倒"和"对着做市商来回做短线"。"""
+    if w["total"] < WASH_MIN_VOL or w["share"] < WASH_SHARE:
+        return None
+    parts = []
+    if w["pairs"] > 0:
+        parts.append(f"和 {w['partner_count']} 个对手在同一个市场里买进又卖回给同一个人 {w['trips']:,} 次，"
+                     f"中位 {_dur_zh(w['cycle_sec'] or 0)}就倒回去")
+    if w["self"] > 0:
+        parts.append(f"自己和自己成交 ${w['self']:,.0f}")
+    detail = f"${w['total']:,.0f}（占成交额 {w['share'] * 100:.0f}%）是对倒：" + "；".join(parts)
+    if w["self"] >= 0.5 * w["total"]:
+        return {"code": "wash", "title": "对倒成交", "detail": detail}
+    known = [p for p in w["partners"] if p["wash"] >= WASH_EDGE_MIN and p.get("board")]
+    heavy = [p for p in known if p["board"]["share"] >= WASH_SHARE]
+    if heavy:
+        p = heavy[0]
+        return {"code": "wash", "title": "对倒成交",
+                "detail": detail + f"。对手 {_short(p['addr'])} 自己的成交里也有 {p['board']['share'] * 100:.0f}% 是对倒"
+                                   "（看板今天和昨天的账），是互相倒手"}
+    if known:
+        p = known[0]
+        return {"code": "wash_mm", "title": "来回倒手",
+                "detail": detail + f"。不过主要对手 {_short(p['addr'])} 自己的成交里对倒只占 {p['board']['share'] * 100:.0f}%"
+                                   "（看板今天和昨天的账），更像是对着做市商来回做短线，不一定是对倒"}
+    return {"code": "wash_maybe", "title": "疑似对倒",
+            "detail": detail + "。看板上没有对手今天和昨天的账，分不清是互相对倒还是对着做市商来回做短线"}
+
+
 def profile_matches(wallet: str, rows: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
     """一个钱包最近的成交（/v1/orders/matches?signerAddress= 的原始记录）→ 逐个市场的账和异常特征。
 
@@ -309,6 +421,9 @@ def profile_matches(wallet: str, rows: Iterable[Dict[str, Any]]) -> Dict[str, An
     counter: Dict[str, float] = {}
     counter_disp: Dict[str, str] = {}
     taker_fills: List[Tuple[int, float]] = []
+    wash_legs: List[Tuple[float, int, str, str, float, float]] = []
+    wash_disp: Dict[str, str] = {}
+    self_wash = 0.0
     vol = taker_vol = 0.0
     n = 0
     seen: "set[str]" = set()
@@ -340,7 +455,7 @@ def profile_matches(wallet: str, rows: Iterable[Dict[str, Any]]) -> Dict[str, An
                 "title": _clean_title(market), "slug": str(market.get("categorySlug") or ""),
                 "window": series_window(market), "group": group, "sub": sub or GROUP_NAMES.get(group, "其它"),
                 "cash": 0.0, "shares": {}, "names": {}, "status": {}, "vol": 0.0, "first": ts, "last": ts,
-                "buy": {}, "lead": None, "taker": 0, "maker": 0,
+                "buy": {}, "lead": None, "taker": 0, "maker": 0, "self": 0.0,
             }
         # 结算状态只认市场对象里的（两个选项都有）。不能拿这个钱包自己那一腿的状态凑：只买了输的那边的
         # 市场会看不到"WON"，被当成没结算，名单里就只剩赢的了
@@ -385,6 +500,39 @@ def profile_matches(wallet: str, rows: Iterable[Dict[str, Any]]) -> Dict[str, An
                 if other and other.lower() != wallet:
                     counter[other.lower()] = counter.get(other.lower(), 0.0) + v
                     counter_disp[other.lower()] = other
+        # 对倒的腿：吃单方和每个挂单方之间，只看和这个钱包有关的（同 Board._wash_legs）
+        t_wallet, t_disp, t_token, t_d, _, _ = fills[taker_at]
+        if taker_at >= 1 and t_wallet and t_token:
+            for j in range(taker_at):
+                mk_wallet, mk_disp, mk_token, mk_d, _, mk_vol = fills[j]
+                shares = abs(mk_d)
+                if shares <= 0.0 or not mk_wallet or wallet not in (mk_wallet, t_wallet):
+                    continue
+                t_cash = mk_vol if mk_token == t_token else max(0.0, shares - mk_vol)
+                if mk_wallet == t_wallet:
+                    self_wash += t_cash + mk_vol
+                    x["self"] += t_cash + mk_vol
+                elif mk_wallet == wallet:
+                    wash_legs.append((ts, mid, t_wallet, mk_token, mk_d, mk_vol))
+                    wash_disp[t_wallet] = t_disp
+                else:
+                    wash_legs.append((ts, mid, mk_wallet, t_token, shares if t_d > 0 else -shares, t_cash))
+                    wash_disp[mk_wallet] = mk_disp
+
+    w_part, w_market = _wash_round_trips(wash_legs)
+    pair_wash = sum((p[0] for p in w_part.values()), 0.0)
+    wash_total = pair_wash + self_wash
+    cycles = [c for p in w_part.values() for c in p[2]]
+    wash = {
+        "total": round(wash_total, 2), "share": round(min(1.0, wash_total / vol), 4) if vol > 0 else 0.0,
+        "self": round(self_wash, 2), "pairs": round(pair_wash, 2), "trips": sum(p[1] for p in w_part.values()),
+        "cycle_sec": round(_median(cycles)) if cycles else None, "partner_count": len(w_part),
+        "rules": {"share": WASH_SHARE, "min_vol": WASH_MIN_VOL},
+        "markets": sum(1 for mid, x in markets.items() if w_market.get(mid, 0.0) + x["self"] > 0.0),
+        "partners": [{"addr": wash_disp.get(q, q), "wash": round(p[0], 2), "trips": p[1], "cycle_sec": round(_median(p[2])),
+                      "markets": len(p[3]), "share": round(p[0] / pair_wash, 4) if pair_wash > 0 else 0.0}
+                     for q, p in sorted(w_part.items(), key=lambda kv: -kv[1][0])[:WASH_PARTNERS_SHOW]],
+    }
 
     # 逐个市场结账
     windows: List[Dict[str, Any]] = []
@@ -436,6 +584,7 @@ def profile_matches(wallet: str, rows: Iterable[Dict[str, Any]]) -> Dict[str, An
             ("LOST" if result is not None and result < -RESULT_FLAT else ("FLAT" if result is not None else None)),
             "pnl": None if result is None else round(result, 2),
             "role": "taker" if not x["maker"] else ("maker" if not x["taker"] else "both"),
+            "wash": round(w_market.get(mid, 0.0) + x["self"], 2),
         })
     windows.sort(key=lambda r: -r["first"])
 
@@ -461,6 +610,9 @@ def profile_matches(wallet: str, rows: Iterable[Dict[str, Any]]) -> Dict[str, An
     if bursts >= 5 and clock / bursts >= 0.8:
         flags.append({"code": "clock", "title": "定时下单",
                       "detail": f"{bursts} 次主动下单里 {clock} 次在整 5 分钟后 {CLOCK_SEC:.0f} 秒内开始（多半是程序）"})
+    w_flag = wash_flag(wash)
+    if w_flag:
+        flags.append(w_flag)
     top_cp = max(counter.items(), key=lambda kv: kv[1]) if counter else None
     cp_total = sum(counter.values())
     one_cp = None
@@ -481,7 +633,7 @@ def profile_matches(wallet: str, rows: Iterable[Dict[str, Any]]) -> Dict[str, An
                   "avg_price": round(e_cost / e_sh, 4) if e_sh > 0 else None},
         "bursts": bursts, "clock": clock, "counterparty": one_cp,
         "series": [{"s": k, "vol": round(v, 2), "share": round(v / vol, 4) if vol > 0 else 0.0} for k, v in top_series],
-        "flags": flags, "windows": windows[:80],
+        "flags": flags, "windows": windows[:80], "wash": wash,
     }
 
 
@@ -540,7 +692,7 @@ class Market:
     __slots__ = (
         "id", "title", "slug", "variant", "series", "created", "group", "sub",
         "need_tags", "window_end", "first_obs", "next_check", "checks",
-        "payouts", "resolved_at", "booked", "wallets", "window_start",
+        "payouts", "resolved_at", "booked", "wallets", "window_start", "tok0",
     )
 
     def __init__(self, mid: int) -> None:
@@ -562,6 +714,8 @@ class Market:
         self.booked = False
         self.wallets: "set[str]" = set()
         self.window_start: Optional[float] = None
+        # 这个市场里见到的第一个选项 token：算两人之间的敞口时它记正、另一个记负（不存盘，重启后重新取）
+        self.tok0: Optional[str] = None
 
     def dump(self) -> List[Any]:
         return [
@@ -644,6 +798,8 @@ def _new_early() -> List[Any]:
 def _early_of(row: List[Any]) -> List[Any]:
     if len(row) <= EARLY:
         row.append(_new_early())
+    elif row[EARLY] is None:     # 只有对倒、没有提前下注的钱包，这一格是 None
+        row[EARLY] = _new_early()
     return row[EARLY]
 
 
@@ -663,6 +819,67 @@ def _load_early(raw: List[Any], sub_map: Optional[List[int]]) -> List[Any]:
             sid = sub_map[sid]
         e[E_SUBS][sid] = e[E_SUBS].get(sid, 0) + int(v)
     return e
+
+
+# ---- 异常地址：对倒成交
+# 对倒 = 同一拨人自己跟自己成交、刷成交量：成交额是真的，持仓却没变。两种：
+# - 自成交：吃单方和挂单方是同一个钱包；
+# - 两个钱包之间来回倒手：同一个市场里 A 从 B 买进又卖回给 B，或者 A、B 一起铸造一对份额、过几秒又
+#   一起合并回去。A 对 B 的敞口（持有的份额，Yes 和 No 各一份算零）倒回原点的那部分成交算对倒。
+# 2026-12 实测一天：两伙各 6 个钱包，伙内一阵一阵地铸造一对份额、几秒后合并（集中在十来个小时里），每伙一天
+# 刷 55–63 万美元成交、手续费各花两千多，各自 99% 的成交都是这么来的。做市商之间也常来回成交，但只占它们成交额的两三成、对手成百上千；
+# 散户从唯一的做市商买了又卖回去，自己这边也可能是 100%，但做市商那边不是。所以只列"对倒占自己成交额
+# 七成以上、而且对倒的对手也是这样"的钱包（自成交为主的不用看对手）。
+WASH_SHARE = 0.7                  # 对倒占自己成交额至少这么多
+WASH_MIN_VOL = 200.0              # 而且对倒金额至少这么多（美元，自己这边）
+WASH_EDGE_MIN = 50.0              # 两个钱包之间对倒至少这么多，才算互为对倒对手、归成一伙
+WASH_PAIR_TTL_SEC = 3600.0        # 两人在一个市场里停手一小时（按成交时间），之前的敞口不再往回配
+WASH_EXAMPLES = 8
+WASH_PARTNERS_KEEP = 12           # 存快照时每个钱包只留对倒金额最大的几个对手
+# 钱包一天的统计里第 10 项（有对倒才有；第 9 项"提前下注"没有时放 None 占位）：
+# 对倒金额（按自己这边的现金算，含自成交）、其中自成交、倒回去的腿数、对手 → 对倒金额、
+# 细分 id → 对倒金额、最近几个市场 id
+WASH = 9
+W_VOL, W_SELF, W_N, W_PART, W_SUBS, W_EX = range(6)
+
+
+def _new_wash() -> List[Any]:
+    return [0.0, 0.0, 0, {}, {}, []]
+
+
+def _wash_of(row: List[Any]) -> List[Any]:
+    while len(row) <= EARLY:
+        row.append(None)
+    if len(row) <= WASH:
+        row.append(_new_wash())
+    elif row[WASH] is None:
+        row[WASH] = _new_wash()
+    return row[WASH]
+
+
+def _load_wash(raw: List[Any], sub_map: Optional[List[int]]) -> List[Any]:
+    """存盘里读回来的对倒统计（细分编号同 _load_early）。"""
+    w = _new_wash()
+    w[W_VOL], w[W_SELF], w[W_N] = float(raw[W_VOL]), float(raw[W_SELF]), int(raw[W_N])
+    w[W_PART] = {str(k): float(v) for k, v in (raw[W_PART] or {}).items()}
+    for k, v in (raw[W_SUBS] or {}).items():
+        sid = int(k)
+        if sub_map is not None:
+            if not 0 <= sid < len(sub_map):
+                continue
+            sid = sub_map[sid]
+        w[W_SUBS][sid] = w[W_SUBS].get(sid, 0.0) + float(v)
+    w[W_EX] = [int(x) for x in raw[W_EX]][-WASH_EXAMPLES:]
+    return w
+
+
+def _row_tail(early: Any, wash: Any, early_load: Callable[[Any], Any], wash_load: Callable[[Any], Any]) -> List[Any]:
+    """一天一行统计的后两格（提前下注、对倒）从存盘里读回来：只有对倒时提前下注那格放 None。"""
+    e = early_load(early) if early else None
+    w = wash_load(wash) if wash else None
+    if w is not None:
+        return [e, w]
+    return [e] if e is not None else []
 
 
 def null_win_prob(cash: float, shares: Dict[str, float], tokens: Iterable[str]) -> Optional[float]:
@@ -822,6 +1039,17 @@ _ADDR_RE = re.compile(r"0x[0-9a-fA-F]{40}")
 _DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 SORTS = ("pnl", "loss", "winrate", "volume")
 DAYS_IN_MEMORY = 2            # 今天、昨天的明细放内存，更早的看存盘快照
+# 钱包名字（Predict 显示名）：看板自己不查，读 bot 的缓存（name_of），缺的交给 bot 去查（lookup_names）。
+# 网页上要显示、缓存里还没有名字的地址先登记（want_names），后台循环按"最近登记的先查"一个个补。
+# 在途的查询（连告警的一起算）到 4 个就先不起新的，留给告警；"其它接口"那档额度剩不到三成时
+# 和看板别的请求一起停（告警自己的查名字到一成才停）。看板这边再限个速：
+# 攒满了一口气能查 NAMES_BURST 个（刚打开网页时一屏 100 行几秒查完），之后每秒补 NAMES_PER_SEC 个。
+NAMES_BURST = 150
+NAMES_PER_SEC = 3.0
+NAMES_WANT_TTL_SEC = 600.0    # 登记后 10 分钟没再被要过就不查了（网页关了）
+NAMES_WANT_MAX = 5000
+NAMES_RETRY_SEC = 60.0        # 交出去查过、还是没名字的（查询失败 / 被限速），隔这么久再试
+NAMES_API_MAX = 250           # /api/names 一次最多问这么多个地址
 SNAPSHOT_HOUR = 3             # 本地 3 点给昨天存快照（1 点以后才能拿到 0 点的官方读数，留两小时刷新）
 SAVE_EVERY_SEC = 300.0
 # 大表分块处理，每块之间让出事件循环，免得拖慢告警。按每块的活儿重不重定大小（目标一块 5ms 上下）：
@@ -853,6 +1081,7 @@ class Board:
         *,
         name_of: Callable[[str], str] = lambda _addr: "",
         lookup_names: Callable[[Iterable[str]], Any] = lambda _addrs: None,
+        name_busy: Callable[[], bool] = lambda: False,
         load_state: bool = True,
         plan: bool = True,
     ) -> None:
@@ -861,7 +1090,18 @@ class Board:
         self.headers = {"x-api-key": cfg.api_key} if cfg.api_key else {}
         self.clock = DayClock(cfg.tz_name)
         self.name_of = name_of
+        # 起一个查名字的后台查询：返回查询任务（列表）；地址的名字已经新鲜地在缓存里（比如查过、
+        # 确实没有）就返回空
         self.lookup_names = lookup_names
+        # bot 那边现在起不了低优先级的查询（暂停中 / 在途的满了）
+        self.name_busy = name_busy
+        self._names_want: "OrderedDict[str, float]" = OrderedDict()   # 要名字的地址（小写）→ 登记到期时刻
+        self._names_tried: Dict[str, float] = {}     # 小写地址 → 上次交出去查的时刻
+        self._names_tokens = float(NAMES_BURST)
+        self._names_refill = time.monotonic()
+        self._names_kick = asyncio.Event()
+        self._names_running = False
+        self.names_stats = {"started": 0, "dropped": 0}
         self.bucket_matches = _Bucket("成交", 0.45)
         self.bucket_other = _Bucket("其它", 0.30)
         self.pace_backfill = _Pace(self.bucket_matches, cfg.backfill_rpm)
@@ -874,6 +1114,10 @@ class Board:
         # ---- 账 ----
         self.markets: Dict[int, Market] = {}
         self.pos: Dict[Tuple[str, int], Pos] = {}
+        # 对倒：hash((钱包 a, 钱包 b, 市场 id))（a < b）→ [a 对 b 的敞口, 最后一腿的成交时间,
+        # 开出这些敞口时 a 花 / 收的现金, b 的]。敞口倒回零就删掉；停手 WASH_PAIR_TTL_SEC 的也删。
+        # 键用哈希省内存（不存盘，重启后从头配）
+        self.pair_net: Dict[int, List[float]] = {}
         self.days: Dict[str, Dict[str, List[Any]]] = {}
         self.sub_keys: List[str] = []
         self.sub_index: Dict[str, int] = {}
@@ -928,6 +1172,14 @@ class Board:
         self._save_lock = asyncio.Lock()
         self._sub_lock = threading.Lock()            # 读旧快照的线程也会登记细分
         self.persist_ok = self._prepare_dir()
+        # 在 Railway 上却没挂 Volume：能写，但每次重新部署都清空，网页上提示一句
+        self.ephemeral = self.persist_ok and storage_is_ephemeral(self.cfg.data_dir)
+        if self.ephemeral:
+            LOG.warning(
+                "[board] 榜单目录 %s 不在 Volume 上：Railway 每次重新部署都会清空，之前几天的榜单和"
+                "异常地址的账会丢，重启后还要从头补当天的成交。在 Railway 里给这个服务挂一个 Volume，"
+                "挂载路径填 %s", self.cfg.data_dir, volume_hint(self.cfg.data_dir),
+            )
         if load_state and self.persist_ok:
             self._load_state()
         if plan:
@@ -1115,7 +1367,96 @@ class Board:
                         ex.append([m.window_start, round(lead), m.id])
                         if len(ex) > EARLY_EXAMPLES:
                             del ex[0]
+        if stats is not None and taker_at >= 1:
+            self._wash_legs(ts, m, fills, stats, sub_id)
         self._dirty = True
+
+    def _wash_legs(self, ts: float, m: Market, fills: List[Fill], stats: Dict[str, List[Any]], sub_id: int) -> None:
+        """对倒：吃单方和每个挂单方之间的这一腿。两人之间在这个市场的敞口往回倒的那部分记成对倒，
+        金额 = 倒回去的这部分在这一腿的现金 + 当初开出这部分敞口时的现金（按比例），两边各记各的。
+        价格可能很极端（一边 0.999、一边 0.001 来回倒，等于把钱从一个钱包挪到另一个），所以两头都按实价算。"""
+        t_wallet, _, t_token, t_d, _, _ = fills[-1]
+        if not t_wallet or not t_token:
+            return
+        t_sign = 1.0 if t_d > 0 else -1.0
+        if m.tok0 is None:
+            m.tok0 = t_token
+        tok0 = m.tok0
+        for wallet, _, token, d, _, vol in fills[:-1]:
+            shares = abs(d)
+            if not wallet or shares <= 0.0:
+                continue
+            # 吃单方这一腿的现金：同一个选项按挂单价；对家是另一个选项（铸造 / 合并）按 1 − 挂单价
+            t_cash = vol if token == t_token else max(0.0, shares - vol)
+            if wallet == t_wallet:
+                self._wash_record(stats, wallet, "", t_cash + vol, m.id, sub_id)
+                continue
+            if wallet < t_wallet:
+                a, a_tok, a_d, a_cash, b, b_cash = wallet, token, d, vol, t_wallet, t_cash
+            else:
+                a, a_tok, a_d, a_cash, b, b_cash = t_wallet, t_token, t_sign * shares, t_cash, wallet, vol
+            d_exp = a_d if a_tok == tok0 else -a_d
+            key = hash((a, b, m.id))
+            e = self.pair_net.get(key)
+            if e is None:
+                self.pair_net[key] = [d_exp, ts, a_cash, b_cash]
+                continue
+            net = e[0]
+            if net * d_exp < 0.0:
+                back = min(abs(d_exp), abs(net))
+                f_leg, f_open = back / abs(d_exp), back / abs(net)
+                self._wash_record(stats, a, b, f_leg * a_cash + f_open * e[2], m.id, sub_id)
+                self._wash_record(stats, b, a, f_leg * b_cash + f_open * e[3], m.id, sub_id)
+                e[2] -= f_open * e[2]
+                e[3] -= f_open * e[3]
+                if f_leg < 1.0:     # 倒过了头：多出来的部分反方向重新开
+                    e[2] += (1.0 - f_leg) * a_cash
+                    e[3] += (1.0 - f_leg) * b_cash
+            else:
+                e[2] += a_cash
+                e[3] += b_cash
+            net += d_exp
+            if abs(net) < 1e-6:
+                del self.pair_net[key]
+            else:
+                e[0] = net
+                if ts > e[1]:
+                    e[1] = ts
+
+    @staticmethod
+    def _wash_record(stats: Dict[str, List[Any]], wallet: str, partner: str, amount: float, mid: int, sub_id: int) -> None:
+        """记一笔对倒；partner 为空 = 自成交。"""
+        if amount <= 0.0:
+            return
+        row = stats.get(wallet)
+        if row is None:
+            row = stats[wallet] = _new_day_stat()
+        w = _wash_of(row)
+        w[W_VOL] += amount
+        w[W_N] += 1
+        if partner:
+            w[W_PART][partner] = w[W_PART].get(partner, 0.0) + amount
+        else:
+            w[W_SELF] += amount
+        w[W_SUBS][sub_id] = w[W_SUBS].get(sub_id, 0.0) + amount
+        ex = w[W_EX]
+        if not ex or ex[-1] != mid:
+            if mid in ex:
+                ex.remove(mid)
+            ex.append(mid)
+            if len(ex) > WASH_EXAMPLES:
+                del ex[0]
+
+    def _sweep_pairs(self, now: float) -> int:
+        """删掉停手太久的两人敞口。回补没做完时按"已经补到哪儿"算：之后还会补进来的成交可能接得上。"""
+        horizon = self._backfill_frontier()
+        if horizon == -math.inf:
+            horizon = now
+        cutoff = horizon - WASH_PAIR_TTL_SEC
+        dead = [k for k, e in self.pair_net.items() if e[1] < cutoff]
+        for k in dead:
+            del self.pair_net[k]
+        return len(dead)
 
     # ------------------------------------------------------------ 结账
 
@@ -1720,9 +2061,13 @@ class Board:
                 for x in row[RES]:
                     title, slug, sid = self.titles.get(x[1]) or ("", "", -1)
                     results.append([x[0], x[1], x[2], x[3], title, slug, sid])
+                wash = row[WASH] if len(row) > WASH else None
+                if wash is not None and len(wash[W_PART]) > WASH_PARTNERS_KEEP:
+                    top = sorted(wash[W_PART].items(), key=lambda kv: -kv[1])[:WASH_PARTNERS_KEEP]
+                    wash = [*wash[:W_PART], dict(top), *wash[W_PART + 1:]]
                 chunk[self.names.get(wallet, wallet)] = [
                     row[VOL], row[NUM], row[PNL], row[WIN], row[LOSS], row[FLAT], row[SUBS], results,
-                    off.get(wallet), row[EARLY] if len(row) > EARLY else None,
+                    off.get(wallet), row[EARLY] if len(row) > EARLY else None, wash,
                 ]
             if chunk:
                 lines.append(_dumps({"rows": chunk}))
@@ -1762,6 +2107,8 @@ class Board:
             if stop.is_set():
                 return
             now = time.time()
+            if not self._frozen:
+                self._sweep_pairs(now)
             today = self.clock.day(now)
             yday = DayClock.shift(today, -1)
             if (self.persist_ok and self.clock.local(now).hour >= SNAPSHOT_HOUR and yday in self.days
@@ -1921,8 +2268,8 @@ class Board:
                     for w, r in rows.items():
                         day[w] = [float(r[0]), int(r[1]), float(r[2]), int(r[3]), int(r[4]), int(r[5]),
                                   {int(k): list(v) for k, v in r[6].items()}, [tuple(x) for x in r[7]]]
-                        if len(r) > EARLY and r[EARLY]:
-                            day[w].append(_load_early(r[EARLY], None))
+                        day[w].extend(_row_tail(r[EARLY] if len(r) > EARLY else None, r[WASH] if len(r) > WASH else None,
+                                                lambda x: _load_early(x, None), lambda x: _load_wash(x, None)))
                 elif kind == "names":
                     out["names"].update(rows)
                 elif kind == "titles":
@@ -2001,6 +2348,7 @@ class Board:
             asyncio.create_task(self._guard("分类", self._tags_loop, stop)),
             asyncio.create_task(self._guard("官方盈亏", self._official_loop, stop)),
             asyncio.create_task(self._guard("存盘", self._housekeeping_loop, stop)),
+            asyncio.create_task(self._guard("名字", self._names_loop, stop)),
         ]
         try:
             await stop.wait()
@@ -2104,8 +2452,8 @@ class Board:
                     stats[w] = [r[0], r[1], r[2], r[3], r[4], r[5], subs, results]
                     if r[8] is not None:
                         off[w] = (float(r[8][0]), float(r[8][1]), bool(r[8][2]))
-                    if len(r) > 9 and r[9]:
-                        stats[w].append(_load_early(r[9], sub_map))
+                    stats[w].extend(_row_tail(r[9] if len(r) > 9 else None, r[10] if len(r) > 10 else None,
+                                              lambda x: _load_early(x, sub_map), lambda x: _load_wash(x, sub_map)))
         if head is None:
             raise ValueError("空文件")
         return DayData(stats, off, names, float(head.get("coverage_from") or 0.0), True)
@@ -2137,9 +2485,122 @@ class Board:
             "wallets": len(self.days.get(today) or {}),
             "open_positions": len(self.pos),
             "persist": self.persist_ok,
+            "ephemeral": self.ephemeral,
+            "volume_path": volume_hint(self.cfg.data_dir) if self.ephemeral else "",
             "live": bool(self.watermark) and time.time() - self.watermark < 300,
             "watermark": self.watermark,
         }
+
+    # ------------------------------------------------------------ 名字
+
+    def want_names(self, addrs: Iterable[str]) -> int:
+        """这些地址要在网页上显示名字：缓存里还没有的登记下来，交给后台循环去查。
+        传进来的顺序就是先后（排在前面的先查）。返回还缺名字的个数。"""
+        missing = [a for a in addrs if a and not self.name_of(a)]
+        if not missing:
+            return 0
+        until = time.monotonic() + NAMES_WANT_TTL_SEC
+        for a in reversed(missing):      # 循环从最后登记的查起：倒着登记，排在前面的就先查
+            key = a.lower()
+            self._names_want.pop(key, None)
+            self._names_want[key] = until
+        while len(self._names_want) > NAMES_WANT_MAX:
+            self._names_want.popitem(last=False)
+            self.names_stats["dropped"] += 1
+        self._names_kick.set()
+        return len(missing)
+
+    def _fill_names(self, items: Iterable[Dict[str, Any]]) -> int:
+        """应答里的名字按缓存现填（应答本身可能缓存了十几秒，名字是那之后才查到的），缺的登记去查。
+        返回还缺几个。"""
+        missing: List[str] = []
+        for it in items:
+            name = self.name_of(it["addr"])
+            it["name"] = name
+            if not name:
+                missing.append(it["addr"])
+        return self.want_names(missing) if missing else 0
+
+    def names_for(self, addrs: Iterable[str]) -> Dict[str, Any]:
+        """/api/names：这些地址现在有的名字；还没有的登记去查，网页隔一两秒再来问。"""
+        names: Dict[str, str] = {}
+        missing: List[str] = []
+        for a in addrs:
+            name = self.name_of(a)
+            if name:
+                names[a] = name
+            else:
+                missing.append(a)
+        self.want_names(missing)
+        return {"names": names, "missing": len(missing)}
+
+    async def _await_names(self, addrs: Iterable[str], timeout: float) -> None:
+        """等这几个地址的名字查到，最多等 timeout 秒。后台补名字的循环没在跑就不等。"""
+        todo = [a for a in addrs if a and not self.name_of(a)]
+        if not todo or not self._names_running:
+            return
+        self.want_names(todo)
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            await asyncio.sleep(0.1)
+            # 查到了，或者被后台循环划掉了（在 Predict 上没有账户、没名字），都不用再等
+            if all(self.name_of(a) or a.lower() not in self._names_want for a in todo):
+                return
+
+    def _names_step(self, now: Optional[float] = None) -> int:
+        """补名字的一轮：从最近登记的查起，能起几个查询就起几个。返回这轮起了几个。"""
+        now = time.monotonic() if now is None else now
+        self._names_tokens = min(float(NAMES_BURST), self._names_tokens + (now - self._names_refill) * NAMES_PER_SEC)
+        self._names_refill = now
+        started = scanned = 0
+        drop: List[str] = []
+        paused = now < self.bucket_other.pause_until
+        for key in reversed(self._names_want):
+            if self._names_want[key] < now or self.name_of(key):
+                drop.append(key)
+                continue
+            scanned += 1
+            if paused or scanned > 400 or self._names_tokens < 1:
+                break
+            last = self._names_tried.get(key)
+            if last is not None and now - last < NAMES_RETRY_SEC:
+                continue
+            if self.name_busy():
+                break
+            tasks = self.lookup_names([self.names.get(key) or key])
+            self._names_tried[key] = now
+            if tasks:
+                self._names_tokens -= 1
+                started += 1
+            else:
+                # bot 不忙却没起查询：缓存里有新鲜的"没名字"（这个地址在 Predict 上没有账户），不用再查
+                drop.append(key)
+        for key in drop:
+            self._names_want.pop(key, None)
+        if len(self._names_tried) > 4 * NAMES_WANT_MAX:
+            cutoff = now - NAMES_RETRY_SEC
+            self._names_tried = {k: t for k, t in self._names_tried.items() if t >= cutoff}
+        self.names_stats["started"] += started
+        return started
+
+    async def _names_loop(self, stop: asyncio.Event) -> None:
+        """后台补名字：有要查的就每 0.2 秒一轮，没有就等新的登记。"""
+        self._names_running = True
+        try:
+            while not stop.is_set():
+                self._names_step()
+                if self._names_want:
+                    await _sleep_or_stop(stop, 0.2)
+                    continue
+                self._names_kick.clear()
+                waiters = {asyncio.ensure_future(stop.wait()), asyncio.ensure_future(self._names_kick.wait())}
+                try:
+                    await asyncio.wait(waiters, timeout=30.0, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for w in waiters:
+                        w.cancel()
+        finally:
+            self._names_running = False
 
     async def board(self, day: Optional[str] = None, group: str = "all", sort: str = "pnl", limit: int = 100) -> Dict[str, Any]:
         today = self.today()
@@ -2152,11 +2613,13 @@ class Board:
         hit = self._board_cache.get(key)
         ttl = 15.0 if day >= DayClock.shift(today, -1) else 600.0
         if hit is not None and now - hit[0] < ttl:
-            return hit[1]
-        out = await self._compute_board(day, group, sort, limit, now)
-        self._board_cache[key] = (now, out)
-        while len(self._board_cache) > 64:
-            self._board_cache.pop(next(iter(self._board_cache)))
+            out = hit[1]
+        else:
+            out = await self._compute_board(day, group, sort, limit, now)
+            self._board_cache[key] = (now, out)
+            while len(self._board_cache) > 64:
+                self._board_cache.pop(next(iter(self._board_cache)))
+        self._fill_names(out["rows"])
         return out
 
     async def _compute_board(self, day: str, group: str, sort: str, limit: int, now: float) -> Dict[str, Any]:
@@ -2227,7 +2690,6 @@ class Board:
         top = [c for _, _, c in sorted(heap, reverse=True)]
         items = keys
         names = data.names
-        self.lookup_names([names.get(x[0]) or self.names.get(x[0]) or x[0] for x in top[:60]])
         out_rows = []
         for rank, (wallet, pnl, src, final, vol, n, wins, losses, est, subs) in enumerate(top, 1):
             addr = names.get(wallet) or self.names.get(wallet) or wallet
@@ -2285,6 +2747,7 @@ class Board:
             base = self.off_mid.get(wallet, {}).get(int(self.clock.midnight(day)))
             if base is not None:
                 curve = [[x, round(y - base, 2)] for x, y in hit[1]]
+        self.want_names([disp])
         return {
             "addr": disp, "name": self.name_of(disp), "day": day, "today": today,
             "day_start": self.clock.midnight(day),
@@ -2305,6 +2768,7 @@ class Board:
             return None
         wallet = addr.lower()
         today = self.today()
+        self.want_names([addr])          # 和下面现查官方盈亏同时进行
         if (day or today) == today and wallet in (self.days.get(today) or {}):
             now = time.time()
             hit = self.off_curve.get(wallet)
@@ -2320,6 +2784,7 @@ class Board:
                         await asyncio.wait_for(self.fetch_official(wallet), 8.0)
                 finally:
                     self._inflight_wallets.discard(wallet)
+        await self._await_names([addr], 1.5)
         return await self.trader(addr, day)
 
     # ------------------------------------------------------------ 异常地址
@@ -2333,6 +2798,7 @@ class Board:
         now = time.time()
         hit = self._board_cache.get(key)
         if hit is not None and now - hit[0] < 60.0:
+            self._fill_names(hit[1]["rows"])
             return hit[1]
         today = self.today()
         agg: Dict[str, List[Any]] = {}
@@ -2352,7 +2818,7 @@ class Board:
                     await asyncio.sleep(0)
                 for wallet in keys[i:i + CHUNK]:
                     r = data.stats.get(wallet)
-                    if r is None or len(r) <= EARLY:
+                    if r is None or len(r) <= EARLY or r[EARLY] is None:
                         continue
                     e = r[EARLY]
                     a = agg.get(wallet)
@@ -2367,7 +2833,6 @@ class Board:
         flagged = [(w, a) for w, a in agg.items() if a[E_N] >= EARLY_MIN_WINDOWS and a[E_VOL] >= EARLY_MIN_VOL]
         flagged.sort(key=lambda wa: (-wa[1][E_RPNL], -wa[1][E_VOL]))
         top = flagged[:limit]
-        self.lookup_names([disp[w] for w, _ in top[:60]])
         rows = []
         for w, a in top:
             addr = disp[w]
@@ -2395,10 +2860,158 @@ class Board:
                       "min_windows": EARLY_MIN_WINDOWS, "min_vol": EARLY_MIN_VOL, "luck": LUCK_FLAG},
             "rows": rows, "status": self.status(),
         }
+        self._fill_names(rows)
         self._board_cache[key] = (now, out)
         while len(self._board_cache) > 64:
             self._board_cache.pop(next(iter(self._board_cache)))
         return out
+
+    async def wash(self, days: int = 1, limit: int = 30) -> Dict[str, Any]:
+        """对倒名单：最近几天对倒占自己成交额七成以上、对倒的对手也是这样的钱包（自成交为主的不看对手），
+        互相对倒的归成一伙，按对倒金额排。见 WASH_SHARE 那段。"""
+        days = days if days in (1, 3, 7) else 1
+        limit = max(1, min(100, int(limit)))
+        key = ("wash", days, limit)
+        now = time.time()
+        hit = self._board_cache.get(key)
+        if hit is not None and now - hit[0] < 60.0:
+            self._wash_names(hit[1])
+            return hit[1]
+        today = self.today()
+        vols: Dict[str, float] = {}
+        agg: Dict[str, List[Any]] = {}     # 钱包 → [对倒, 自成交, 腿数, 对手 → 金额, 细分 → 金额, 最近的市场]
+        disp: Dict[str, str] = {}
+        covered: List[str] = []
+        coverage_from = 0.0
+        for back in range(days):
+            day = DayClock.shift(today, -back)
+            data = await self._day_data(day)
+            if data.stats is None:
+                continue
+            covered.append(day)
+            coverage_from = data.coverage_from or coverage_from
+            keys = list(data.stats)
+            for i in range(0, len(keys), CHUNK):
+                if i:
+                    await asyncio.sleep(0)
+                for wallet in keys[i:i + CHUNK]:
+                    r = data.stats.get(wallet)
+                    if r is None:
+                        continue
+                    vols[wallet] = vols.get(wallet, 0.0) + r[VOL]
+                    if len(r) <= WASH or r[WASH] is None:
+                        continue
+                    w = r[WASH]
+                    a = agg.get(wallet)
+                    if a is None:
+                        a = agg[wallet] = [0.0, 0.0, 0, {}, {}, []]
+                        disp[wallet] = data.names.get(wallet) or self.names.get(wallet) or wallet
+                    a[0] += w[W_VOL]
+                    a[1] += w[W_SELF]
+                    a[2] += w[W_N]
+                    for q, v in w[W_PART].items():
+                        a[3][q] = a[3].get(q, 0.0) + v
+                    for sid, v in w[W_SUBS].items():
+                        a[4][sid] = a[4].get(sid, 0.0) + v
+                    a[5].extend(w[W_EX])
+        heavy = {w for w, a in agg.items()
+                 if a[0] >= WASH_MIN_VOL and vols.get(w, 0.0) > 0.0 and a[0] / vols[w] >= WASH_SHARE}
+        keep = {w for w in heavy
+                if agg[w][1] >= 0.5 * agg[w][0]
+                or any(v >= WASH_EDGE_MIN and q in heavy for q, v in agg[w][3].items())}
+        # 互相对倒的归成一伙（并查集）
+        parent = {w: w for w in keep}
+
+        def find(x: str) -> str:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for w in keep:
+            for q, v in agg[w][3].items():
+                if v >= WASH_EDGE_MIN and q in keep:
+                    ra, rb = find(w), find(q)
+                    if ra != rb:
+                        parent[ra] = rb
+        comps: Dict[str, List[str]] = {}
+        for w in keep:
+            comps.setdefault(find(w), []).append(w)
+        groups = []
+        for members in comps.values():
+            members.sort(key=lambda w: -agg[w][0])
+            total = sum(agg[w][0] for w in members)
+            total_vol = sum(vols.get(w, 0.0) for w in members)
+            selfv = sum(agg[w][1] for w in members)
+            subs: Dict[int, float] = {}
+            mids: List[int] = []
+            for w in members:
+                for sid, v in agg[w][4].items():
+                    subs[sid] = subs.get(sid, 0.0) + v
+                mids.extend(agg[w][5])
+            groups.append((total, members, total_vol, selfv, subs, mids))
+        groups.sort(key=lambda g: -g[0])
+        shown = groups[:limit]
+        out_groups = []
+        for total, members, total_vol, selfv, subs, mids in shown:
+            types = []
+            for sid, v in sorted(subs.items(), key=lambda kv: -kv[1])[:3]:
+                g, label = self._sub_label(sid)
+                types.append({"g": g, "s": label, "share": round(v / total, 3) if total else 0.0})
+            examples: List[str] = []
+            for mid in reversed(mids):
+                title = (self.titles.get(mid) or ("",))[0] or (self.markets[mid].title if mid in self.markets else "")
+                if title and title not in examples:
+                    examples.append(title)
+                if len(examples) >= 3:
+                    break
+            inside = set(members)
+            rows = []
+            for w in members[:40]:
+                a = agg[w]
+                partners = sorted(((q, v) for q, v in a[3].items() if q in inside), key=lambda kv: -kv[1])[:3]
+                rows.append({
+                    "addr": disp[w], "name": self.name_of(disp[w]), "wash": round(a[0], 2),
+                    "vol": round(vols.get(w, 0.0), 2), "share": round(min(1.0, a[0] / vols[w]), 3) if vols.get(w) else 0.0,
+                    "self": round(a[1], 2), "legs": a[2],
+                    "partners": [{"addr": disp.get(q, q), "wash": round(v, 2)} for q, v in partners],
+                    "profile": self._profile_url(disp[w]),
+                })
+            out_groups.append({
+                "n": len(members), "wash": round(total, 2), "vol": round(total_vol, 2),
+                "share": round(min(1.0, total / total_vol), 3) if total_vol else 0.0, "self": round(selfv, 2),
+                "types": types, "examples": examples, "members": rows, "more": max(0, len(members) - len(rows)),
+            })
+        out = {
+            "days": days, "covered": covered, "today": today, "tz": self.clock.tz_name, "generated_at": now,
+            "coverage_from": coverage_from, "groups": out_groups, "group_count": len(groups),
+            "flagged": len(keep), "wash_total": round(sum(g[0] for g in groups), 2),
+            "rules": {"share": WASH_SHARE, "min_vol": WASH_MIN_VOL, "edge_min": WASH_EDGE_MIN,
+                      "ttl_min": WASH_PAIR_TTL_SEC / 60},
+            "status": self.status(),
+        }
+        self._wash_names(out)
+        self._board_cache[key] = (now, out)
+        while len(self._board_cache) > 64:
+            self._board_cache.pop(next(iter(self._board_cache)))
+        return out
+
+    def _wash_names(self, out: Dict[str, Any]) -> None:
+        """对倒名单的名字：先登记成员（一伙一伙往下），再登记成员名下的对手，前面的伙先查。"""
+        members = [m for g in out["groups"] for m in g["members"]]
+        partners = [p for m in members for p in m["partners"]]
+        self._fill_names(members + partners)
+
+    def _inspect_names(self, out: Dict[str, Any]) -> None:
+        """查地址的结果缓存 5 分钟：地址本身、最常见的对手、对倒的对手，名字都按缓存现填。"""
+        if out.get("state") != "done":
+            return
+        items = [out]
+        if out.get("counterparty"):
+            items.append(out["counterparty"])
+        if out.get("wash"):
+            items.extend(out["wash"]["partners"])
+        self._fill_names(items)
 
     def inspect(self, addr: str, refresh: bool = False) -> Optional[Dict[str, Any]]:
         """查一个地址（网页上点开详情或者搜地址时调）：现拉它最近 INSPECT_HOURS 小时的成交，
@@ -2410,10 +3023,12 @@ class Board:
         job = self._inspect_jobs.get(wallet)
         if job is not None and not job.done():
             return {"state": "running", "addr": addr}
+        self.want_names([addr])
         hit = self._inspect_cache.get(wallet)
         if hit is not None:
             ttl = 30.0 if hit[1].get("state") != "done" or refresh else INSPECT_TTL_SEC
             if now - hit[0] < ttl:
+                self._inspect_names(hit[1])
                 return hit[1]
         while self._inspect_starts and now - self._inspect_starts[0] > 600.0:
             self._inspect_starts.popleft()
@@ -2474,18 +3089,53 @@ class Board:
             if cp:
                 cp["name"] = self.name_of(cp["addr"])
                 cp["profile"] = self._profile_url(cp["addr"])
+            self._wash_context(prof)
             out = {"state": "done", "addr": self.names.get(wallet, addr), "name": self.name_of(addr),
                    "hours": INSPECT_HOURS, "truncated": truncated, "partial_error": error, "fetched_at": time.time(),
                    "profile": self._profile_url(addr), "bscscan": f"https://bscscan.com/address/{addr}", **prof}
+            self._inspect_names(out)
         self._inspect_cache[wallet] = (time.time(), out)
         self._inspect_cache.move_to_end(wallet)
         while len(self._inspect_cache) > 50:
             self._inspect_cache.popitem(last=False)
 
+    def _wash_context(self, prof: Dict[str, Any]) -> None:
+        """查地址的对倒对手带上看板今天和昨天记的账（对手自己的成交里对倒占多少），再重下对倒的结论：
+        对手也是对倒为主 = 互相倒手；对手对倒占比低 = 多半是做市商，这个钱包在对着它来回做短线。"""
+        w = prof.get("wash")
+        if not w:
+            return
+        today = self.today()
+        days = [st for st in (self.days.get(today), self.days.get(DayClock.shift(today, -1))) if st]
+        for p in w["partners"]:
+            q = p["addr"].lower()
+            v = wv = 0.0
+            for st in days:
+                r = st.get(q)
+                if r is None:
+                    continue
+                v += r[VOL]
+                if len(r) > WASH and r[WASH] is not None:
+                    wv += r[WASH][W_VOL]
+            p["board"] = {"vol": round(v, 2), "wash": round(wv, 2), "share": round(min(1.0, wv / v), 4)} if v > 0 else None
+            p["name"] = self.name_of(p["addr"])
+            p["profile"] = self._profile_url(p["addr"])
+        flags = prof["flags"]
+        at = next((i for i, f in enumerate(flags) if f["code"].startswith("wash")), None)
+        if at is not None:
+            new = wash_flag(w)
+            if new:
+                flags[at] = new
+            else:
+                del flags[at]
+
     async def telegram_text(self, limit: int = 10, url: str = "", lang: str = "zh") -> str:
         """Telegram 里 /board 回的那条：今日盈利榜前几名，带胜率和主要市场类型。"""
         en = lang == "en"
         data = await self.board(None, "all", "pnl", limit)
+        if any(not r["name"] for r in data["rows"]):
+            await self._await_names([r["addr"] for r in data["rows"]], 2.0)
+            self._fill_names(data["rows"])
         tz = "Beijing time" if en and data["tz"] == "Asia/Shanghai" else ("北京时间" if data["tz"] == "Asia/Shanghai" else data["tz"])
         title = "Predict top earners today" if en else "Predict 今日盈利榜"
         lines = [f"🏆 <b>{title}</b>（{data['day'][5:]}，{_html(tz)}）" if not en
@@ -2576,19 +3226,39 @@ async def _sleep_or_stop(stop: asyncio.Event, seconds: float) -> None:
 
 # ---------------------------------------------------------------- 管理员登录
 #
-# 网页只对管理员开放。管理员在 Telegram 里私聊 bot 发 /board，拿到一条 15 分钟内有效的登录链接
-# （/login?t=…），点开后服务器发一个 7 天的会话 cookie，再跳回首页、把链接里的 t 去掉。
-# 链接和 cookie 都是"Telegram 用户 id + 到期时间"加 HMAC 签名，服务器不存会话；每个请求都
-# 重新问一遍"这个 id 现在还是不是管理员"，从 ALLOWED_USER_IDS 里删掉的人重启后立刻进不来。
+# 网页只对管理员开放，两种登录办法：
+#   - 密码：Railway 变量里设 BOARD_PASSWORD，直接打开看板网址、输一次密码；
+#   - Telegram：ALLOWED_USER_IDS 里的人私聊 bot 发 /board，点 15 分钟内有效的登录链接（/login?t=…）。
+# 登录后服务器发一个会话 cookie，一年有效；签发满一天后再打开，就换一张新的、从这次打开重新算一年，
+# 所以一年里打开过一次就一直不用再登录。
+# 链接和 cookie 都是"用户 id + 到期时间"加 HMAC 签名，服务器不存会话：
+#   - Telegram 登录的会话，每个请求都重新问一遍"这个 id 现在还是不是管理员"，从 ALLOWED_USER_IDS
+#     里删掉的人，重新部署后就进不来；
+#   - 密码登录的会话，签名密钥里混着密码：改掉或删掉 BOARD_PASSWORD，用旧密码登录的浏览器全部失效；
+#   - 改 BOARD_KEY，两种会话全部失效。
 
 SESSION_COOKIE = "pb_session"
 LOGIN_TTL_SEC = 15 * 60
-SESSION_TTL_SEC = 7 * 86400
+SESSION_TTL_SEC = 365 * 86400      # 浏览器对 cookie 有效期有上限（Chrome 是 400 天），一年在上限以内
+SESSION_RENEW_SEC = 86400          # 会话签发满这么久，再打开时换一张新的
+PASSWORD_MIN_LEN = 8
+PASSWORD_UID = 0                   # 密码登录的会话没有 Telegram id，记 0（Telegram 的用户 id 都是正数）
+# 密码输错限流：全站 10 分钟里最多错 10 次，满了就等最早那次过 10 分钟，这期间输对了也不收，
+# 不然限流挡不住猜密码。按全站算、不按 IP：请求头里的 IP 客户端自己也能填。
+# 这样一天最多猜 1440 次；被人故意输错占满时，已经登录的浏览器和 Telegram 登录链接照常能用。
+LOGIN_FAIL_LIMIT = 10
+LOGIN_FAIL_WINDOW_SEC = 600.0
+LOGIN_BODY_MAX = 4096
 
 
 def board_secret(seed: str) -> bytes:
     """签名用的密钥：从 BOARD_KEY（没设就是 bot token）派生，不直接拿 token 去签。"""
     return hmac.new(seed.encode(), b"predict-board-login-v1", hashlib.sha256).digest()
+
+
+def password_secret(secret: bytes, password: str) -> bytes:
+    """密码登录的会话用的签名密钥：上面的密钥再混进密码的哈希，换了密码，旧会话就验不过了。"""
+    return hmac.new(secret, b"password|" + hashlib.sha256(password.encode()).digest(), hashlib.sha256).digest()
 
 
 def _b64(raw: bytes) -> str:
@@ -2617,6 +3287,37 @@ def check_token(secret: bytes, kind: str, token: str, now: Optional[float] = Non
     return int(parts[0])
 
 
+def token_exp(token: str) -> int:
+    """令牌里写的到期时间（只在验过签名之后用）。"""
+    try:
+        return int(token.split(".")[1])
+    except (IndexError, ValueError):
+        return 0
+
+
+class LoginLimiter:
+    """密码输错限流，全站一个桶：窗口里错满 limit 次就先别试了。"""
+
+    def __init__(self, limit: int = LOGIN_FAIL_LIMIT, window: float = LOGIN_FAIL_WINDOW_SEC) -> None:
+        self.limit = limit
+        self.window = window
+        self.fails: Deque[float] = deque(maxlen=limit)
+
+    def wait(self, now: Optional[float] = None) -> float:
+        """还要等几秒才能再试；0 = 现在就能试。"""
+        now = time.monotonic() if now is None else now
+        while self.fails and self.fails[0] <= now - self.window:
+            self.fails.popleft()
+        if len(self.fails) < self.limit:
+            return 0.0
+        return max(1.0, self.fails[0] + self.window - now)
+
+    def fail(self, now: Optional[float] = None) -> int:
+        """记一次输错，返回窗口里一共错了几次。"""
+        self.fails.append(time.monotonic() if now is None else now)
+        return len(self.fails)
+
+
 def _cookie(headers: Dict[str, str], name: str) -> str:
     for part in headers.get("cookie", "").split(";"):
         k, _, v = part.strip().partition("=")
@@ -2625,22 +3326,98 @@ def _cookie(headers: Dict[str, str], name: str) -> str:
     return ""
 
 
-_LOCKED_PAGE = (
-    "<!doctype html><html lang=zh-CN><meta charset=utf-8>"
-    "<meta name=viewport content='width=device-width, initial-scale=1'><title>Predict 盈亏榜 · 管理员</title>"
-    "<body style='font:16px/1.6 system-ui,sans-serif;max-width:32em;margin:12vh auto;padding:0 1.2em'>"
-    "<h1 style='font-size:20px'>{title}</h1><p>{body}</p></body></html>"
+# 锁着的页面（没登录时看到的）。没有脚本；密码框按 POST 提交到 /login。
+_LOCKED_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+_LOCKED_HEAD = (
+    "<!doctype html><html lang=zh-CN><head><meta charset=utf-8>"
+    "<meta name=viewport content='width=device-width, initial-scale=1'>"
+    "<meta name=color-scheme content='light dark'><meta name=referrer content=no-referrer>"
+    "<title>Predict 盈亏榜 · 管理员登录</title><style>"
+    ":root{--page:#f9f9f9;--surface:#fff;--ink:#191919;--ink-2:#666;--border:rgba(11,11,11,.14);"
+    "--accent:#257de0;--down:#c62828}"
+    "@media (prefers-color-scheme:dark){:root{--page:#0b0b0b;--surface:#191919;--ink:#efefef;--ink-2:#9c9c9c;"
+    "--border:rgba(255,255,255,.16);--accent:#338ced;--down:#ff6b6b}}"
+    "*{box-sizing:border-box}"
+    "body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px 16px;"
+    "background:var(--page);color:var(--ink);"
+    "font:15px/1.6 system-ui,-apple-system,'Segoe UI','PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif}"
+    "main{width:100%;max-width:360px;background:var(--surface);border:1px solid var(--border);"
+    "border-radius:14px;padding:24px 20px}"
+    "h1{font-size:19px;line-height:1.35;margin:0 0 6px}"
+    "p{margin:0 0 14px;color:var(--ink-2);font-size:14px}"
+    "label{display:block;font-size:13px;color:var(--ink-2);margin-bottom:6px}"
+    "input{width:100%;font:inherit;font-size:16px;padding:10px 12px;border:1px solid var(--border);"
+    "border-radius:10px;background:var(--page);color:var(--ink)}"
+    "input:focus{outline:2px solid var(--accent);outline-offset:1px}"
+    "button{width:100%;margin-top:12px;font:inherit;font-weight:600;padding:10px 12px;border:0;"
+    "border-radius:10px;background:var(--accent);color:#fff;cursor:pointer}"
+    "p.err{color:var(--down);margin:10px 0 0}"
+    "p.alt{margin:16px 0 0;font-size:13px}"
+    "</style></head><body><main>"
+)
+_LOCKED_FORM = (
+    "<form method=post action=/login>"
+    "<input type=text name=username autocomplete=username value='管理员' hidden>"
+    "<label for=pw>密码</label>"
+    "<input id=pw name=password type=password autocomplete=current-password required autofocus>"
+    "<button type=submit>登录</button>{error}</form>"
 )
 
 
-def _locked_page(title: str, body: str) -> bytes:
-    return _LOCKED_PAGE.format(title=_html(title), body=_html(body)).encode()
+def _locked_page(title: str, body: str, *, form: bool = False, error: str = "", alt: str = "") -> bytes:
+    parts = [_LOCKED_HEAD, f"<h1>{_html(title)}</h1>"]
+    if body:
+        parts.append(f"<p>{_html(body)}</p>")
+    if form:
+        parts.append(_LOCKED_FORM.format(error=f"<p class=err>{_html(error)}</p>" if error else ""))
+    elif error:
+        parts.append(f"<p class=err>{_html(error)}</p>")
+    if alt:
+        parts.append(f"<p class=alt>{_html(alt)}</p>")
+    parts.append("</main></body></html>")
+    return "".join(parts).encode()
+
+
+# ---------------------------------------------------------------- 存盘位置
+
+def _mount_point(path: str) -> Optional[str]:
+    """path 落在哪个挂载点上（读 /proc/self/mountinfo，取最长的前缀）；读不到返回 None。"""
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as f:
+            points = [fields[4].replace("\\040", " ") for fields in (line.split() for line in f) if len(fields) > 4]
+    except OSError:
+        return None
+    real = os.path.realpath(path)
+    best: Optional[str] = None
+    for p in points:
+        if (real == p or real.startswith(p.rstrip("/") + "/")) and (best is None or len(p) > len(best)):
+            best = p
+    return best
+
+
+def volume_hint(path: str) -> str:
+    """提示用户把 Volume 挂到哪儿：默认的 /data/… 就说 /data，自己改过路径的说那个目录。"""
+    real = os.path.abspath(path or ".")
+    return "/data" if real == "/data" or real.startswith("/data/") else real
+
+
+def storage_is_ephemeral(path: str) -> bool:
+    """在 Railway 上跑、而且 path 落在容器自己的文件系统里（没挂 Volume）：每次重新部署都会清空。
+    判断不了的（不在 Railway 上、读不到挂载表）一律当没问题，不乱报。"""
+    if not path or not any(k.startswith("RAILWAY_") for k in os.environ):
+        return False
+    vol = (os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or "").strip()
+    real = os.path.realpath(path)
+    if vol and (real == os.path.realpath(vol) or real.startswith(os.path.realpath(vol).rstrip("/") + "/")):
+        return False
+    return _mount_point(path) == "/"
 
 
 # ---------------------------------------------------------------- 网页
 
 class BoardServer:
-    """看板网页 + JSON 接口，只对管理员开放（见上面"管理员登录"）。只认 GET / HEAD 和固定的几个路径。
+    """看板网页 + JSON 接口，只对管理员开放（见上面"管理员登录"）。只认 GET / HEAD 和固定的几个路径，
+    外加密码登录的 POST /login。
 
     极简 HTTP/1.1：每个请求一个连接（Connection: close），读请求头最多 10 秒、16KB。
     Railway 前面有自己的代理做 TLS 和长连接，这里不需要更多。"""
@@ -2649,13 +3426,24 @@ class BoardServer:
 
     def __init__(
         self, board: Board, *, port: int, secret: bytes, is_admin: Callable[[int], bool],
-        host: Optional[str] = None,
+        host: Optional[str] = None, password: str = "", telegram_login: bool = True,
     ) -> None:
         self.board = board
         self.port = port
         self.host = host
         self.secret = secret
         self.is_admin = is_admin
+        # 锁着的页面上要不要提"Telegram 里发 /board"（没设管理员名单时那条路走不通）
+        self.telegram_login = telegram_login
+        password = (password or "").strip()
+        self.password_too_short = 0 < len(password) < PASSWORD_MIN_LEN
+        if self.password_too_short:
+            LOG.warning("[board] BOARD_PASSWORD 不到 %d 位，太容易猜，这次不开密码登录", PASSWORD_MIN_LEN)
+            password = ""
+        self.password_on = bool(password)
+        self._pw_hash = hashlib.sha256(password.encode()).digest() if password else b""
+        self.pw_secret: Optional[bytes] = password_secret(secret, password) if password else None
+        self.limiter = LoginLimiter()
         self._sem = asyncio.Semaphore(self.MAX_CONNECTIONS)
         page_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "leaderboard.html")
         try:
@@ -2721,56 +3509,53 @@ class BoardServer:
         else:
             return await self._send(writer, 431, "text/plain; charset=utf-8", b"headers too large")
         head_only = method == "HEAD"
-        if method not in ("GET", "HEAD"):
-            return await self._send(writer, 405, "text/plain; charset=utf-8", b"method not allowed",
-                                    extra={"Allow": "GET, HEAD"})
         split = urlsplit(target)
         path = split.path
-        params = {k: v[0] for k, v in parse_qs(split.query[:2048], keep_blank_values=True).items()}
+        if method not in ("GET", "HEAD") and not (method == "POST" and path == "/login"):
+            return await self._send(writer, 405, "text/plain; charset=utf-8", b"method not allowed",
+                                    extra={"Allow": "GET, HEAD, POST" if path == "/login" else "GET, HEAD"})
+        qmax = 12000 if path == "/api/names" else 2048     # 问名字一次带两百多个地址
+        params = {k: v[0] for k, v in parse_qs(split.query[:qmax], keep_blank_values=True).items()}
         gz_ok = "gzip" in headers.get("accept-encoding", "")
         if path == "/healthz":
             return await self._send(writer, 200, "text/plain; charset=utf-8", b"ok", head_only=head_only)
         secure = "; Secure" if headers.get("x-forwarded-proto", "").split(",")[0].strip() == "https" else ""
-        if path == "/login":
-            uid = check_token(self.secret, "login", params.get("t", ""))
+        if method == "POST":
+            return await self._password_login(reader, writer, headers, secure)
+        if path == "/login" and "t" in params:
+            uid = check_token(self.secret, "login", params["t"])
             if uid is None or not self._admin(uid):
                 LOG.info("[board] 有人用无效或过期的登录链接打开看板")
-                return await self._send(
-                    writer, 401, "text/html; charset=utf-8",
-                    _locked_page("登录链接无效或已过期",
-                                 "登录链接 15 分钟内有效，只给管理员。请在 Telegram 里私聊 bot 发 /board，点新的登录链接。"),
-                    head_only=head_only,
-                )
-            session = sign_token(self.secret, "session", uid, SESSION_TTL_SEC)
-            return await self._send(writer, 303, "text/plain; charset=utf-8", b"", head_only=head_only, extra={
-                "Location": "/",
-                "Set-Cookie": f"{SESSION_COOKIE}={session}; Path=/; Max-Age={int(SESSION_TTL_SEC)}; HttpOnly; SameSite=Lax{secure}",
-            })
+                return await self._locked(writer, head_only, 401, title="登录链接无效或已过期",
+                                          error="登录链接 15 分钟内有效，只给管理员用。")
+            LOG.info("[board] 管理员 %s 用 Telegram 登录链接登录了网页看板", uid)
+            return await self._login_ok(writer, head_only, "session", uid, secure)
         if path == "/logout":
             return await self._send(writer, 303, "text/plain; charset=utf-8", b"", head_only=head_only, extra={
                 "Location": "/",
                 "Set-Cookie": f"{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax{secure}",
             })
-        uid = check_token(self.secret, "session", _cookie(headers, SESSION_COOKIE))
-        if uid is None or not self._admin(uid):
+        session = self._session(headers)
+        if session is None:
             if path.startswith("/api/"):
                 return await self._json(writer, {"error": "login required"}, gz_ok, head_only, status=401)
-            return await self._send(
-                writer, 401, "text/html; charset=utf-8",
-                _locked_page("这个看板只对管理员开放",
-                             "在 Telegram 里私聊 bot 发 /board，点消息里的登录链接（15 分钟内有效）。登录一次能用 7 天。"),
-                head_only=head_only,
-            )
-        if path in ("/", "/index.html"):
+            return await self._locked(writer, head_only, 401)
+        # 签发满一天的会话顺手换一张新的：一年里打开过一次就一直不用再登录
+        renew = self._renewal(session, secure)
+        if path in ("/", "/index.html", "/login"):
+            if path == "/login":   # 已经登录了还点 /login（比如浏览器的后退）：回首页
+                return await self._send(writer, 303, "text/plain; charset=utf-8", b"", head_only=head_only,
+                                        extra={"Location": "/", **renew})
             body, enc = (self.page_gz, "gzip") if gz_ok else (self.page, None)
             return await self._send(writer, 200, "text/html; charset=utf-8", body, head_only=head_only,
-                                    encoding=enc, extra={"Content-Security-Policy": self.csp}, cache="no-cache")
+                                    encoding=enc, extra={"Content-Security-Policy": self.csp, **renew},
+                                    cache="no-cache")
         if path == "/api/board":
             data = await self.board.board(
                 params.get("day") or None, params.get("group", "all"), params.get("sort", "pnl"),
                 _int_param(params.get("limit"), 100),
             )
-            return await self._json(writer, data, gz_ok, head_only)
+            return await self._json(writer, data, gz_ok, head_only, extra=renew)
         if path == "/api/trader":
             day = params.get("day") or None
             if day is not None and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
@@ -2778,16 +3563,108 @@ class BoardServer:
             data = await self.board.trader_live(params.get("addr", ""), day)
             if data is None:
                 return await self._json(writer, {"error": "bad address"}, gz_ok, head_only, status=400)
-            return await self._json(writer, data, gz_ok, head_only)
+            return await self._json(writer, data, gz_ok, head_only, extra=renew)
         if path == "/api/anomalies":
             data = await self.board.anomalies(_int_param(params.get("days"), 1), _int_param(params.get("limit"), 100))
-            return await self._json(writer, data, gz_ok, head_only)
+            return await self._json(writer, data, gz_ok, head_only, extra=renew)
+        if path == "/api/wash":
+            data = await self.board.wash(_int_param(params.get("days"), 1), _int_param(params.get("limit"), 30))
+            return await self._json(writer, data, gz_ok, head_only, extra=renew)
         if path == "/api/inspect":
             data = self.board.inspect(params.get("addr", "").strip(), refresh=params.get("refresh") == "1")
             if data is None:
                 return await self._json(writer, {"error": "bad address"}, gz_ok, head_only, status=400)
-            return await self._json(writer, data, gz_ok, head_only)
+            return await self._json(writer, data, gz_ok, head_only, extra=renew)
+        if path == "/api/names":
+            # 网页上还显示短地址的那些：有名字了就回给它，没有的登记去查，网页过一两秒再来问
+            want = dict.fromkeys(a.strip().lower() for a in params.get("a", "").split(","))
+            addrs = [a for a in want if _ADDR_RE.fullmatch(a)][:NAMES_API_MAX]
+            return await self._json(writer, self.board.names_for(addrs), gz_ok, head_only, extra=renew)
         return await self._send(writer, 404, "text/plain; charset=utf-8", b"not found", head_only=head_only)
+
+    # ------------------------------------------------------------ 登录
+
+    def _session(self, headers: Dict[str, str]) -> Optional[Tuple[str, int, str]]:
+        """这个请求的登录态：(会话种类, 用户 id, 令牌)；没登录、过期、被撤销返回 None。"""
+        token = _cookie(headers, SESSION_COOKIE)
+        if not token:
+            return None
+        uid = check_token(self.secret, "session", token)
+        if uid is not None:
+            return ("session", uid, token) if self._admin(uid) else None
+        if self.pw_secret is not None and check_token(self.pw_secret, "pw", token) == PASSWORD_UID:
+            return ("pw", PASSWORD_UID, token)
+        return None
+
+    def _session_cookie(self, kind: str, uid: int, secure: str) -> str:
+        secret = self.pw_secret if kind == "pw" else self.secret
+        token = sign_token(secret or self.secret, kind, uid, SESSION_TTL_SEC)
+        return f"{SESSION_COOKIE}={token}; Path=/; Max-Age={int(SESSION_TTL_SEC)}; HttpOnly; SameSite=Lax{secure}"
+
+    def _renewal(self, session: Tuple[str, int, str], secure: str) -> Dict[str, str]:
+        kind, uid, token = session
+        if token_exp(token) - time.time() > SESSION_TTL_SEC - SESSION_RENEW_SEC:
+            return {}
+        return {"Set-Cookie": self._session_cookie(kind, uid, secure)}
+
+    async def _login_ok(self, writer: asyncio.StreamWriter, head_only: bool, kind: str, uid: int, secure: str) -> None:
+        await self._send(writer, 303, "text/plain; charset=utf-8", b"", head_only=head_only, extra={
+            "Location": "/", "Set-Cookie": self._session_cookie(kind, uid, secure),
+        })
+
+    async def _locked(
+        self, writer: asyncio.StreamWriter, head_only: bool, status: int, *,
+        title: str = "这个看板只对管理员开放", error: str = "", retry_after: float = 0.0,
+    ) -> None:
+        """锁着的页面：开了密码登录就给密码框；管理员名单不空就提 Telegram 登录。"""
+        tg = "在 Telegram 里私聊 bot 发 /board，点消息里的登录链接。" if self.telegram_login else ""
+        if self.password_on:
+            body = "输入管理员密码。登录一次长期有效，换浏览器或者退出登录后才要再输。"
+            alt = ("也可以" + tg) if tg else ""
+        elif tg:
+            body, alt = tg + "登录一次长期有效。", ""
+        elif self.password_too_short:
+            body = "BOARD_PASSWORD 至少要 8 位，现在太短，没有开密码登录。改长以后重新部署，再打开这个网页。"
+            alt = ""
+        else:
+            body = "还没设登录方式：在 Railway 变量里设 BOARD_PASSWORD（至少 8 位），重新部署后打开这个网页输密码。"
+            alt = ""
+        page = _locked_page(title, body, form=self.password_on, error=error, alt=alt)
+        extra = {"Content-Security-Policy": _LOCKED_CSP}
+        if retry_after:
+            extra["Retry-After"] = str(int(math.ceil(retry_after)))
+        await self._send(writer, status, "text/html; charset=utf-8", page, head_only=head_only, extra=extra)
+
+    async def _password_login(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, headers: Dict[str, str], secure: str,
+    ) -> None:
+        """POST /login：密码对了发会话 cookie 跳回首页；错了回到锁着的页面。"""
+        raw_len = headers.get("content-length", "")
+        if "transfer-encoding" in headers or not raw_len.isdigit():
+            return await self._send(writer, 411, "text/plain; charset=utf-8", b"length required")
+        if int(raw_len) > LOGIN_BODY_MAX:
+            return await self._send(writer, 413, "text/plain; charset=utf-8", b"too large")
+        body = await asyncio.wait_for(reader.readexactly(int(raw_len)), 10.0)
+        if not self.password_on:
+            return await self._locked(writer, False, 401)
+        wait = self.limiter.wait()
+        if wait:
+            return await self._locked(
+                writer, False, 429, retry_after=wait,
+                error=f"密码输错太多次，{max(1, math.ceil(wait / 60))} 分钟后再试。",
+            )
+        try:
+            form = parse_qs(body.decode("utf-8", "replace"), keep_blank_values=True, max_num_fields=8)
+        except ValueError:
+            return await self._send(writer, 400, "text/plain; charset=utf-8", b"bad request")
+        given = (form.get("password") or [""])[0].strip()
+        if hmac.compare_digest(hashlib.sha256(given.encode()).digest(), self._pw_hash):
+            LOG.info("[board] 有人用密码登录了网页看板")
+            return await self._login_ok(writer, False, "pw", PASSWORD_UID, secure)
+        n = self.limiter.fail()
+        LOG.warning("[board] 网页看板的密码输错了（%d 分钟里第 %d 次，满 %d 次先停 %d 分钟）",
+                    int(LOGIN_FAIL_WINDOW_SEC // 60), n, LOGIN_FAIL_LIMIT, int(LOGIN_FAIL_WINDOW_SEC // 60))
+        return await self._locked(writer, False, 401, error="密码不对。")
 
     def _admin(self, uid: int) -> bool:
         try:
@@ -2796,12 +3673,16 @@ class BoardServer:
             LOG.debug("[board] 判断管理员出错", exc_info=True)
             return False
 
-    async def _json(self, writer: asyncio.StreamWriter, data: Any, gz_ok: bool, head_only: bool, status: int = 200) -> None:
+    async def _json(
+        self, writer: asyncio.StreamWriter, data: Any, gz_ok: bool, head_only: bool, status: int = 200,
+        extra: Optional[Dict[str, str]] = None,
+    ) -> None:
         body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
         enc = None
         if gz_ok and len(body) > 1024:
             body, enc = gzip.compress(body, 5), "gzip"
-        await self._send(writer, status, "application/json; charset=utf-8", body, head_only=head_only, encoding=enc)
+        await self._send(writer, status, "application/json; charset=utf-8", body, head_only=head_only,
+                         encoding=enc, extra=extra)
 
     async def _send(
         self, writer: asyncio.StreamWriter, status: int, ctype: str, body: bytes, *,
@@ -2809,8 +3690,8 @@ class BoardServer:
         cache: str = "no-store",
     ) -> None:
         reason = {200: "OK", 303: "See Other", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found",
-                  405: "Method Not Allowed", 429: "Too Many Requests",
-                  431: "Request Header Fields Too Large"}.get(status, "OK")
+                  405: "Method Not Allowed", 411: "Length Required", 413: "Content Too Large",
+                  429: "Too Many Requests", 431: "Request Header Fields Too Large"}.get(status, "OK")
         lines = [
             f"HTTP/1.1 {status} {reason}",
             f"Content-Type: {ctype}",

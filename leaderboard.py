@@ -1039,6 +1039,17 @@ _ADDR_RE = re.compile(r"0x[0-9a-fA-F]{40}")
 _DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 SORTS = ("pnl", "loss", "winrate", "volume")
 DAYS_IN_MEMORY = 2            # 今天、昨天的明细放内存，更早的看存盘快照
+# 钱包名字（Predict 显示名）：看板自己不查，读 bot 的缓存（name_of），缺的交给 bot 去查（lookup_names）。
+# 网页上要显示、缓存里还没有名字的地址先登记（want_names），后台循环按"最近登记的先查"一个个补。
+# 在途的查询（连告警的一起算）到 4 个就先不起新的，留给告警；"其它接口"那档额度剩不到三成时
+# 和看板别的请求一起停（告警自己的查名字到一成才停）。看板这边再限个速：
+# 攒满了一口气能查 NAMES_BURST 个（刚打开网页时一屏 100 行几秒查完），之后每秒补 NAMES_PER_SEC 个。
+NAMES_BURST = 150
+NAMES_PER_SEC = 3.0
+NAMES_WANT_TTL_SEC = 600.0    # 登记后 10 分钟没再被要过就不查了（网页关了）
+NAMES_WANT_MAX = 5000
+NAMES_RETRY_SEC = 60.0        # 交出去查过、还是没名字的（查询失败 / 被限速），隔这么久再试
+NAMES_API_MAX = 250           # /api/names 一次最多问这么多个地址
 SNAPSHOT_HOUR = 3             # 本地 3 点给昨天存快照（1 点以后才能拿到 0 点的官方读数，留两小时刷新）
 SAVE_EVERY_SEC = 300.0
 # 大表分块处理，每块之间让出事件循环，免得拖慢告警。按每块的活儿重不重定大小（目标一块 5ms 上下）：
@@ -1070,6 +1081,7 @@ class Board:
         *,
         name_of: Callable[[str], str] = lambda _addr: "",
         lookup_names: Callable[[Iterable[str]], Any] = lambda _addrs: None,
+        name_busy: Callable[[], bool] = lambda: False,
         load_state: bool = True,
         plan: bool = True,
     ) -> None:
@@ -1078,7 +1090,18 @@ class Board:
         self.headers = {"x-api-key": cfg.api_key} if cfg.api_key else {}
         self.clock = DayClock(cfg.tz_name)
         self.name_of = name_of
+        # 起一个查名字的后台查询：返回查询任务（列表）；地址的名字已经新鲜地在缓存里（比如查过、
+        # 确实没有）就返回空
         self.lookup_names = lookup_names
+        # bot 那边现在起不了低优先级的查询（暂停中 / 在途的满了）
+        self.name_busy = name_busy
+        self._names_want: "OrderedDict[str, float]" = OrderedDict()   # 要名字的地址（小写）→ 登记到期时刻
+        self._names_tried: Dict[str, float] = {}     # 小写地址 → 上次交出去查的时刻
+        self._names_tokens = float(NAMES_BURST)
+        self._names_refill = time.monotonic()
+        self._names_kick = asyncio.Event()
+        self._names_running = False
+        self.names_stats = {"started": 0, "dropped": 0}
         self.bucket_matches = _Bucket("成交", 0.45)
         self.bucket_other = _Bucket("其它", 0.30)
         self.pace_backfill = _Pace(self.bucket_matches, cfg.backfill_rpm)
@@ -2325,6 +2348,7 @@ class Board:
             asyncio.create_task(self._guard("分类", self._tags_loop, stop)),
             asyncio.create_task(self._guard("官方盈亏", self._official_loop, stop)),
             asyncio.create_task(self._guard("存盘", self._housekeeping_loop, stop)),
+            asyncio.create_task(self._guard("名字", self._names_loop, stop)),
         ]
         try:
             await stop.wait()
@@ -2467,6 +2491,117 @@ class Board:
             "watermark": self.watermark,
         }
 
+    # ------------------------------------------------------------ 名字
+
+    def want_names(self, addrs: Iterable[str]) -> int:
+        """这些地址要在网页上显示名字：缓存里还没有的登记下来，交给后台循环去查。
+        传进来的顺序就是先后（排在前面的先查）。返回还缺名字的个数。"""
+        missing = [a for a in addrs if a and not self.name_of(a)]
+        if not missing:
+            return 0
+        until = time.monotonic() + NAMES_WANT_TTL_SEC
+        for a in reversed(missing):      # 循环从最后登记的查起：倒着登记，排在前面的就先查
+            key = a.lower()
+            self._names_want.pop(key, None)
+            self._names_want[key] = until
+        while len(self._names_want) > NAMES_WANT_MAX:
+            self._names_want.popitem(last=False)
+            self.names_stats["dropped"] += 1
+        self._names_kick.set()
+        return len(missing)
+
+    def _fill_names(self, items: Iterable[Dict[str, Any]]) -> int:
+        """应答里的名字按缓存现填（应答本身可能缓存了十几秒，名字是那之后才查到的），缺的登记去查。
+        返回还缺几个。"""
+        missing: List[str] = []
+        for it in items:
+            name = self.name_of(it["addr"])
+            it["name"] = name
+            if not name:
+                missing.append(it["addr"])
+        return self.want_names(missing) if missing else 0
+
+    def names_for(self, addrs: Iterable[str]) -> Dict[str, Any]:
+        """/api/names：这些地址现在有的名字；还没有的登记去查，网页隔一两秒再来问。"""
+        names: Dict[str, str] = {}
+        missing: List[str] = []
+        for a in addrs:
+            name = self.name_of(a)
+            if name:
+                names[a] = name
+            else:
+                missing.append(a)
+        self.want_names(missing)
+        return {"names": names, "missing": len(missing)}
+
+    async def _await_names(self, addrs: Iterable[str], timeout: float) -> None:
+        """等这几个地址的名字查到，最多等 timeout 秒。后台补名字的循环没在跑就不等。"""
+        todo = [a for a in addrs if a and not self.name_of(a)]
+        if not todo or not self._names_running:
+            return
+        self.want_names(todo)
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            await asyncio.sleep(0.1)
+            # 查到了，或者被后台循环划掉了（在 Predict 上没有账户、没名字），都不用再等
+            if all(self.name_of(a) or a.lower() not in self._names_want for a in todo):
+                return
+
+    def _names_step(self, now: Optional[float] = None) -> int:
+        """补名字的一轮：从最近登记的查起，能起几个查询就起几个。返回这轮起了几个。"""
+        now = time.monotonic() if now is None else now
+        self._names_tokens = min(float(NAMES_BURST), self._names_tokens + (now - self._names_refill) * NAMES_PER_SEC)
+        self._names_refill = now
+        started = scanned = 0
+        drop: List[str] = []
+        paused = now < self.bucket_other.pause_until
+        for key in reversed(self._names_want):
+            if self._names_want[key] < now or self.name_of(key):
+                drop.append(key)
+                continue
+            scanned += 1
+            if paused or scanned > 400 or self._names_tokens < 1:
+                break
+            last = self._names_tried.get(key)
+            if last is not None and now - last < NAMES_RETRY_SEC:
+                continue
+            if self.name_busy():
+                break
+            tasks = self.lookup_names([self.names.get(key) or key])
+            self._names_tried[key] = now
+            if tasks:
+                self._names_tokens -= 1
+                started += 1
+            else:
+                # bot 不忙却没起查询：缓存里有新鲜的"没名字"（这个地址在 Predict 上没有账户），不用再查
+                drop.append(key)
+        for key in drop:
+            self._names_want.pop(key, None)
+        if len(self._names_tried) > 4 * NAMES_WANT_MAX:
+            cutoff = now - NAMES_RETRY_SEC
+            self._names_tried = {k: t for k, t in self._names_tried.items() if t >= cutoff}
+        self.names_stats["started"] += started
+        return started
+
+    async def _names_loop(self, stop: asyncio.Event) -> None:
+        """后台补名字：有要查的就每 0.2 秒一轮，没有就等新的登记。"""
+        self._names_running = True
+        try:
+            while not stop.is_set():
+                self._names_step()
+                if self._names_want:
+                    await _sleep_or_stop(stop, 0.2)
+                    continue
+                self._names_kick.clear()
+                waiters = {asyncio.ensure_future(stop.wait()), asyncio.ensure_future(self._names_kick.wait())}
+                try:
+                    await asyncio.wait(waiters, timeout=30.0, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for w in waiters:
+                        w.cancel()
+        finally:
+            self._names_running = False
+
     async def board(self, day: Optional[str] = None, group: str = "all", sort: str = "pnl", limit: int = 100) -> Dict[str, Any]:
         today = self.today()
         day = day if day and _DAY_RE.fullmatch(day) else today
@@ -2478,11 +2613,13 @@ class Board:
         hit = self._board_cache.get(key)
         ttl = 15.0 if day >= DayClock.shift(today, -1) else 600.0
         if hit is not None and now - hit[0] < ttl:
-            return hit[1]
-        out = await self._compute_board(day, group, sort, limit, now)
-        self._board_cache[key] = (now, out)
-        while len(self._board_cache) > 64:
-            self._board_cache.pop(next(iter(self._board_cache)))
+            out = hit[1]
+        else:
+            out = await self._compute_board(day, group, sort, limit, now)
+            self._board_cache[key] = (now, out)
+            while len(self._board_cache) > 64:
+                self._board_cache.pop(next(iter(self._board_cache)))
+        self._fill_names(out["rows"])
         return out
 
     async def _compute_board(self, day: str, group: str, sort: str, limit: int, now: float) -> Dict[str, Any]:
@@ -2553,7 +2690,6 @@ class Board:
         top = [c for _, _, c in sorted(heap, reverse=True)]
         items = keys
         names = data.names
-        self.lookup_names([names.get(x[0]) or self.names.get(x[0]) or x[0] for x in top[:60]])
         out_rows = []
         for rank, (wallet, pnl, src, final, vol, n, wins, losses, est, subs) in enumerate(top, 1):
             addr = names.get(wallet) or self.names.get(wallet) or wallet
@@ -2611,6 +2747,7 @@ class Board:
             base = self.off_mid.get(wallet, {}).get(int(self.clock.midnight(day)))
             if base is not None:
                 curve = [[x, round(y - base, 2)] for x, y in hit[1]]
+        self.want_names([disp])
         return {
             "addr": disp, "name": self.name_of(disp), "day": day, "today": today,
             "day_start": self.clock.midnight(day),
@@ -2631,6 +2768,7 @@ class Board:
             return None
         wallet = addr.lower()
         today = self.today()
+        self.want_names([addr])          # 和下面现查官方盈亏同时进行
         if (day or today) == today and wallet in (self.days.get(today) or {}):
             now = time.time()
             hit = self.off_curve.get(wallet)
@@ -2646,6 +2784,7 @@ class Board:
                         await asyncio.wait_for(self.fetch_official(wallet), 8.0)
                 finally:
                     self._inflight_wallets.discard(wallet)
+        await self._await_names([addr], 1.5)
         return await self.trader(addr, day)
 
     # ------------------------------------------------------------ 异常地址
@@ -2659,6 +2798,7 @@ class Board:
         now = time.time()
         hit = self._board_cache.get(key)
         if hit is not None and now - hit[0] < 60.0:
+            self._fill_names(hit[1]["rows"])
             return hit[1]
         today = self.today()
         agg: Dict[str, List[Any]] = {}
@@ -2693,7 +2833,6 @@ class Board:
         flagged = [(w, a) for w, a in agg.items() if a[E_N] >= EARLY_MIN_WINDOWS and a[E_VOL] >= EARLY_MIN_VOL]
         flagged.sort(key=lambda wa: (-wa[1][E_RPNL], -wa[1][E_VOL]))
         top = flagged[:limit]
-        self.lookup_names([disp[w] for w, _ in top[:60]])
         rows = []
         for w, a in top:
             addr = disp[w]
@@ -2721,6 +2860,7 @@ class Board:
                       "min_windows": EARLY_MIN_WINDOWS, "min_vol": EARLY_MIN_VOL, "luck": LUCK_FLAG},
             "rows": rows, "status": self.status(),
         }
+        self._fill_names(rows)
         self._board_cache[key] = (now, out)
         while len(self._board_cache) > 64:
             self._board_cache.pop(next(iter(self._board_cache)))
@@ -2735,6 +2875,7 @@ class Board:
         now = time.time()
         hit = self._board_cache.get(key)
         if hit is not None and now - hit[0] < 60.0:
+            self._wash_names(hit[1])
             return hit[1]
         today = self.today()
         vols: Dict[str, float] = {}
@@ -2811,7 +2952,6 @@ class Board:
             groups.append((total, members, total_vol, selfv, subs, mids))
         groups.sort(key=lambda g: -g[0])
         shown = groups[:limit]
-        self.lookup_names([disp[w] for _, members, *_ in shown[:20] for w in members[:10]])
         out_groups = []
         for total, members, total_vol, selfv, subs, mids in shown:
             types = []
@@ -2850,10 +2990,28 @@ class Board:
                       "ttl_min": WASH_PAIR_TTL_SEC / 60},
             "status": self.status(),
         }
+        self._wash_names(out)
         self._board_cache[key] = (now, out)
         while len(self._board_cache) > 64:
             self._board_cache.pop(next(iter(self._board_cache)))
         return out
+
+    def _wash_names(self, out: Dict[str, Any]) -> None:
+        """对倒名单的名字：先登记成员（一伙一伙往下），再登记成员名下的对手，前面的伙先查。"""
+        members = [m for g in out["groups"] for m in g["members"]]
+        partners = [p for m in members for p in m["partners"]]
+        self._fill_names(members + partners)
+
+    def _inspect_names(self, out: Dict[str, Any]) -> None:
+        """查地址的结果缓存 5 分钟：地址本身、最常见的对手、对倒的对手，名字都按缓存现填。"""
+        if out.get("state") != "done":
+            return
+        items = [out]
+        if out.get("counterparty"):
+            items.append(out["counterparty"])
+        if out.get("wash"):
+            items.extend(out["wash"]["partners"])
+        self._fill_names(items)
 
     def inspect(self, addr: str, refresh: bool = False) -> Optional[Dict[str, Any]]:
         """查一个地址（网页上点开详情或者搜地址时调）：现拉它最近 INSPECT_HOURS 小时的成交，
@@ -2865,10 +3023,12 @@ class Board:
         job = self._inspect_jobs.get(wallet)
         if job is not None and not job.done():
             return {"state": "running", "addr": addr}
+        self.want_names([addr])
         hit = self._inspect_cache.get(wallet)
         if hit is not None:
             ttl = 30.0 if hit[1].get("state") != "done" or refresh else INSPECT_TTL_SEC
             if now - hit[0] < ttl:
+                self._inspect_names(hit[1])
                 return hit[1]
         while self._inspect_starts and now - self._inspect_starts[0] > 600.0:
             self._inspect_starts.popleft()
@@ -2933,6 +3093,7 @@ class Board:
             out = {"state": "done", "addr": self.names.get(wallet, addr), "name": self.name_of(addr),
                    "hours": INSPECT_HOURS, "truncated": truncated, "partial_error": error, "fetched_at": time.time(),
                    "profile": self._profile_url(addr), "bscscan": f"https://bscscan.com/address/{addr}", **prof}
+            self._inspect_names(out)
         self._inspect_cache[wallet] = (time.time(), out)
         self._inspect_cache.move_to_end(wallet)
         while len(self._inspect_cache) > 50:
@@ -2959,7 +3120,6 @@ class Board:
             p["board"] = {"vol": round(v, 2), "wash": round(wv, 2), "share": round(min(1.0, wv / v), 4)} if v > 0 else None
             p["name"] = self.name_of(p["addr"])
             p["profile"] = self._profile_url(p["addr"])
-        self.lookup_names([p["addr"] for p in w["partners"]])
         flags = prof["flags"]
         at = next((i for i, f in enumerate(flags) if f["code"].startswith("wash")), None)
         if at is not None:
@@ -2973,6 +3133,9 @@ class Board:
         """Telegram 里 /board 回的那条：今日盈利榜前几名，带胜率和主要市场类型。"""
         en = lang == "en"
         data = await self.board(None, "all", "pnl", limit)
+        if any(not r["name"] for r in data["rows"]):
+            await self._await_names([r["addr"] for r in data["rows"]], 2.0)
+            self._fill_names(data["rows"])
         tz = "Beijing time" if en and data["tz"] == "Asia/Shanghai" else ("北京时间" if data["tz"] == "Asia/Shanghai" else data["tz"])
         title = "Predict top earners today" if en else "Predict 今日盈利榜"
         lines = [f"🏆 <b>{title}</b>（{data['day'][5:]}，{_html(tz)}）" if not en
@@ -3351,7 +3514,8 @@ class BoardServer:
         if method not in ("GET", "HEAD") and not (method == "POST" and path == "/login"):
             return await self._send(writer, 405, "text/plain; charset=utf-8", b"method not allowed",
                                     extra={"Allow": "GET, HEAD, POST" if path == "/login" else "GET, HEAD"})
-        params = {k: v[0] for k, v in parse_qs(split.query[:2048], keep_blank_values=True).items()}
+        qmax = 12000 if path == "/api/names" else 2048     # 问名字一次带两百多个地址
+        params = {k: v[0] for k, v in parse_qs(split.query[:qmax], keep_blank_values=True).items()}
         gz_ok = "gzip" in headers.get("accept-encoding", "")
         if path == "/healthz":
             return await self._send(writer, 200, "text/plain; charset=utf-8", b"ok", head_only=head_only)
@@ -3411,6 +3575,11 @@ class BoardServer:
             if data is None:
                 return await self._json(writer, {"error": "bad address"}, gz_ok, head_only, status=400)
             return await self._json(writer, data, gz_ok, head_only, extra=renew)
+        if path == "/api/names":
+            # 网页上还显示短地址的那些：有名字了就回给它，没有的登记去查，网页过一两秒再来问
+            want = dict.fromkeys(a.strip().lower() for a in params.get("a", "").split(","))
+            addrs = [a for a in want if _ADDR_RE.fullmatch(a)][:NAMES_API_MAX]
+            return await self._json(writer, self.board.names_for(addrs), gz_ok, head_only, extra=renew)
         return await self._send(writer, 404, "text/plain; charset=utf-8", b"not found", head_only=head_only)
 
     # ------------------------------------------------------------ 登录

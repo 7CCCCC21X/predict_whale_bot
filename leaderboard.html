@@ -545,6 +545,93 @@ details.table-view tr:hover { background: transparent; }
       return r.json();
     });
   }
+  // ---------- 名字：还显示短地址的地方先登记，后台查到名字就地换上，不用等下次刷新
+  // 方式：'row' 名字那一格（换成名字，下面补一行短地址）；'text' 只换文字；'title' 抽屉标题（还是这个地址才换）
+  // 一直没有新名字（比如剩下的在 Predict 上本来就没名字）就慢慢问得疏一点，最疏 30 秒一次
+  var nameWatch = { map: {}, timer: 0, busy: false, until: 0, delay: 2000, empty: 0 };
+  function watchName(addr, node, mode) {
+    if (!addr || !ADDR_RE.test(addr) || !node) return;
+    var key = addr.toLowerCase();
+    if (mode === 'title') {
+      node.setAttribute('data-name-for', key);
+      for (var k in nameWatch.map) {
+        nameWatch.map[k] = nameWatch.map[k].filter(function (w) { return w.node !== node; });
+        if (!nameWatch.map[k].length) delete nameWatch.map[k];
+      }
+    }
+    if (!nameWatch.map[key]) {   // 新地址（换了页、点开了别的）：马上问，不等退避
+      nameWatch.delay = 2000;
+      nameWatch.empty = 0;
+      if (nameWatch.timer) { clearTimeout(nameWatch.timer); nameWatch.timer = 0; }
+    }
+    (nameWatch.map[key] = nameWatch.map[key] || []).push({ node: node, mode: mode, addr: addr });
+    nameWatch.until = Date.now() + 120000;
+    if (!nameWatch.timer && !nameWatch.busy) nameWatch.timer = setTimeout(pollNames, 1500);
+  }
+  function applyName(w, name) {
+    var n = w.node;
+    if (!document.contains(n)) return;
+    if (w.mode === 'title' && n.getAttribute('data-name-for') !== w.addr.toLowerCase()) return;
+    var t = n.firstChild;
+    if (t && t.nodeType === 3) t.nodeValue = name;
+    else n.insertBefore(document.createTextNode(name), t);
+    if (w.mode === 'row' && !(n.nextSibling && n.nextSibling.className === 'who-addr')) {
+      n.parentNode.insertBefore(el('span', 'who-addr', shortAddr(w.addr)), n.nextSibling);
+    }
+    var lab = n.closest('[aria-label]');
+    if (lab && lab.getAttribute('aria-label').indexOf(w.addr) >= 0) {
+      lab.setAttribute('aria-label', lab.getAttribute('aria-label').replace(w.addr, name));
+    }
+  }
+  function pollNames() {
+    nameWatch.timer = 0;
+    var keys = [];
+    for (var k in nameWatch.map) {
+      var live = nameWatch.map[k].filter(function (w) { return document.contains(w.node); });
+      if (live.length) { nameWatch.map[k] = live; keys.push(k); } else delete nameWatch.map[k];
+    }
+    if (!keys.length || Date.now() > nameWatch.until) return;
+    if (document.hidden) { nameWatch.timer = setTimeout(pollNames, 3000); return; }
+    var ask = keys.slice(0, 150);
+    nameWatch.busy = true;
+    fetch('/api/names?a=' + ask.join(','), { cache: 'no-store', credentials: 'same-origin' }).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }).then(function (d) {
+      var names = (d && d.names) || {};
+      var got = 0;
+      ask.forEach(function (k) {
+        var ws = nameWatch.map[k];
+        if (!ws) return;
+        var name = names[k];
+        if (typeof name === 'string' && name) {
+          ws.forEach(function (w) { applyName(w, name); });
+          delete nameWatch.map[k];
+          got++;
+        } else {   // 还没有的挪到后面，下一轮先问别的（一次最多问 150 个）
+          delete nameWatch.map[k];
+          nameWatch.map[k] = ws;
+        }
+      });
+      if (got) {
+        nameWatch.until = Math.max(nameWatch.until, Date.now() + 30000);
+        nameWatch.delay = 2000;
+        nameWatch.empty = 0;
+      } else if (++nameWatch.empty >= 3) {
+        nameWatch.delay = Math.min(nameWatch.delay * 2, 30000);
+      }
+    }).catch(function () {}).then(function () {
+      nameWatch.busy = false;
+      if (!nameWatch.timer && Object.keys(nameWatch.map).length && Date.now() < nameWatch.until) {
+        nameWatch.timer = setTimeout(pollNames, nameWatch.delay);
+      }
+    });
+  }
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden || nameWatch.timer || nameWatch.busy || !Object.keys(nameWatch.map).length) return;
+    nameWatch.until = Math.max(nameWatch.until, Date.now() + 60000);
+    nameWatch.timer = setTimeout(pollNames, 300);
+  });
   function syncUrl() {
     var p = new URLSearchParams();
     if (state.view === 'anomaly') {
@@ -750,8 +837,10 @@ details.table-view tr:hover { background: transparent; }
     var who = el('td', 'who');
     var btn = el('button', 'who-btn');
     btn.type = 'button';
-    btn.append(el('span', 'who-name', r.name || shortAddr(r.addr)));
+    var nm = el('span', 'who-name', r.name || shortAddr(r.addr));
+    btn.append(nm);
     if (r.name) btn.append(el('span', 'who-addr', shortAddr(r.addr)));
+    else watchName(r.addr, nm, 'row');
     btn.setAttribute('aria-label', (r.name || r.addr) + '，查看详情');
     who.append(btn);
     var pnl = el('td', 'num pnl ' + tone(r.pnl));
@@ -916,6 +1005,7 @@ details.table-view tr:hover { background: transparent; }
       if (x.lucky) nm.append(el('span', 'badge', '运气异常'));
       who.append(nm);
       if (x.name) who.append(el('span', 'who-addr', shortAddr(x.addr)));
+      else watchName(x.addr, nm, 'row');
       var pnl = el('span', 'a-pnl ' + tone(x.pnl), x.settled ? '≈' + signed(x.pnl) : '—');
       pnl.append(el('span', 't-meta', x.settled ? '已结算 ' + x.settled + ' 个' : '还没结算'));
       var facts = el('span', 'a-facts');
@@ -984,8 +1074,10 @@ details.table-view tr:hover { background: transparent; }
         var b = el('button', 'arow');
         b.type = 'button';
         var who = el('span', 'who-btn');
-        who.append(el('span', 'who-name', m.name || shortAddr(m.addr)));
+        var mn = el('span', 'who-name', m.name || shortAddr(m.addr));
+        who.append(mn);
         if (m.name) who.append(el('span', 'who-addr', shortAddr(m.addr)));
+        else watchName(m.addr, mn, 'row');
         var fig = el('span', 'a-pnl', compactUsd(m.wash));
         fig.append(el('span', 't-meta', '对倒'));
         var mf = el('span', 'a-facts');
@@ -994,7 +1086,11 @@ details.table-view tr:hover { background: transparent; }
         var ex = el('span', 'a-ex', m.partners.length ? '主要对手：' : '');
         m.partners.forEach(function (p, i) {   // 一个对手一段，不在金额中间折行
           if (i) ex.append(document.createTextNode('、'));
-          ex.append(el('span', 'nw', shortAddr(p.addr) + ' ' + compactUsd(p.wash)));
+          var pn = el('span', null, p.name || shortAddr(p.addr));
+          if (!p.name) watchName(p.addr, pn, 'text');
+          var ps = el('span', 'nw');
+          ps.append(pn, document.createTextNode(' ' + compactUsd(p.wash)));
+          ex.append(ps);
         });
         b.append(who, mf, fig, ex);
         b.setAttribute('aria-label', (m.name || m.addr) + '，对倒 ' + usd(m.wash) + '，占自己成交额 ' + pct(m.share) + '，查看逐笔分析');
@@ -1019,6 +1115,7 @@ details.table-view tr:hover { background: transparent; }
     state.opener = opener;
     state.trader = null;
     $('d-title').textContent = shortAddr(addr);
+    watchName(addr, $('d-title'), 'title');
     $('d-sub').textContent = addr;
     $('d-body').replaceChildren(el('p', 'muted', '正在拉这个地址最近 3 天的成交…'));
     if (!dlg.open) dlg.showModal();
@@ -1044,6 +1141,8 @@ details.table-view tr:hover { background: transparent; }
     var body = $('d-body');
     body.replaceChildren();
     $('d-title').textContent = r.name || shortAddr(r.addr);
+    if (r.name) $('d-title').setAttribute('data-name-for', r.addr.toLowerCase());
+    else watchName(r.addr, $('d-title'), 'title');
     $('d-sub').textContent = r.addr;
     if (r.state === 'error') { body.append(el('p', 'error', '没查到（' + r.error + '），过一会儿再试。')); return; }
     var links = el('div', 'links');
@@ -1110,6 +1209,7 @@ details.table-view tr:hover { background: transparent; }
           var nb = el('button', 'linkish t-name', p.name || shortAddr(p.addr));
           nb.type = 'button';
           nb.setAttribute('aria-label', '查 ' + (p.name || p.addr));
+          if (!p.name) watchName(p.addr, nb, 'text');
           nb.addEventListener('click', function () { openInspect(p.addr, state.opener); });
           left.append(nb);
           left.append(el('div', 't-meta', '来回 ' + fmtInt.format(p.trips) + ' 次 · 中位 ' + dur(p.cycle_sec) + '倒回去 · ' + p.markets + ' 个市场'));
@@ -1129,7 +1229,9 @@ details.table-view tr:hover { background: transparent; }
       var c = r.counterparty;
       body.append(el('h3', null, '最大的成交对手'));
       var cp = el('p');
-      cp.append(link(c.profile, c.name || shortAddr(c.addr)), document.createTextNode(' · 占成交额 ' + pct(c.share) + '（' + compactUsd(c.vol) + '）'));
+      var ca = link(c.profile, c.name || shortAddr(c.addr));
+      if (!c.name) watchName(c.addr, ca, 'text');
+      cp.append(ca, document.createTextNode(' · 占成交额 ' + pct(c.share) + '（' + compactUsd(c.vol) + '）'));
       body.append(cp);
     }
     if (r.series && r.series.length) {
@@ -1200,6 +1302,7 @@ details.table-view tr:hover { background: transparent; }
     var seq = ++state.traderSeq;
     state.opener = opener;
     $('d-title').textContent = shortAddr(addr);
+    watchName(addr, $('d-title'), 'title');
     $('d-sub').textContent = addr;
     $('d-body').replaceChildren(el('p', 'muted', '加载中…'));
     if (!dlg.open) dlg.showModal();
@@ -1215,6 +1318,8 @@ details.table-view tr:hover { background: transparent; }
   }
   function renderTrader(t) {
     $('d-title').textContent = t.name || shortAddr(t.addr);
+    if (t.name) $('d-title').setAttribute('data-name-for', t.addr.toLowerCase());
+    else watchName(t.addr, $('d-title'), 'title');
     $('d-sub').textContent = t.addr;
     var body = $('d-body');
     body.replaceChildren();

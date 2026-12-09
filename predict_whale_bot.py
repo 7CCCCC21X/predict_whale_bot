@@ -15,6 +15,7 @@ import bisect
 import contextlib
 import dataclasses
 import functools
+import gzip
 import hashlib
 import html
 import json
@@ -203,6 +204,9 @@ class Config:
     board_password: str = ""
     # 看板的公网地址，/board 消息里给链接用。不填就用 Railway 的 RAILWAY_PUBLIC_DOMAIN。
     board_public_url: str = ""
+    # 钱包显示名缓存的存盘位置（重启后告警卡片和看板马上有名字，不用再一个个查）。
+    # 默认跟 SEEN_STATE_PATH 放同一个目录；空 = 不存盘。
+    username_state_path: str = ""
 
     @property
     def threshold_usdt_wei(self) -> int:
@@ -307,6 +311,7 @@ class Config:
             board_key=os.getenv("BOARD_KEY", "").strip(),
             board_password=os.getenv("BOARD_PASSWORD", "").strip(),
             board_public_url=board_public_url_from_env(),
+            username_state_path=username_state_path_from_env(),
         )
 
 
@@ -1176,6 +1181,57 @@ def save_seen(path: str, seen: Iterable[str]) -> None:
         LOG.warning("保存 seen 状态失败 (%s): %s", path, exc)
 
 
+def username_state_path_from_env() -> str:
+    """钱包显示名缓存存哪儿：USERNAME_STATE_PATH 优先；没填就放 SEEN_STATE_PATH 同一个目录
+    （SEEN_STATE_PATH 设成空 = 不存盘的话，这个也不存）。"""
+    raw = os.getenv("USERNAME_STATE_PATH")
+    if raw is not None:
+        return raw.strip()
+    seen = os.getenv("SEEN_STATE_PATH", "/data/predict_seen.json").strip()
+    return os.path.join(os.path.dirname(seen) or ".", "usernames.json.gz") if seen else ""
+
+
+def load_usernames_file(path: str) -> List[Tuple[str, str, float]]:
+    """读存盘的显示名：[(小写地址, 名字, 查到时的墙上时间)]。文件没有 / 坏了返回空表，只记日志。"""
+    if not path:
+        return []
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return []
+    except Exception as exc:
+        LOG.warning("[username] 读显示名存盘 %s 失败，从头查: %s", path, exc)
+        return []
+    out: List[Tuple[str, str, float]] = []
+    rows = data.get("names") if isinstance(data, dict) and data.get("v") == 1 else None
+    for row in rows if isinstance(rows, list) else []:
+        if (isinstance(row, list) and len(row) == 3 and isinstance(row[0], str) and isinstance(row[1], str)
+                and isinstance(row[2], (int, float)) and not isinstance(row[2], bool)):
+            out.append((row[0], row[1], float(row[2])))
+    return out
+
+
+_USERNAMES_SAVE_LOCK = threading.Lock()
+
+
+def save_usernames_file(path: str, items: List[Tuple[str, str, float]]) -> None:
+    """原子写显示名缓存（gzip JSON）。在线程池里跑，传进来的是快照。失败只记日志。"""
+    if not path:
+        return
+    tmp = f"{path}.tmp"
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        payload = json.dumps({"v": 1, "saved_at": time.time(), "names": items},
+                             ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        with _USERNAMES_SAVE_LOCK:
+            with open(tmp, "wb") as f:
+                f.write(gzip.compress(payload, 6))
+            os.replace(tmp, path)
+    except Exception as exc:
+        LOG.warning("[username] 保存显示名缓存失败 (%s): %s", path, exc)
+
+
 _SLUG_ACRONYMS: frozenset = frozenset({
     "ET", "PT", "CT", "MT", "PM", "AM", "UTC", "EST", "PST", "GMT",
     "BTC", "ETH", "SOL", "USD", "USDT", "USDC", "NFT", "FDV",
@@ -1929,10 +1985,13 @@ class Predict:
     # Cloudflare 防火墙后面，服务器发过去的请求会被 403 拦掉，结果就是卡片上永远只有短地址。
     #
     # 缓存：查到名字的记 24h；没名字的（没设置过资料 / 地址没有钱包）记 1h，
-    # 这样对方之后起了名字，1h 内就能跟上。
+    # 这样对方之后起了名字，1h 内就能跟上。过期的名字照样拿来显示，只是下次用到时会重查。
+    # 查到的名字定期存盘（username_state_path），重启后直接读回来，不用再一个个查。
     _USERNAME_TTL_HIT = 24 * 3600
     _USERNAME_TTL_MISS = 3600
-    _USERNAME_CACHE_MAX = 20000
+    _USERNAME_CACHE_MAX = 50000
+    # 存盘的名字最多用多久以前查的：太老的不读，用到时重查（对方可能改过名）
+    _USERNAME_LOAD_MAX_AGE = 7 * 86400
     # 单次查询的硬时限、不重试。告警为等名字最多停 username_wait_sec（USERNAME_WAIT_SEC，
     # 默认 0.5s），到点没查完的转后台，这几笔先按短地址发。
     _USERNAME_TIMEOUT_SEC = 1.5
@@ -1964,6 +2023,8 @@ class Predict:
         self.username_wait_sec = cfg.username_wait_sec
         # address_lower → (name, fetched_at_monotonic)。按写入顺序淘汰，限 _USERNAME_CACHE_MAX 条
         self._username_cache: Dict[str, Tuple[str, float]] = {}
+        # 缓存每变一次加一，存盘任务看它决定要不要存
+        self.username_version = 0
         # address_lower → 正在跑的查询。同一个地址不重复发请求；也负责持有后台查询的引用
         self._username_tasks: Dict[str, "asyncio.Task[str]"] = {}
         self._username_sem = asyncio.Semaphore(self._USERNAME_CONCURRENCY)
@@ -2108,7 +2169,38 @@ class Predict:
         self._username_cache[key] = (name, time.monotonic())
         while len(self._username_cache) > self._USERNAME_CACHE_MAX:
             del self._username_cache[next(iter(self._username_cache))]
+        self.username_version += 1
         return name
+
+    def username_snapshot(self) -> List[Tuple[str, str, float]]:
+        """存盘用：缓存里查到了名字的条目，(小写地址, 名字, 查到时的墙上时间)，按查到的先后。
+        没名字的不存（只记 1h，存了也没多大用）。"""
+        now_m, now_w = time.monotonic(), time.time()
+        return [(k, n, round(now_w - (now_m - ts), 1)) for k, (n, ts) in self._username_cache.items() if n]
+
+    def load_usernames(self, items: Iterable[Tuple[str, str, float]]) -> int:
+        """启动时把存盘的名字读回缓存（已经在缓存里的不覆盖）。超过 _USERNAME_LOAD_MAX_AGE 的不要；
+        24h 以内的当新鲜的用，更老的照样显示、用到时重查。返回读回了几个。"""
+        now_m, now_w = time.monotonic(), time.time()
+        n = 0
+        for key, name, wall in sorted(items, key=lambda x: x[2]):
+            age = max(0.0, now_w - wall)
+            key = str(key).lower()
+            name = " ".join(str(name).split())
+            if (age > self._USERNAME_LOAD_MAX_AGE or not name or key in self._username_cache
+                    or not _WALLET_ADDRESS_RE.fullmatch(key) or _WALLET_ADDRESS_RE.fullmatch(name)):
+                continue
+            self._username_cache[key] = (name, now_m - age)
+            n += 1
+        while len(self._username_cache) > self._USERNAME_CACHE_MAX:
+            del self._username_cache[next(iter(self._username_cache))]
+        if n:
+            self.username_version += 1
+        return n
+
+    def username_lookups_busy(self, max_inflight: int) -> bool:
+        """低优先级的查询（看板补名字）现在起不了：暂停中（熔断 / 额度快用完），或者在途的已经有这么多。"""
+        return time.monotonic() < self._username_paused_until or len(self._username_tasks) >= max_inflight
 
     def _username_task_done(self, key: str, task: "asyncio.Task[str]") -> None:
         self._username_tasks.pop(key, None)
@@ -6527,6 +6619,25 @@ async def _supervise(
         delay = min(delay * 2, SUPERVISE_MAX_BACKOFF_SEC)
 
 
+USERNAME_SAVE_EVERY_SEC = 300.0
+
+
+async def username_saver(cfg: Config, predict: "Predict", stop: asyncio.Event) -> None:
+    """每 5 分钟把钱包显示名缓存存一次盘（有变化才存，在线程里写，不卡事件循环）。退出时 main() 再存一次。"""
+    if not cfg.username_state_path:
+        await stop.wait()
+        return
+    saved = predict.username_version
+    while not stop.is_set():
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(stop.wait(), timeout=USERNAME_SAVE_EVERY_SEC)
+        if stop.is_set():
+            return
+        if predict.username_version != saved:
+            saved = predict.username_version
+            await asyncio.to_thread(save_usernames_file, cfg.username_state_path, predict.username_snapshot())
+
+
 def _make_board(
     cfg: Config, predict: "Predict", client: Optional[httpx.AsyncClient],
 ) -> "Tuple[Optional[leaderboard.Board], Optional[leaderboard.BoardServer]]":
@@ -6545,10 +6656,11 @@ def _make_board(
         board = leaderboard.Board(
             board_cfg,
             client,
-            # 榜单上的名字和告警卡片共用一份缓存；榜上缺名字的钱包顺带去查，
-            # 但最多占 4 个查名字的名额，留给告警的不被挤掉
+            # 榜单上的名字和告警卡片共用一份缓存；网页上缺名字的钱包由看板在后台一个个补，
+            # 但在途的查询（连告警的一起算）到 4 个就先不起新的，留给告警的名额不被挤掉
             name_of=predict.cached_username,
             lookup_names=lambda addrs: predict.start_username_lookups(addrs, max_inflight=4),
+            name_busy=lambda: predict.username_lookups_busy(4),
         )
         admins = cfg.allowed_user_ids
         server = leaderboard.BoardServer(
@@ -6690,6 +6802,10 @@ async def main() -> None:
         perf = SpeedStats()  # 各环节耗时的滚动统计，/speed 读它
         tg = Telegram(cfg, client, perf)
         predict = Predict(cfg, predict_client, perf)
+        # 上次存盘的钱包显示名读回来：重启后告警卡片和看板马上有名字
+        restored = predict.load_usernames(await asyncio.to_thread(load_usernames_file, cfg.username_state_path))
+        if restored:
+            LOG.info("[username] 从存盘读回 %d 个钱包的显示名", restored)
         feed = ChainFeed(cfg.bsc_rpc_url, chain_client, perf) if chain_client is not None else None
         # 看板要在监控开始之前建好：它先读上次的存盘、定好要回补哪一段，再接实时成交
         board, board_server = _make_board(cfg, predict, board_client)
@@ -6738,6 +6854,8 @@ async def main() -> None:
         summary_task = _spawn(
             "summary_runner", lambda: summary_runner(cfg, state, tg, stop),
         )
+        # 钱包显示名缓存定期存盘
+        names_task = _spawn("username_saver", lambda: username_saver(cfg, predict, stop))
 
         await stop.wait()
 
@@ -6748,7 +6866,8 @@ async def main() -> None:
         #    这一步保证用户最后一次操作不会因为容器被强杀而丢失。
         bot_task.cancel()
         summary_task.cancel()
-        await asyncio.gather(bot_task, summary_task, return_exceptions=True)
+        names_task.cancel()
+        await asyncio.gather(bot_task, summary_task, names_task, return_exceptions=True)
         try:
             state.persist()
             LOG.info("[persist] final flush on shutdown ok")
@@ -6772,6 +6891,8 @@ async def main() -> None:
         await asyncio.gather(
             tg.flush(SHUTDOWN_FLUSH_SEC),
             board.close() if board is not None else asyncio.sleep(0),
+            asyncio.to_thread(save_usernames_file, cfg.username_state_path, predict.username_snapshot())
+            if cfg.username_state_path else asyncio.sleep(0),
         )
         await tg.send(t(state, "stopped"), silent=True)
 

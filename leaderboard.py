@@ -20,9 +20,18 @@ main() 传进来。
   正常交易几乎都在窗口开始前后几分钟，提前几小时扫单、还专挑这类盘的地址值得看一眼。记账时
   每个（钱包, 市场）只记一次，结算时按买入价反推"不知道结果的人赢这一单的概率"，用来算
   这么多单赢这么多次有多巧（Hoeffding 上界，偏保守）。
+- 对倒成交：每笔撮合里吃单方和每个挂单方之间是一腿。记下两人在每个市场里的敞口（一对 Yes+No
+  算零），一腿把敞口往回倒的那部分记成对倒，两边各记各的现金：倒回去这腿的现金 + 当初开出这部分
+  敞口时的现金（价格可能很极端，0.999 对 0.001 来回倒等于挪钱，所以两头都按实价算）。两人在
+  一个市场里停手一小时（按成交时间），之前的敞口就不再往回配。自己和自己成交整笔算对倒。
+  对倒占自己成交额七成以上、对手也是这样（或者自成交为主）的钱包列出来，互相对倒的归成一伙。
+  2026-12 的数据里有两伙各 6 个钱包，一阵一阵地铸造一对份额、几秒后合并，一天各刷 55–63 万美元
+  （各自那边的成交额加起来，99% 是对倒）；做市商的成交里来回倒手的只占两三成，对手成百上千，不会列进来。
 - 查地址：按需拉一个地址最近 72 小时的全部成交（/v1/orders/matches?signerAddress=），
   逐个市场算账（结算结果只认市场对象里的两边状态，不认这个钱包自己那一腿，否则只买了输的
-  那边的市场会看起来"还没结算"），再看下单时刻是不是卡着固定钟点、对手是不是总是同一个。
+  那边的市场会看起来"还没结算"），再看下单时刻是不是卡着固定钟点、对手是不是总是同一个，
+  和每个对手来回倒手了多少、隔多久倒回去；对手自己的对倒占比取看板今天和昨天的账，用来分
+  "互相对倒"和"对着做市商来回做短线"。
 
 网页只对管理员开放：bot 在私聊里发一个 15 分钟有效的签名登录链接，点开后换成 7 天的签名
 cookie；每次请求都重新核对这个人还在不在管理员名单里。
@@ -286,6 +295,7 @@ CLOCK_GRID_SEC = 300.0        # "整点下单"：开始下单的时刻落在整 
 CLOCK_SEC = 15.0
 BURST_GAP_SEC = 5.0           # 同一个市场里相隔不到 5 秒的吃单算一次下单（一次扫好几档）
 ONE_CP_SHARE = 0.9            # 九成以上的成交都和同一个对手做
+WASH_PARTNERS_SHOW = 8        # 查地址时列出对倒金额最大的几个对手
 
 
 def _clean_title(market: Dict[str, Any]) -> str:
@@ -300,6 +310,108 @@ def _median(values: List[float]) -> float:
     return vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2
 
 
+def _dur_zh(sec: float) -> str:
+    if sec < 90:
+        return f"{max(0, round(sec))} 秒"
+    if sec < 5400:
+        return f"{round(sec / 60)} 分钟"
+    return f"{sec / 3600:.1f} 小时"
+
+
+def _short(addr: str) -> str:
+    return f"{addr[:6]}…{addr[-4:]}" if len(addr) > 12 else addr
+
+
+def _wash_round_trips(legs: List[Tuple[float, int, str, str, float, float]]) -> Tuple[Dict[str, List[Any]], Dict[int, float]]:
+    """查地址用的对倒账，算法和 Board._wash_legs 一样，只是站在这一个钱包这边：和同一个对手在同一个市场里的
+    敞口往回倒的那部分记成对倒。legs = (时间, 市场, 对手, 这个钱包这一腿的选项, 份额变化, 现金)。
+    返回 对手 → [对倒金额, 倒回去几次, 每次倒回去隔了多久（先开的先平）, 市场集合]，和每个市场的对倒金额。"""
+    part: Dict[str, List[Any]] = {}
+    per_market: Dict[int, float] = {}
+    pairs: Dict[Tuple[str, int], List[Any]] = {}     # (对手, 市场) → [敞口, 最后成交, 开仓现金, 还开着的几笔 [份额, 时间]]
+    tok0: Dict[int, str] = {}
+    for ts, mid, partner, token, d, cash in sorted(legs, key=lambda leg: leg[0]):
+        d_exp = d if token == tok0.setdefault(mid, token) else -d
+        if d_exp == 0.0:
+            continue
+        key = (partner, mid)
+        e = pairs.get(key)
+        if e is not None and ts - e[1] > WASH_PAIR_TTL_SEC:
+            e = None            # 停手超过一小时：和看板一样，之前的敞口不再往回配
+        if e is None:
+            pairs[key] = [d_exp, ts, cash, deque([[abs(d_exp), ts]])]
+            continue
+        net = e[0]
+        if net * d_exp < 0.0:
+            back = min(abs(d_exp), abs(net))
+            f_leg, f_open = back / abs(d_exp), back / abs(net)
+            amount = f_leg * cash + f_open * e[2]
+            e[2] -= f_open * e[2]
+            lots = e[3]
+            age = 0.0
+            need = back
+            while need > 1e-9 and lots:
+                take = min(lots[0][0], need)
+                age += take * (ts - lots[0][1])
+                need -= take
+                lots[0][0] -= take
+                if lots[0][0] <= 1e-9:
+                    lots.popleft()
+            if amount > 0.0:
+                p = part.get(partner)
+                if p is None:
+                    p = part[partner] = [0.0, 0, [], set()]
+                p[0] += amount
+                p[1] += 1
+                p[2].append(age / back)
+                p[3].add(mid)
+                per_market[mid] = per_market.get(mid, 0.0) + amount
+            if f_leg < 1.0:     # 倒过了头：多出来的部分反方向重新开
+                e[2] += (1.0 - f_leg) * cash
+                lots.append([abs(d_exp) - back, ts])
+        else:
+            e[2] += cash
+            e[3].append([abs(d_exp), ts])
+        net += d_exp
+        if abs(net) < 1e-6:
+            del pairs[key]
+        else:
+            e[0] = net
+            if ts > e[1]:
+                e[1] = ts
+    return part, per_market
+
+
+def wash_flag(w: Dict[str, Any]) -> Optional[Dict[str, str]]:
+    """查地址的对倒结论。w = profile_matches 返回的 "wash"。对手带上看板记的账（partners[i]["board"]，
+    对手自己的成交里对倒占多少）以后，才分得清"互相对倒"和"对着做市商来回做短线"。"""
+    if w["total"] < WASH_MIN_VOL or w["share"] < WASH_SHARE:
+        return None
+    parts = []
+    if w["pairs"] > 0:
+        parts.append(f"和 {w['partner_count']} 个对手在同一个市场里买进又卖回给同一个人 {w['trips']:,} 次，"
+                     f"中位 {_dur_zh(w['cycle_sec'] or 0)}就倒回去")
+    if w["self"] > 0:
+        parts.append(f"自己和自己成交 ${w['self']:,.0f}")
+    detail = f"${w['total']:,.0f}（占成交额 {w['share'] * 100:.0f}%）是对倒：" + "；".join(parts)
+    if w["self"] >= 0.5 * w["total"]:
+        return {"code": "wash", "title": "对倒成交", "detail": detail}
+    known = [p for p in w["partners"] if p["wash"] >= WASH_EDGE_MIN and p.get("board")]
+    heavy = [p for p in known if p["board"]["share"] >= WASH_SHARE]
+    if heavy:
+        p = heavy[0]
+        return {"code": "wash", "title": "对倒成交",
+                "detail": detail + f"。对手 {_short(p['addr'])} 自己的成交里也有 {p['board']['share'] * 100:.0f}% 是对倒"
+                                   "（看板今天和昨天的账），是互相倒手"}
+    if known:
+        p = known[0]
+        return {"code": "wash_mm", "title": "来回倒手",
+                "detail": detail + f"。不过主要对手 {_short(p['addr'])} 自己的成交里对倒只占 {p['board']['share'] * 100:.0f}%"
+                                   "（看板今天和昨天的账），更像是对着做市商来回做短线，不一定是对倒"}
+    return {"code": "wash_maybe", "title": "疑似对倒",
+            "detail": detail + "。看板上没有对手今天和昨天的账，分不清是互相对倒还是对着做市商来回做短线"}
+
+
 def profile_matches(wallet: str, rows: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
     """一个钱包最近的成交（/v1/orders/matches?signerAddress= 的原始记录）→ 逐个市场的账和异常特征。
 
@@ -309,6 +421,9 @@ def profile_matches(wallet: str, rows: Iterable[Dict[str, Any]]) -> Dict[str, An
     counter: Dict[str, float] = {}
     counter_disp: Dict[str, str] = {}
     taker_fills: List[Tuple[int, float]] = []
+    wash_legs: List[Tuple[float, int, str, str, float, float]] = []
+    wash_disp: Dict[str, str] = {}
+    self_wash = 0.0
     vol = taker_vol = 0.0
     n = 0
     seen: "set[str]" = set()
@@ -340,7 +455,7 @@ def profile_matches(wallet: str, rows: Iterable[Dict[str, Any]]) -> Dict[str, An
                 "title": _clean_title(market), "slug": str(market.get("categorySlug") or ""),
                 "window": series_window(market), "group": group, "sub": sub or GROUP_NAMES.get(group, "其它"),
                 "cash": 0.0, "shares": {}, "names": {}, "status": {}, "vol": 0.0, "first": ts, "last": ts,
-                "buy": {}, "lead": None, "taker": 0, "maker": 0,
+                "buy": {}, "lead": None, "taker": 0, "maker": 0, "self": 0.0,
             }
         # 结算状态只认市场对象里的（两个选项都有）。不能拿这个钱包自己那一腿的状态凑：只买了输的那边的
         # 市场会看不到"WON"，被当成没结算，名单里就只剩赢的了
@@ -385,6 +500,39 @@ def profile_matches(wallet: str, rows: Iterable[Dict[str, Any]]) -> Dict[str, An
                 if other and other.lower() != wallet:
                     counter[other.lower()] = counter.get(other.lower(), 0.0) + v
                     counter_disp[other.lower()] = other
+        # 对倒的腿：吃单方和每个挂单方之间，只看和这个钱包有关的（同 Board._wash_legs）
+        t_wallet, t_disp, t_token, t_d, _, _ = fills[taker_at]
+        if taker_at >= 1 and t_wallet and t_token:
+            for j in range(taker_at):
+                mk_wallet, mk_disp, mk_token, mk_d, _, mk_vol = fills[j]
+                shares = abs(mk_d)
+                if shares <= 0.0 or not mk_wallet or wallet not in (mk_wallet, t_wallet):
+                    continue
+                t_cash = mk_vol if mk_token == t_token else max(0.0, shares - mk_vol)
+                if mk_wallet == t_wallet:
+                    self_wash += t_cash + mk_vol
+                    x["self"] += t_cash + mk_vol
+                elif mk_wallet == wallet:
+                    wash_legs.append((ts, mid, t_wallet, mk_token, mk_d, mk_vol))
+                    wash_disp[t_wallet] = t_disp
+                else:
+                    wash_legs.append((ts, mid, mk_wallet, t_token, shares if t_d > 0 else -shares, t_cash))
+                    wash_disp[mk_wallet] = mk_disp
+
+    w_part, w_market = _wash_round_trips(wash_legs)
+    pair_wash = sum((p[0] for p in w_part.values()), 0.0)
+    wash_total = pair_wash + self_wash
+    cycles = [c for p in w_part.values() for c in p[2]]
+    wash = {
+        "total": round(wash_total, 2), "share": round(min(1.0, wash_total / vol), 4) if vol > 0 else 0.0,
+        "self": round(self_wash, 2), "pairs": round(pair_wash, 2), "trips": sum(p[1] for p in w_part.values()),
+        "cycle_sec": round(_median(cycles)) if cycles else None, "partner_count": len(w_part),
+        "rules": {"share": WASH_SHARE, "min_vol": WASH_MIN_VOL},
+        "markets": sum(1 for mid, x in markets.items() if w_market.get(mid, 0.0) + x["self"] > 0.0),
+        "partners": [{"addr": wash_disp.get(q, q), "wash": round(p[0], 2), "trips": p[1], "cycle_sec": round(_median(p[2])),
+                      "markets": len(p[3]), "share": round(p[0] / pair_wash, 4) if pair_wash > 0 else 0.0}
+                     for q, p in sorted(w_part.items(), key=lambda kv: -kv[1][0])[:WASH_PARTNERS_SHOW]],
+    }
 
     # 逐个市场结账
     windows: List[Dict[str, Any]] = []
@@ -436,6 +584,7 @@ def profile_matches(wallet: str, rows: Iterable[Dict[str, Any]]) -> Dict[str, An
             ("LOST" if result is not None and result < -RESULT_FLAT else ("FLAT" if result is not None else None)),
             "pnl": None if result is None else round(result, 2),
             "role": "taker" if not x["maker"] else ("maker" if not x["taker"] else "both"),
+            "wash": round(w_market.get(mid, 0.0) + x["self"], 2),
         })
     windows.sort(key=lambda r: -r["first"])
 
@@ -461,6 +610,9 @@ def profile_matches(wallet: str, rows: Iterable[Dict[str, Any]]) -> Dict[str, An
     if bursts >= 5 and clock / bursts >= 0.8:
         flags.append({"code": "clock", "title": "定时下单",
                       "detail": f"{bursts} 次主动下单里 {clock} 次在整 5 分钟后 {CLOCK_SEC:.0f} 秒内开始（多半是程序）"})
+    w_flag = wash_flag(wash)
+    if w_flag:
+        flags.append(w_flag)
     top_cp = max(counter.items(), key=lambda kv: kv[1]) if counter else None
     cp_total = sum(counter.values())
     one_cp = None
@@ -481,7 +633,7 @@ def profile_matches(wallet: str, rows: Iterable[Dict[str, Any]]) -> Dict[str, An
                   "avg_price": round(e_cost / e_sh, 4) if e_sh > 0 else None},
         "bursts": bursts, "clock": clock, "counterparty": one_cp,
         "series": [{"s": k, "vol": round(v, 2), "share": round(v / vol, 4) if vol > 0 else 0.0} for k, v in top_series],
-        "flags": flags, "windows": windows[:80],
+        "flags": flags, "windows": windows[:80], "wash": wash,
     }
 
 
@@ -540,7 +692,7 @@ class Market:
     __slots__ = (
         "id", "title", "slug", "variant", "series", "created", "group", "sub",
         "need_tags", "window_end", "first_obs", "next_check", "checks",
-        "payouts", "resolved_at", "booked", "wallets", "window_start",
+        "payouts", "resolved_at", "booked", "wallets", "window_start", "tok0",
     )
 
     def __init__(self, mid: int) -> None:
@@ -562,6 +714,8 @@ class Market:
         self.booked = False
         self.wallets: "set[str]" = set()
         self.window_start: Optional[float] = None
+        # 这个市场里见到的第一个选项 token：算两人之间的敞口时它记正、另一个记负（不存盘，重启后重新取）
+        self.tok0: Optional[str] = None
 
     def dump(self) -> List[Any]:
         return [
@@ -644,6 +798,8 @@ def _new_early() -> List[Any]:
 def _early_of(row: List[Any]) -> List[Any]:
     if len(row) <= EARLY:
         row.append(_new_early())
+    elif row[EARLY] is None:     # 只有对倒、没有提前下注的钱包，这一格是 None
+        row[EARLY] = _new_early()
     return row[EARLY]
 
 
@@ -663,6 +819,67 @@ def _load_early(raw: List[Any], sub_map: Optional[List[int]]) -> List[Any]:
             sid = sub_map[sid]
         e[E_SUBS][sid] = e[E_SUBS].get(sid, 0) + int(v)
     return e
+
+
+# ---- 异常地址：对倒成交
+# 对倒 = 同一拨人自己跟自己成交、刷成交量：成交额是真的，持仓却没变。两种：
+# - 自成交：吃单方和挂单方是同一个钱包；
+# - 两个钱包之间来回倒手：同一个市场里 A 从 B 买进又卖回给 B，或者 A、B 一起铸造一对份额、过几秒又
+#   一起合并回去。A 对 B 的敞口（持有的份额，Yes 和 No 各一份算零）倒回原点的那部分成交算对倒。
+# 2026-12 实测一天：两伙各 6 个钱包，伙内一阵一阵地铸造一对份额、几秒后合并（集中在十来个小时里），每伙一天
+# 刷 55–63 万美元成交、手续费各花两千多，各自 99% 的成交都是这么来的。做市商之间也常来回成交，但只占它们成交额的两三成、对手成百上千；
+# 散户从唯一的做市商买了又卖回去，自己这边也可能是 100%，但做市商那边不是。所以只列"对倒占自己成交额
+# 七成以上、而且对倒的对手也是这样"的钱包（自成交为主的不用看对手）。
+WASH_SHARE = 0.7                  # 对倒占自己成交额至少这么多
+WASH_MIN_VOL = 200.0              # 而且对倒金额至少这么多（美元，自己这边）
+WASH_EDGE_MIN = 50.0              # 两个钱包之间对倒至少这么多，才算互为对倒对手、归成一伙
+WASH_PAIR_TTL_SEC = 3600.0        # 两人在一个市场里停手一小时（按成交时间），之前的敞口不再往回配
+WASH_EXAMPLES = 8
+WASH_PARTNERS_KEEP = 12           # 存快照时每个钱包只留对倒金额最大的几个对手
+# 钱包一天的统计里第 10 项（有对倒才有；第 9 项"提前下注"没有时放 None 占位）：
+# 对倒金额（按自己这边的现金算，含自成交）、其中自成交、倒回去的腿数、对手 → 对倒金额、
+# 细分 id → 对倒金额、最近几个市场 id
+WASH = 9
+W_VOL, W_SELF, W_N, W_PART, W_SUBS, W_EX = range(6)
+
+
+def _new_wash() -> List[Any]:
+    return [0.0, 0.0, 0, {}, {}, []]
+
+
+def _wash_of(row: List[Any]) -> List[Any]:
+    while len(row) <= EARLY:
+        row.append(None)
+    if len(row) <= WASH:
+        row.append(_new_wash())
+    elif row[WASH] is None:
+        row[WASH] = _new_wash()
+    return row[WASH]
+
+
+def _load_wash(raw: List[Any], sub_map: Optional[List[int]]) -> List[Any]:
+    """存盘里读回来的对倒统计（细分编号同 _load_early）。"""
+    w = _new_wash()
+    w[W_VOL], w[W_SELF], w[W_N] = float(raw[W_VOL]), float(raw[W_SELF]), int(raw[W_N])
+    w[W_PART] = {str(k): float(v) for k, v in (raw[W_PART] or {}).items()}
+    for k, v in (raw[W_SUBS] or {}).items():
+        sid = int(k)
+        if sub_map is not None:
+            if not 0 <= sid < len(sub_map):
+                continue
+            sid = sub_map[sid]
+        w[W_SUBS][sid] = w[W_SUBS].get(sid, 0.0) + float(v)
+    w[W_EX] = [int(x) for x in raw[W_EX]][-WASH_EXAMPLES:]
+    return w
+
+
+def _row_tail(early: Any, wash: Any, early_load: Callable[[Any], Any], wash_load: Callable[[Any], Any]) -> List[Any]:
+    """一天一行统计的后两格（提前下注、对倒）从存盘里读回来：只有对倒时提前下注那格放 None。"""
+    e = early_load(early) if early else None
+    w = wash_load(wash) if wash else None
+    if w is not None:
+        return [e, w]
+    return [e] if e is not None else []
 
 
 def null_win_prob(cash: float, shares: Dict[str, float], tokens: Iterable[str]) -> Optional[float]:
@@ -874,6 +1091,10 @@ class Board:
         # ---- 账 ----
         self.markets: Dict[int, Market] = {}
         self.pos: Dict[Tuple[str, int], Pos] = {}
+        # 对倒：hash((钱包 a, 钱包 b, 市场 id))（a < b）→ [a 对 b 的敞口, 最后一腿的成交时间,
+        # 开出这些敞口时 a 花 / 收的现金, b 的]。敞口倒回零就删掉；停手 WASH_PAIR_TTL_SEC 的也删。
+        # 键用哈希省内存（不存盘，重启后从头配）
+        self.pair_net: Dict[int, List[float]] = {}
         self.days: Dict[str, Dict[str, List[Any]]] = {}
         self.sub_keys: List[str] = []
         self.sub_index: Dict[str, int] = {}
@@ -1115,7 +1336,96 @@ class Board:
                         ex.append([m.window_start, round(lead), m.id])
                         if len(ex) > EARLY_EXAMPLES:
                             del ex[0]
+        if stats is not None and taker_at >= 1:
+            self._wash_legs(ts, m, fills, stats, sub_id)
         self._dirty = True
+
+    def _wash_legs(self, ts: float, m: Market, fills: List[Fill], stats: Dict[str, List[Any]], sub_id: int) -> None:
+        """对倒：吃单方和每个挂单方之间的这一腿。两人之间在这个市场的敞口往回倒的那部分记成对倒，
+        金额 = 倒回去的这部分在这一腿的现金 + 当初开出这部分敞口时的现金（按比例），两边各记各的。
+        价格可能很极端（一边 0.999、一边 0.001 来回倒，等于把钱从一个钱包挪到另一个），所以两头都按实价算。"""
+        t_wallet, _, t_token, t_d, _, _ = fills[-1]
+        if not t_wallet or not t_token:
+            return
+        t_sign = 1.0 if t_d > 0 else -1.0
+        if m.tok0 is None:
+            m.tok0 = t_token
+        tok0 = m.tok0
+        for wallet, _, token, d, _, vol in fills[:-1]:
+            shares = abs(d)
+            if not wallet or shares <= 0.0:
+                continue
+            # 吃单方这一腿的现金：同一个选项按挂单价；对家是另一个选项（铸造 / 合并）按 1 − 挂单价
+            t_cash = vol if token == t_token else max(0.0, shares - vol)
+            if wallet == t_wallet:
+                self._wash_record(stats, wallet, "", t_cash + vol, m.id, sub_id)
+                continue
+            if wallet < t_wallet:
+                a, a_tok, a_d, a_cash, b, b_cash = wallet, token, d, vol, t_wallet, t_cash
+            else:
+                a, a_tok, a_d, a_cash, b, b_cash = t_wallet, t_token, t_sign * shares, t_cash, wallet, vol
+            d_exp = a_d if a_tok == tok0 else -a_d
+            key = hash((a, b, m.id))
+            e = self.pair_net.get(key)
+            if e is None:
+                self.pair_net[key] = [d_exp, ts, a_cash, b_cash]
+                continue
+            net = e[0]
+            if net * d_exp < 0.0:
+                back = min(abs(d_exp), abs(net))
+                f_leg, f_open = back / abs(d_exp), back / abs(net)
+                self._wash_record(stats, a, b, f_leg * a_cash + f_open * e[2], m.id, sub_id)
+                self._wash_record(stats, b, a, f_leg * b_cash + f_open * e[3], m.id, sub_id)
+                e[2] -= f_open * e[2]
+                e[3] -= f_open * e[3]
+                if f_leg < 1.0:     # 倒过了头：多出来的部分反方向重新开
+                    e[2] += (1.0 - f_leg) * a_cash
+                    e[3] += (1.0 - f_leg) * b_cash
+            else:
+                e[2] += a_cash
+                e[3] += b_cash
+            net += d_exp
+            if abs(net) < 1e-6:
+                del self.pair_net[key]
+            else:
+                e[0] = net
+                if ts > e[1]:
+                    e[1] = ts
+
+    @staticmethod
+    def _wash_record(stats: Dict[str, List[Any]], wallet: str, partner: str, amount: float, mid: int, sub_id: int) -> None:
+        """记一笔对倒；partner 为空 = 自成交。"""
+        if amount <= 0.0:
+            return
+        row = stats.get(wallet)
+        if row is None:
+            row = stats[wallet] = _new_day_stat()
+        w = _wash_of(row)
+        w[W_VOL] += amount
+        w[W_N] += 1
+        if partner:
+            w[W_PART][partner] = w[W_PART].get(partner, 0.0) + amount
+        else:
+            w[W_SELF] += amount
+        w[W_SUBS][sub_id] = w[W_SUBS].get(sub_id, 0.0) + amount
+        ex = w[W_EX]
+        if not ex or ex[-1] != mid:
+            if mid in ex:
+                ex.remove(mid)
+            ex.append(mid)
+            if len(ex) > WASH_EXAMPLES:
+                del ex[0]
+
+    def _sweep_pairs(self, now: float) -> int:
+        """删掉停手太久的两人敞口。回补没做完时按"已经补到哪儿"算：之后还会补进来的成交可能接得上。"""
+        horizon = self._backfill_frontier()
+        if horizon == -math.inf:
+            horizon = now
+        cutoff = horizon - WASH_PAIR_TTL_SEC
+        dead = [k for k, e in self.pair_net.items() if e[1] < cutoff]
+        for k in dead:
+            del self.pair_net[k]
+        return len(dead)
 
     # ------------------------------------------------------------ 结账
 
@@ -1720,9 +2030,13 @@ class Board:
                 for x in row[RES]:
                     title, slug, sid = self.titles.get(x[1]) or ("", "", -1)
                     results.append([x[0], x[1], x[2], x[3], title, slug, sid])
+                wash = row[WASH] if len(row) > WASH else None
+                if wash is not None and len(wash[W_PART]) > WASH_PARTNERS_KEEP:
+                    top = sorted(wash[W_PART].items(), key=lambda kv: -kv[1])[:WASH_PARTNERS_KEEP]
+                    wash = [*wash[:W_PART], dict(top), *wash[W_PART + 1:]]
                 chunk[self.names.get(wallet, wallet)] = [
                     row[VOL], row[NUM], row[PNL], row[WIN], row[LOSS], row[FLAT], row[SUBS], results,
-                    off.get(wallet), row[EARLY] if len(row) > EARLY else None,
+                    off.get(wallet), row[EARLY] if len(row) > EARLY else None, wash,
                 ]
             if chunk:
                 lines.append(_dumps({"rows": chunk}))
@@ -1762,6 +2076,8 @@ class Board:
             if stop.is_set():
                 return
             now = time.time()
+            if not self._frozen:
+                self._sweep_pairs(now)
             today = self.clock.day(now)
             yday = DayClock.shift(today, -1)
             if (self.persist_ok and self.clock.local(now).hour >= SNAPSHOT_HOUR and yday in self.days
@@ -1921,8 +2237,8 @@ class Board:
                     for w, r in rows.items():
                         day[w] = [float(r[0]), int(r[1]), float(r[2]), int(r[3]), int(r[4]), int(r[5]),
                                   {int(k): list(v) for k, v in r[6].items()}, [tuple(x) for x in r[7]]]
-                        if len(r) > EARLY and r[EARLY]:
-                            day[w].append(_load_early(r[EARLY], None))
+                        day[w].extend(_row_tail(r[EARLY] if len(r) > EARLY else None, r[WASH] if len(r) > WASH else None,
+                                                lambda x: _load_early(x, None), lambda x: _load_wash(x, None)))
                 elif kind == "names":
                     out["names"].update(rows)
                 elif kind == "titles":
@@ -2104,8 +2420,8 @@ class Board:
                     stats[w] = [r[0], r[1], r[2], r[3], r[4], r[5], subs, results]
                     if r[8] is not None:
                         off[w] = (float(r[8][0]), float(r[8][1]), bool(r[8][2]))
-                    if len(r) > 9 and r[9]:
-                        stats[w].append(_load_early(r[9], sub_map))
+                    stats[w].extend(_row_tail(r[9] if len(r) > 9 else None, r[10] if len(r) > 10 else None,
+                                              lambda x: _load_early(x, sub_map), lambda x: _load_wash(x, sub_map)))
         if head is None:
             raise ValueError("空文件")
         return DayData(stats, off, names, float(head.get("coverage_from") or 0.0), True)
@@ -2352,7 +2668,7 @@ class Board:
                     await asyncio.sleep(0)
                 for wallet in keys[i:i + CHUNK]:
                     r = data.stats.get(wallet)
-                    if r is None or len(r) <= EARLY:
+                    if r is None or len(r) <= EARLY or r[EARLY] is None:
                         continue
                     e = r[EARLY]
                     a = agg.get(wallet)
@@ -2394,6 +2710,135 @@ class Board:
             "rules": {"lead_h": EARLY_LEAD_SEC / 3600, "window_max_min": EARLY_MAX_WINDOW_SEC / 60,
                       "min_windows": EARLY_MIN_WINDOWS, "min_vol": EARLY_MIN_VOL, "luck": LUCK_FLAG},
             "rows": rows, "status": self.status(),
+        }
+        self._board_cache[key] = (now, out)
+        while len(self._board_cache) > 64:
+            self._board_cache.pop(next(iter(self._board_cache)))
+        return out
+
+    async def wash(self, days: int = 1, limit: int = 30) -> Dict[str, Any]:
+        """对倒名单：最近几天对倒占自己成交额七成以上、对倒的对手也是这样的钱包（自成交为主的不看对手），
+        互相对倒的归成一伙，按对倒金额排。见 WASH_SHARE 那段。"""
+        days = days if days in (1, 3, 7) else 1
+        limit = max(1, min(100, int(limit)))
+        key = ("wash", days, limit)
+        now = time.time()
+        hit = self._board_cache.get(key)
+        if hit is not None and now - hit[0] < 60.0:
+            return hit[1]
+        today = self.today()
+        vols: Dict[str, float] = {}
+        agg: Dict[str, List[Any]] = {}     # 钱包 → [对倒, 自成交, 腿数, 对手 → 金额, 细分 → 金额, 最近的市场]
+        disp: Dict[str, str] = {}
+        covered: List[str] = []
+        coverage_from = 0.0
+        for back in range(days):
+            day = DayClock.shift(today, -back)
+            data = await self._day_data(day)
+            if data.stats is None:
+                continue
+            covered.append(day)
+            coverage_from = data.coverage_from or coverage_from
+            keys = list(data.stats)
+            for i in range(0, len(keys), CHUNK):
+                if i:
+                    await asyncio.sleep(0)
+                for wallet in keys[i:i + CHUNK]:
+                    r = data.stats.get(wallet)
+                    if r is None:
+                        continue
+                    vols[wallet] = vols.get(wallet, 0.0) + r[VOL]
+                    if len(r) <= WASH or r[WASH] is None:
+                        continue
+                    w = r[WASH]
+                    a = agg.get(wallet)
+                    if a is None:
+                        a = agg[wallet] = [0.0, 0.0, 0, {}, {}, []]
+                        disp[wallet] = data.names.get(wallet) or self.names.get(wallet) or wallet
+                    a[0] += w[W_VOL]
+                    a[1] += w[W_SELF]
+                    a[2] += w[W_N]
+                    for q, v in w[W_PART].items():
+                        a[3][q] = a[3].get(q, 0.0) + v
+                    for sid, v in w[W_SUBS].items():
+                        a[4][sid] = a[4].get(sid, 0.0) + v
+                    a[5].extend(w[W_EX])
+        heavy = {w for w, a in agg.items()
+                 if a[0] >= WASH_MIN_VOL and vols.get(w, 0.0) > 0.0 and a[0] / vols[w] >= WASH_SHARE}
+        keep = {w for w in heavy
+                if agg[w][1] >= 0.5 * agg[w][0]
+                or any(v >= WASH_EDGE_MIN and q in heavy for q, v in agg[w][3].items())}
+        # 互相对倒的归成一伙（并查集）
+        parent = {w: w for w in keep}
+
+        def find(x: str) -> str:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for w in keep:
+            for q, v in agg[w][3].items():
+                if v >= WASH_EDGE_MIN and q in keep:
+                    ra, rb = find(w), find(q)
+                    if ra != rb:
+                        parent[ra] = rb
+        comps: Dict[str, List[str]] = {}
+        for w in keep:
+            comps.setdefault(find(w), []).append(w)
+        groups = []
+        for members in comps.values():
+            members.sort(key=lambda w: -agg[w][0])
+            total = sum(agg[w][0] for w in members)
+            total_vol = sum(vols.get(w, 0.0) for w in members)
+            selfv = sum(agg[w][1] for w in members)
+            subs: Dict[int, float] = {}
+            mids: List[int] = []
+            for w in members:
+                for sid, v in agg[w][4].items():
+                    subs[sid] = subs.get(sid, 0.0) + v
+                mids.extend(agg[w][5])
+            groups.append((total, members, total_vol, selfv, subs, mids))
+        groups.sort(key=lambda g: -g[0])
+        shown = groups[:limit]
+        self.lookup_names([disp[w] for _, members, *_ in shown[:20] for w in members[:10]])
+        out_groups = []
+        for total, members, total_vol, selfv, subs, mids in shown:
+            types = []
+            for sid, v in sorted(subs.items(), key=lambda kv: -kv[1])[:3]:
+                g, label = self._sub_label(sid)
+                types.append({"g": g, "s": label, "share": round(v / total, 3) if total else 0.0})
+            examples: List[str] = []
+            for mid in reversed(mids):
+                title = (self.titles.get(mid) or ("",))[0] or (self.markets[mid].title if mid in self.markets else "")
+                if title and title not in examples:
+                    examples.append(title)
+                if len(examples) >= 3:
+                    break
+            inside = set(members)
+            rows = []
+            for w in members[:40]:
+                a = agg[w]
+                partners = sorted(((q, v) for q, v in a[3].items() if q in inside), key=lambda kv: -kv[1])[:3]
+                rows.append({
+                    "addr": disp[w], "name": self.name_of(disp[w]), "wash": round(a[0], 2),
+                    "vol": round(vols.get(w, 0.0), 2), "share": round(min(1.0, a[0] / vols[w]), 3) if vols.get(w) else 0.0,
+                    "self": round(a[1], 2), "legs": a[2],
+                    "partners": [{"addr": disp.get(q, q), "wash": round(v, 2)} for q, v in partners],
+                    "profile": self._profile_url(disp[w]),
+                })
+            out_groups.append({
+                "n": len(members), "wash": round(total, 2), "vol": round(total_vol, 2),
+                "share": round(min(1.0, total / total_vol), 3) if total_vol else 0.0, "self": round(selfv, 2),
+                "types": types, "examples": examples, "members": rows, "more": max(0, len(members) - len(rows)),
+            })
+        out = {
+            "days": days, "covered": covered, "today": today, "tz": self.clock.tz_name, "generated_at": now,
+            "coverage_from": coverage_from, "groups": out_groups, "group_count": len(groups),
+            "flagged": len(keep), "wash_total": round(sum(g[0] for g in groups), 2),
+            "rules": {"share": WASH_SHARE, "min_vol": WASH_MIN_VOL, "edge_min": WASH_EDGE_MIN,
+                      "ttl_min": WASH_PAIR_TTL_SEC / 60},
+            "status": self.status(),
         }
         self._board_cache[key] = (now, out)
         while len(self._board_cache) > 64:
@@ -2474,6 +2919,7 @@ class Board:
             if cp:
                 cp["name"] = self.name_of(cp["addr"])
                 cp["profile"] = self._profile_url(cp["addr"])
+            self._wash_context(prof)
             out = {"state": "done", "addr": self.names.get(wallet, addr), "name": self.name_of(addr),
                    "hours": INSPECT_HOURS, "truncated": truncated, "partial_error": error, "fetched_at": time.time(),
                    "profile": self._profile_url(addr), "bscscan": f"https://bscscan.com/address/{addr}", **prof}
@@ -2481,6 +2927,37 @@ class Board:
         self._inspect_cache.move_to_end(wallet)
         while len(self._inspect_cache) > 50:
             self._inspect_cache.popitem(last=False)
+
+    def _wash_context(self, prof: Dict[str, Any]) -> None:
+        """查地址的对倒对手带上看板今天和昨天记的账（对手自己的成交里对倒占多少），再重下对倒的结论：
+        对手也是对倒为主 = 互相倒手；对手对倒占比低 = 多半是做市商，这个钱包在对着它来回做短线。"""
+        w = prof.get("wash")
+        if not w:
+            return
+        today = self.today()
+        days = [st for st in (self.days.get(today), self.days.get(DayClock.shift(today, -1))) if st]
+        for p in w["partners"]:
+            q = p["addr"].lower()
+            v = wv = 0.0
+            for st in days:
+                r = st.get(q)
+                if r is None:
+                    continue
+                v += r[VOL]
+                if len(r) > WASH and r[WASH] is not None:
+                    wv += r[WASH][W_VOL]
+            p["board"] = {"vol": round(v, 2), "wash": round(wv, 2), "share": round(min(1.0, wv / v), 4)} if v > 0 else None
+            p["name"] = self.name_of(p["addr"])
+            p["profile"] = self._profile_url(p["addr"])
+        self.lookup_names([p["addr"] for p in w["partners"]])
+        flags = prof["flags"]
+        at = next((i for i, f in enumerate(flags) if f["code"].startswith("wash")), None)
+        if at is not None:
+            new = wash_flag(w)
+            if new:
+                flags[at] = new
+            else:
+                del flags[at]
 
     async def telegram_text(self, limit: int = 10, url: str = "", lang: str = "zh") -> str:
         """Telegram 里 /board 回的那条：今日盈利榜前几名，带胜率和主要市场类型。"""
@@ -2781,6 +3258,9 @@ class BoardServer:
             return await self._json(writer, data, gz_ok, head_only)
         if path == "/api/anomalies":
             data = await self.board.anomalies(_int_param(params.get("days"), 1), _int_param(params.get("limit"), 100))
+            return await self._json(writer, data, gz_ok, head_only)
+        if path == "/api/wash":
+            data = await self.board.wash(_int_param(params.get("days"), 1), _int_param(params.get("limit"), 30))
             return await self._json(writer, data, gz_ok, head_only)
         if path == "/api/inspect":
             data = self.board.inspect(params.get("addr", "").strip(), refresh=params.get("refresh") == "1")

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import contextlib
 import dataclasses
 import functools
 import hashlib
@@ -31,7 +32,7 @@ from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from email.utils import parsedate_to_datetime
 from itertools import chain
 from typing import Any, Awaitable, Callable, Deque, Dict, Iterable, List, Optional, Tuple
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
@@ -71,6 +72,25 @@ def parse_user_id_list(raw: str) -> "frozenset[int]":
         except ValueError:
             LOG.warning("ALLOWED_USER_IDS 里有非整数项已忽略: %r", token)
     return frozenset(out)
+
+
+def parse_rpc_url(raw: str) -> str:
+    """校验 BSC_RPC_URL。写错了只告警、当作没填：一个可选功能配错，不该让整个 bot 起不来。"""
+    url = (raw or "").strip()
+    if not url:
+        return ""
+    try:
+        parts = urlsplit(url)
+        ok = parts.scheme in {"http", "https"} and bool(parts.hostname)
+    except ValueError:
+        ok = False
+    if not ok:
+        # 不把值打出来：里面可能带着节点服务商的 key
+        LOG.warning("BSC_RPC_URL 不是合法的 http(s) 地址，链上直连没有开启")
+        return ""
+    if parts.scheme == "http":
+        LOG.warning("BSC_RPC_URL 用的是 http（明文）：节点地址里带 key 的话会被路上的人看到，建议换 https")
+    return url
 
 
 @dataclass(frozen=True)
@@ -118,6 +138,11 @@ class Config:
     # 重启回放、API 滞后、用户切阈值导致的补发）。0 = 关闭过滤（推所有 fresh）。
     max_alert_age_sec: int
 
+    # 链上直连（可选）：BNB Chain 节点的 HTTP JSON-RPC 地址。空 = 不开，只走 Predict 接口。
+    # 付费节点的地址里往往带着 key，所以这个值本身绝不进日志 / 消息，要显示只显示主机名。
+    bsc_rpc_url: str = ""
+    chain_poll_interval_sec: float = 0.1
+
     @property
     def threshold_usdt_wei(self) -> int:
         scale = Decimal(10) ** self.usdt_wei_decimals
@@ -163,7 +188,8 @@ class Config:
             # 每轮先拉 30 条：正常一轮只有个位数新成交（实测单轮最多二十几条），再大
             # 就是在重复传已 seen 的旧数据。这一页全是新成交（突发）时才往后翻，
             # 翻页直接用接口上限 150 条一页：30 + 4 × 150 = 630 条/轮；
-            # 真追不上时 hit_max 会有 warning。
+            # 真追不上时 hit_max 会有 warning。入库晚、排到第一页后面的成交由每秒一次的
+            # 深拉补（见 REST_SWEEP_EVERY_SEC），不用为它把每一拍都拉大。
             matches_page_size=min(MATCHES_PAGE_MAX, max(1, int(os.getenv("MATCHES_PAGE_SIZE", "30")))),
             matches_max_pages=max(1, int(os.getenv("MATCHES_MAX_PAGES", "5"))),
             # 只影响"首次部署 / seen 文件丢失"这一种启动：默认 false = 只 seed 不补推
@@ -207,6 +233,13 @@ class Config:
             # 默认 120s = 2 分钟。正常延迟中位 ~2s，p95 < 30s，120s 给足宽容；
             # 但 7+ 分钟的事件几乎肯定是回放/补发，过滤掉。设 0 关闭。
             max_alert_age_sec=int(os.getenv("MAX_ALERT_AGE_SEC", "120")),
+
+            # 链上直连：Predict 的成交在 BNB Chain 上结算，接口要在出块后一秒多才出数；
+            # 填一个节点地址，bot 就直接读官方交易所合约的成交日志，告警能早一秒左右。
+            # 不填 = 不开，告警只走 Predict 接口。细节见 ChainFeed。
+            bsc_rpc_url=parse_rpc_url(os.getenv("BSC_RPC_URL", "")),
+            # 多久问一次节点（秒）。BNB Chain 约 0.45s 出一个块，0.1s → 平均多等 50ms。
+            chain_poll_interval_sec=max(0.05, float(os.getenv("CHAIN_POLL_INTERVAL_SEC", "0.1"))),
         )
 
 
@@ -793,6 +826,12 @@ def check_persistence_writable(cfg: "Config") -> bool:
 
 # 每份价格的上限是 1 USDT，所以不带小数点、且 ≥ 2 的"价格"只可能是 wei 编码。
 PRICE_WEI_FLOOR = Decimal(2)
+# 算出来的成交额 / 单价抹到这一位（十亿分之一 USDT）。链上的金额是整数除法的结果，接口给的
+# priceExecuted 又是"总额 ÷ 份额"舍掉尾数后的值，乘回去、除回去都会差最后几位：链上正好付了
+# 5 USDT 的单，按 份额 × 价格 算出来是 4.99999999999999999980。卡片上的金额和单价是向下取整
+# 显示的，不抹掉这点零头就会显示成 $4.99 / 24.9¢；更要紧的是，金额正好等于阈值的单
+# （比如正好 $1,000）会被判成"没过阈值"而漏掉。
+USDT_DUST = Decimal("0.000000001")
 
 
 def to_decimal(
@@ -899,6 +938,14 @@ def parse_iso_ts(raw: Any) -> Optional[datetime]:
         return None
 
 
+def _executed_epoch(ev: Any) -> Optional[float]:
+    """一行成交的成交时间（epoch 秒）；不是成交对象、没有时间或解析不了的返回 None。"""
+    if not isinstance(ev, dict):
+        return None
+    ts = parse_iso_ts(ev.get("executedAt") or ev.get("createdAt"))
+    return ts.timestamp() if ts is not None else None
+
+
 def short_addr(addr: Any) -> str:
     s = str(addr or "")
     if len(s) <= 14:
@@ -934,6 +981,8 @@ class AlertTrace:
     # executedAt → 拉到它的那次轮询应答，秒。executedAt 只精确到秒，所以平均虚高约 0.5s。
     executed_lag: Optional[float]
     seen_at: float                 # 拉到它的时刻
+    source: str = "api"            # 谁先看到的：api = Predict 接口，chain = 链上直连
+    late: bool = False             # 接口里入库晚、排到第一页后面，是深拉补到的（以前会漏）
     name_wait: float = 0.0         # 为等钱包显示名停了多久
     enqueued_at: float = 0.0       # 渲染完、进出站队列的时刻；0 = 没有接收方，没发
     first_sent_at: float = 0.0     # 第一个接收方的 sendMessage 得到 Telegram 确认的时刻；0 = 还没发出去
@@ -964,12 +1013,23 @@ class SpeedStats:
         self.poll_rtt: Deque[Tuple[float, float]] = deque(maxlen=3000)   # 成交轮询请求的往返，秒
         self.poll_sent: Deque[float] = deque(maxlen=3000)                # 每个轮询请求发出的时刻
         self.feed_lag: Deque[Tuple[float, float]] = deque(maxlen=8000)   # executedAt → 拉到，秒
+        # 接口里入库晚、排到第一页后面，普通轮询看不到、靠深拉补到的成交：拉到的时刻
+        self.late_rows: Deque[float] = deque(maxlen=3000)
         self.name_rtt: Deque[Tuple[float, float]] = deque(maxlen=600)    # 查显示名请求的往返
         self.name_wait: Deque[Tuple[float, float]] = deque(maxlen=600)   # 一批告警为等显示名停了多久
         self.tg_rtt: Deque[Tuple[float, float]] = deque(maxlen=600)      # sendMessage 请求的往返
         self.alerts: Deque[AlertTrace] = deque(maxlen=500)
         self.tg_http = ""                         # 到 Telegram 的连接最近一次应答的协议版本（"HTTP/2"）
         self.cf_colo = ""                         # 最近一次 Predict 应答经过的 Cloudflare 机房（cf-ray 后缀）
+        # ---- 链上直连（没开的时候这几个一直是空的）----
+        self.chain_rtt: Deque[Tuple[float, float]] = deque(maxlen=3000)   # 问一次节点的往返，秒
+        self.chain_lag: Deque[Tuple[float, float]] = deque(maxlen=8000)   # 出块时间 → 从节点读到，秒
+        # 同一笔成交：接口拉到的时刻 − 链上读到的时刻，秒。正数 = 链上先到
+        self.chain_lead: Deque[Tuple[float, float]] = deque(maxlen=8000)
+        # 过了阈值、但链上通道没法发（市场还没在接口里见过），留给接口发的；值是成交额
+        self.chain_miss: Deque[Tuple[float, float]] = deque(maxlen=600)
+        # 链上已经发了告警、之后却一直没在接口里出现的；值是等了多久才放弃核对
+        self.chain_orphans: Deque[Tuple[float, float]] = deque(maxlen=100)
 
     @staticmethod
     def summarize(
@@ -2164,6 +2224,9 @@ class Predict:
         page_size: int,
         max_pages: int,
         patient: bool = False,
+        scan_back_sec: float = 0.0,
+        catch_up: bool = True,
+        late_ids: "Optional[set[str]]" = None,
     ) -> Tuple[List[Tuple[str, Dict[str, Any]]], bool]:
         """
         从最新往旧翻页拉取成交，遇到已 seen 的事件即停止。
@@ -2179,7 +2242,13 @@ class Predict:
         不花任何额外请求，却能避免这类成交被永久漏掉。
 
         第一页全是新成交（突发，或者刚重启要补停机期间的单）才往后翻；后面的页直接按
-        接口上限 MATCHES_PAGE_MAX 条拉，尽量一个来回就补齐。
+        接口上限 MATCHES_PAGE_MAX 条拉，尽量一个来回就补齐。catch_up=False 时不为这个往后翻
+        （首次部署 seed：seen 是空的，没有"追上"可言）。
+
+        scan_back_sec > 0 是"深拉"（见 REST_SWEEP_EVERY_SEC）：每页都按接口上限拉，并且一直翻到
+        覆盖了"这次拉到的最新一笔往前 scan_back_sec 秒"为止 —— 晚入库、排到第一页后面去的成交
+        都在这个范围里。传了 late_ids 的话，把普通轮询看不到的那些新成交（排在前 page_size 条
+        以后，而前 page_size 条里已经有处理过的）的 event_id 记进去，统计用。
 
         seen_ids 直接以只读方式做成员判断（O(1)），不复制。多个轮询可以重叠着跑：
         这里只读 seen，各自拉到的结果由调用方在标记 seen 时再去一次重。
@@ -2190,9 +2259,14 @@ class Predict:
         """
         out: List[Tuple[str, Dict[str, Any]]] = []
         after: Optional[str] = None
+        horizon: Optional[float] = None  # 深拉要一直看到的成交时间（epoch 秒）
+        top_seen = False                 # 前 page_size 条里有没有处理过的（有 = 普通轮询到此为止）
+        position = 0                     # 跨页累计，这一行排第几
+        caught_up = False
 
         for _ in range(max(1, max_pages)):
-            size = page_size if after is None else max(page_size, MATCHES_PAGE_MAX)
+            deep = scan_back_sec > 0 or after is not None
+            size = max(page_size, MATCHES_PAGE_MAX) if deep else page_size
             params: Dict[str, Any] = {"first": size}
             if after:
                 params["after"] = after
@@ -2204,16 +2278,30 @@ class Predict:
 
             caught_up = False
             for ev in rows:
+                position += 1
                 if not isinstance(ev, dict):
                     continue  # 防御：一条畸形记录不该让整轮轮询抛异常、之后每轮都卡在它上面
                 eid = stable_event_id(ev)
                 if eid in seen_ids:
                     caught_up = True
+                    if position <= page_size:
+                        top_seen = True
                     continue
                 out.append((eid, ev))
+                if late_ids is not None and top_seen and position > page_size:
+                    late_ids.add(eid)
 
-            # 这一页里已经出现处理过的成交，或者不到一页（到尽头了）→ 不用再往后翻
-            if caught_up or len(rows) < size:
+            if len(rows) < size:
+                return out, False  # 到尽头了
+            need_more = False
+            if scan_back_sec > 0:
+                stamps = [t for t in map(_executed_epoch, rows) if t is not None]
+                if stamps:
+                    if horizon is None:
+                        horizon = max(stamps) - scan_back_sec
+                    need_more = min(stamps) > horizon
+            # 这一页里已经出现处理过的成交、深拉要看的那段也看全了 → 不用再往后翻
+            if not need_more and (caught_up or not catch_up):
                 return out, False
 
             page_info = data.get("pageInfo") or {}
@@ -2225,7 +2313,516 @@ class Predict:
             if not after:
                 return out, False
 
-        return out, True
+        return out, catch_up and not caught_up
+
+
+# -------------------- 链上直连（可选，设了 BSC_RPC_URL 才启用）--------------------
+#
+# Predict 的成交在 BNB Chain 上结算：一笔撮合成交 = 官方交易所合约在某个区块里发出的一条
+# OrdersMatched 日志，接口里的 executedAt 就是那个区块的时间。但接口要在出块之后一秒多才把
+# 这笔成交放出来（实测同一笔成交，公共节点比接口早 0.6 ~ 1.7s，中位 1.2s），这一段靠加快
+# 轮询省不掉。设了 BSC_RPC_URL，bot 就直接问节点要这条日志。
+#
+# 接口轮询照常跑，两条通道按交易哈希去重，谁先看到谁发：
+# - 日志里只有 outcome 的 token id，没有市场标题。"token → 市场"这张表是从接口返回的成交里
+#   学来的，所以一个市场在 bot 启动后的头一笔成交还是由接口发，之后才走链上。
+# - 节点连不上 / 被限流时，链上通道自己退避重试，这段时间的告警由接口照常发（回到原来的速度）。
+#
+# 代价：链上通道读的是刚出的区块，它要再过几个块（一两秒）才算最终确认，极少数情况下最新
+# 的区块会被重组掉。撮合交易一般会被重新打包进别的区块（按交易哈希去重，不会发两遍）；
+# 万一没有，就等于推了一笔最后没成交的单，这种情况会写进日志（_MatchMonitor._sweep_unconfirmed）。
+
+# 只认这几个合约发出的日志：Predict 文档 "Deployed Contracts" 里 BNB 主网的四个交易所合约。
+# OrdersMatched 这个事件谁都能发，不核对来源的话，随便部署一个合约就能伪造一条"巨鲸成交"。
+CHAIN_EXCHANGES = (
+    "0x8bc070bedab741406f4b1eb65a72bee27894b689",  # CTFExchange
+    "0x365fb81bd4a24d6303cd2f19c349de6894d8d58a",  # NegRiskCtfExchange
+    "0x6beb5a40c032afc305961162d8204cda16decfa5",  # CTFExchange（生息版）
+    "0x8a289d458f5a134ba40015085a8f50ffb681b41d",  # NegRiskCtfExchange（生息版）
+)
+_CHAIN_EXCHANGE_SET = frozenset(CHAIN_EXCHANGES)
+# keccak256("OrdersMatched(bytes32,address,uint256,uint256,uint256,uint256)")
+#   OrdersMatched(bytes32 indexed takerOrderHash, address indexed takerOrderMaker,
+#                 uint256 makerAssetId, uint256 takerAssetId,
+#                 uint256 makerAmountFilled, uint256 takerAmountFilled)
+CHAIN_ORDERS_MATCHED_TOPIC = "0x63bf4d16b7fa898ef4c4b2b6d90fd201e9c56313b65638af6088d149d2ce956c"
+
+# 出块时间比现在早这么多秒的日志不由链上通道发：节点落后 / 还在追块时给的是老区块，
+# 这些成交接口早就有了，交给接口（它那边有完整的去重）。
+CHAIN_MAX_AGE_SEC = 30.0
+# 链上发过告警的成交，这么久还没在接口里出现，就当它没被确认（多半是区块被重组掉了）。
+CHAIN_CONFIRM_SEC = 60.0
+# 接口轮询隔了这么久才又成功一次，就算它"断过"：上面那个等待时间从它恢复时重新算。
+CHAIN_REST_GAP_SEC = 5.0
+# 启动时预热"token → 市场"表：把最近的成交翻这么多页（每页 150 笔）过一遍。
+CHAIN_WARMUP_PAGES = 4
+# "token → 市场"表最多记这么多个 token（一个市场两个起）。
+CHAIN_TOKEN_CACHE_MAX = 40000
+# 两条通道互相去重用的交易哈希表各记这么多条（每秒几笔成交 → 一个多小时）。
+CHAIN_TX_MEMORY = 20000
+# 市场对象里卡片和分发用得到的字段。接口给的市场对象有 3KB 多（带长篇规则说明），表里只留这些。
+_CHAIN_MARKET_KEYS = ("id", "title", "question", "name", "slug", "urlSlug", "categorySlug")
+# 大小盘市场的选项名（"Over 212.5"），成交方带的写法只有前半截（"Over"）
+_TOTALS_OUTCOME_RE = re.compile(r"(Over|Under) [0-9]+(?:\.[0-9]+)?")
+
+
+def party_outcome_name(outcome: Dict[str, Any]) -> Any:
+    """市场 outcomes 列表里的一个选项，按"成交方带的 outcome"那种写法给出名字。
+
+    两处的写法在体育类市场不一样：列表里是队名缩写（BOS）、带盘口的（Over 212.5），成交方
+    带的是队名（Celtics）、Over。规律是从 3000 笔真实成交（6640 个成交方 outcome）里归纳的，
+    全部对得上：选项带 team（variantData.team 或 team）的用队名；"Over / Under 数字"只留
+    前面的 Over / Under；其余原样。
+    """
+    for holder in (outcome.get("variantData"), outcome):
+        team = holder.get("team") if isinstance(holder, dict) else None
+        if isinstance(team, dict) and isinstance(team.get("name"), str) and team["name"].strip():
+            return team["name"]
+    name = outcome.get("name")
+    if isinstance(name, str):
+        hit = _TOTALS_OUTCOME_RE.fullmatch(name.strip())
+        if hit:
+            return hit.group(1)
+    return name
+
+_KECCAK_RC = (
+    0x0000000000000001, 0x0000000000008082, 0x800000000000808A, 0x8000000080008000,
+    0x000000000000808B, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+    0x000000000000008A, 0x0000000000000088, 0x0000000080008009, 0x000000008000000A,
+    0x000000008000808B, 0x800000000000008B, 0x8000000000008089, 0x8000000000008003,
+    0x8000000000008002, 0x8000000000000080, 0x000000000000800A, 0x800000008000000A,
+    0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
+)
+_KECCAK_ROT = (  # [x][y]
+    (0, 36, 3, 41, 18),
+    (1, 44, 10, 45, 2),
+    (62, 6, 43, 15, 61),
+    (28, 55, 25, 21, 56),
+    (27, 20, 39, 8, 14),
+)
+_M64 = (1 << 64) - 1
+
+
+def keccak256(data: bytes) -> bytes:
+    """Keccak-256，以太坊系用的那个哈希。和 hashlib.sha3_256 是同一套置换、只差一个填充字节，
+    但标准库里没有它；只为算地址校验和引一个依赖不值当，这里自己实现（一次约 0.3ms）。"""
+    rate = 136
+    msg = bytearray(data)
+    msg.append(0x01)
+    msg.extend(b"\x00" * (-len(msg) % rate))
+    msg[-1] |= 0x80
+    a = [0] * 25
+    for off in range(0, len(msg), rate):
+        for i in range(rate // 8):
+            a[i] ^= int.from_bytes(msg[off + 8 * i: off + 8 * i + 8], "little")
+        for rc in _KECCAK_RC:
+            c = [a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20] for x in range(5)]
+            d = [
+                c[(x - 1) % 5] ^ (((c[(x + 1) % 5] << 1) | (c[(x + 1) % 5] >> 63)) & _M64)
+                for x in range(5)
+            ]
+            b = [0] * 25
+            for x in range(5):
+                for y in range(5):
+                    v = a[x + 5 * y] ^ d[x]
+                    r = _KECCAK_ROT[x][y]
+                    b[y + 5 * ((2 * x + 3 * y) % 5)] = ((v << r) | (v >> (64 - r))) & _M64 if r else v
+            a = [
+                b[i] ^ (~b[(i % 5 + 1) % 5 + 5 * (i // 5)] & _M64 & b[(i % 5 + 2) % 5 + 5 * (i // 5)])
+                for i in range(25)
+            ]
+            a[0] ^= rc
+    return b"".join(a[i].to_bytes(8, "little") for i in range(4))
+
+
+@functools.lru_cache(maxsize=4096)
+def checksum_address(address: str) -> str:
+    """把钱包地址写成 EIP-55 的大小写校验和格式（0xAbC…），不是合法地址原样返回。
+
+    链上日志里的地址是全小写的，而 Predict 接口返回的是校验和格式。转成一样的写法，卡片上的
+    短地址、钱包链接、查显示名的请求、近 1H 次数的统计，才和接口通道发出来的一模一样。
+    """
+    if not _WALLET_ADDRESS_RE.fullmatch(address or ""):
+        return address
+    body = address[2:].lower()
+    digest = keccak256(body.encode("ascii")).hex()
+    return "0x" + "".join(
+        ch.upper() if ch in "abcdef" and int(digest[i], 16) >= 8 else ch
+        for i, ch in enumerate(body)
+    )
+
+
+_TX_HASH_RE = re.compile(r"0x[0-9a-f]{64}")
+
+
+@dataclass(frozen=True)
+class ChainTrade:
+    """从一条 OrdersMatched 日志里解出来的一笔成交（吃单方视角）。"""
+    tx: str                   # 交易哈希，小写
+    block: int
+    block_ts: Optional[int]   # 出块时间（unix 秒）；节点给的日志不带 blockTimestamp 时是 None
+    taker: str                # 吃单方地址，小写
+    is_buy: bool
+    token_id: str             # outcome 的链上 token id，十进制字符串（= 接口里的 onChainId）
+    shares_wei: int
+    usdt_wei: int
+
+
+def parse_orders_matched(log: Any) -> Optional[ChainTrade]:
+    """校验并解码一条日志。不是官方交易所合约发的 OrdersMatched、或者哪里对不上，返回 None。
+
+    资产 id 为 0 的那一边是 USDT，另一边是 outcome token。吃单方给出 USDT（makerAssetId = 0）
+    就是买入：花了 makerAmountFilled、买到 takerAmountFilled 份；反过来是卖出。
+    """
+    if not isinstance(log, dict) or log.get("removed"):
+        return None
+    try:
+        if str(log.get("address") or "").lower() not in _CHAIN_EXCHANGE_SET:
+            return None
+        topics = log.get("topics")
+        if not isinstance(topics, list) or len(topics) != 3:
+            return None
+        if str(topics[0]).lower() != CHAIN_ORDERS_MATCHED_TOPIC:
+            return None
+        taker_topic = str(topics[2]).lower()
+        data = str(log.get("data") or "")
+        tx = str(log.get("transactionHash") or "").lower()
+        if len(taker_topic) != 66 or len(data) != 2 + 4 * 64 or not _TX_HASH_RE.fullmatch(tx):
+            return None
+        if not taker_topic.startswith("0x" + "0" * 24) or not data.startswith("0x"):
+            return None
+        maker_asset, taker_asset, maker_amount, taker_amount = (
+            int(data[2 + 64 * i: 66 + 64 * i], 16) for i in range(4)
+        )
+        block = int(str(log.get("blockNumber")), 16)
+        raw_ts = log.get("blockTimestamp")
+        block_ts = int(str(raw_ts), 16) if raw_ts else None
+        taker = "0x" + taker_topic[-40:]
+        int(taker, 16)  # 不是十六进制就在这里抛出去
+    except (TypeError, ValueError):
+        return None
+    if maker_asset == 0 and taker_asset != 0:
+        is_buy, usdt_wei, shares_wei, token = True, maker_amount, taker_amount, taker_asset
+    elif taker_asset == 0 and maker_asset != 0:
+        is_buy, usdt_wei, shares_wei, token = False, taker_amount, maker_amount, maker_asset
+    else:
+        return None
+    if usdt_wei <= 0 or shares_wei <= 0:
+        return None
+    return ChainTrade(
+        tx=tx, block=block, block_ts=block_ts, taker=taker, is_buy=is_buy,
+        token_id=str(token), shares_wei=shares_wei, usdt_wei=usdt_wei,
+    )
+
+
+def chain_trade_event(
+    trade: ChainTrade,
+    market: Dict[str, Any],
+    outcome: Dict[str, Any],
+    notional: Decimal,
+    cfg: Config,
+) -> Dict[str, Any]:
+    """把链上的一笔成交拼成和 /v1/orders/matches 同样结构的事件，卡片、分发、统计原样复用。
+
+    金额都直接给 Decimal：to_decimal 遇到 Decimal 原样返回，不会再去猜"这个整数是不是 wei"
+    （按字符串给的话，不到 0.01 USDT 的小单会被当成没编码的天文数字）。
+    """
+    shares = Decimal(trade.shares_wei) / (Decimal(10) ** cfg.shares_wei_decimals)
+    event: Dict[str, Any] = {
+        "transactionHash": trade.tx,
+        "market": market,
+        "taker": {
+            "signer": checksum_address(trade.taker),
+            "quoteType": "Bid" if trade.is_buy else "Ask",
+            "outcome": outcome,
+        },
+        "amountFilled": shares,
+        "valueUsdt": notional,
+    }
+    if trade.block_ts is not None:
+        event["executedAt"] = datetime.fromtimestamp(trade.block_ts, timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%S.000Z"
+        )
+    return event
+
+
+class ChainRpcError(RuntimeError):
+    """节点应答了，但给的不是能用的结果。
+
+    refused=True：节点明确拒绝了这次调用（JSON-RPC error），比如不支持这个方法、过滤器不存在；
+    False：HTTP 状态码不对、应答格式不对这类问题。wait：节点要求隔多久再来（秒）。
+    """
+
+    def __init__(self, message: str, *, refused: bool = False, wait: float = 0.0) -> None:
+        super().__init__(message)
+        self.refused = refused
+        self.wait = wait
+
+
+class ChainFeed:
+    """从 BNB Chain 节点读官方交易所合约的 OrdersMatched 日志。只负责"拿到新日志"和记录节点的
+    健康状况；解码、去重、发不发告警都在 _MatchMonitor 里。
+
+    两种读法，自动选、自动换：
+
+    - filter：eth_newFilter 建一个过滤器，之后每次 eth_getFilterChanges 只返回新出现的日志。
+      节点替我们记着"上次给到哪了"，一次一个请求、应答也最小。BNB Chain 官方公共节点支持
+      （实测它不让用 eth_getLogs：回 "limit exceeded"）。
+    - logs：节点不支持过滤器，或者过滤器老是丢（节点前面是负载均衡，请求落到了不同机器上）时，
+      改成每次用 eth_getLogs 从"上次见到的最新区块"查到 latest，重复的日志靠去重表滤掉。
+
+    当前读法还没成功过、又连着被节点拒绝几次，就换另一种试。两种都不行的话就这样低频地来回试，
+    节点哪天恢复了自己就接上，不需要重启 bot。
+    """
+
+    _SILENCE_SEC = 2.0            # 连接上这么久没动静，就当这条连接断了
+    _DEADLINE_SEC = 4.0           # 单个请求的总时限
+    _MAX_BACKOFF_SEC = 30.0       # 连续失败时，两次请求之间最长隔多久
+    _REFUSALS_TO_SWITCH = 3       # 还没成功过的读法被拒绝这么多次 → 换另一种
+    _FILTER_LOSS_WINDOW_SEC = 60.0   # 这么多秒内丢了 3 次过滤器 → 这个节点的过滤器靠不住，换 eth_getLogs
+    _RECENT_MAX = 4096            # 去重表记多少条日志
+
+    def __init__(self, url: str, client: httpx.AsyncClient, perf: Optional[SpeedStats] = None) -> None:
+        self.url = url
+        # 日志和报告里只出现主机名：完整地址里可能带着节点服务商的 key
+        self.host = urlsplit(url).hostname or "?"
+        self.client = client
+        self.perf = perf if perf is not None else SpeedStats()
+        self.mode = "filter"
+        self.settled = False      # 当前读法有没有真的读成功过
+        self.refusals = 0
+        self.filter_id: Optional[str] = None
+        self.filter_losses: Deque[float] = deque(maxlen=3)
+        self.from_block = 0
+        self._recent: "OrderedDict[Tuple[str, str, str, bool], None]" = OrderedDict()
+        self.fail_streak = 0
+        self.pause_until = 0.0    # 这个时刻之前不发请求（失败退避 / 被限流）
+        self.last_error = ""
+        self.last_ok_at = 0.0
+        self._switch_logged = float("-inf")
+        # 非空 = 链上通道被 bot 主动停掉了（内容是原因），不再读链。由 _MatchMonitor 设置
+        self.disabled = ""
+
+    @property
+    def healthy(self) -> bool:
+        """最近一次请求是成功的（没在失败退避里）。"""
+        return self.fail_streak == 0 and self.last_ok_at > 0
+
+    @staticmethod
+    def _criteria() -> Dict[str, Any]:
+        return {"address": list(CHAIN_EXCHANGES), "topics": [CHAIN_ORDERS_MATCHED_TOPIC]}
+
+    @staticmethod
+    def _req(method: str, params: List[Any], rid: int = 1) -> Dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
+
+    @staticmethod
+    def _refusal(err: Any) -> ChainRpcError:
+        if isinstance(err, dict):
+            text = f"{err.get('code')} {' '.join(str(err.get('message') or '').split())}"
+        else:
+            text = " ".join(str(err).split())
+        return ChainRpcError(f"节点拒绝：{text[:140]}", refused=True)
+
+    @classmethod
+    def _result(cls, item: Any) -> Any:
+        if not isinstance(item, dict):
+            raise ChainRpcError("应答格式不对")
+        if item.get("error") is not None:
+            raise cls._refusal(item["error"])
+        return item.get("result")
+
+    async def _post(self, payload: Any) -> Any:
+        """发一个 JSON-RPC 请求（或一批），返回解析好的应答体。两层超时的道理同 Predict.get。"""
+        started = time.monotonic()
+        resp = await asyncio.wait_for(
+            self.client.post(self.url, json=payload, timeout=httpx.Timeout(self._SILENCE_SEC)),
+            timeout=self._DEADLINE_SEC,
+        )
+        finished = time.monotonic()
+        status = resp.status_code
+        if status == 429:
+            retry_after = _header_int(resp.headers, "Retry-After")
+            raise ChainRpcError(
+                "节点限流（HTTP 429）", wait=float(min(retry_after, 60)) if retry_after else 5.0,
+            )
+        try:
+            body = resp.json()
+        except ValueError:
+            body = None
+        if status != 200:
+            # 有的服务商用 4xx 配一个 JSON-RPC 错误体来表示"不支持这个方法"
+            if isinstance(body, dict) and body.get("error") is not None:
+                raise self._refusal(body["error"])
+            hint = "（检查 BSC_RPC_URL 里的 key）" if status in (401, 403) else ""
+            raise ChainRpcError(f"HTTP {status}{hint}")
+        if body is None:
+            raise ChainRpcError("应答不是 JSON")
+        self.perf.chain_rtt.append((finished, finished - started))
+        return body
+
+    async def poll(self) -> List[Dict[str, Any]]:
+        """问一次节点，返回上次之后新出现的日志（节点给的原样对象，可能含 removed=true 的）。
+        失败抛异常：ChainRpcError / 超时 / httpx 的网络异常，由调用方交给 note_failure。"""
+        if self.mode == "filter":
+            logs = await self._poll_filter()
+        else:
+            logs = await self._poll_logs()
+        return self._only_new(logs)
+
+    async def _poll_filter(self) -> List[Any]:
+        if self.filter_id is None:
+            fid = self._result(await self._post(self._req("eth_newFilter", [self._criteria()])))
+            if not isinstance(fid, str) or not fid:
+                raise ChainRpcError("eth_newFilter 没有给出过滤器 id", refused=True)
+            self.filter_id = fid
+            return []  # 过滤器只管它建好之后的区块，这一拍还没有东西可读
+        try:
+            logs = self._result(
+                await self._post(self._req("eth_getFilterChanges", [self.filter_id]))
+            )
+        except ChainRpcError as exc:
+            if exc.refused:
+                # 节点不认这个过滤器了（节点重启 / 过滤器过期 / 请求落到了另一台机器上）：
+                # 下一拍重建。中间漏掉的区块由接口轮询兜住。
+                self.filter_id = None
+                self.filter_losses.append(time.monotonic())
+            raise
+        if logs is None:
+            logs = []
+        if not isinstance(logs, list):
+            raise ChainRpcError("eth_getFilterChanges 给的不是列表")
+        self.settled = True
+        self.refusals = 0
+        return logs
+
+    async def _poll_logs(self) -> List[Any]:
+        criteria = self._criteria()
+        # 从上次见到的最新区块查起（含它自己）：那个区块里晚一步才查得到的日志不会漏，
+        # 重复的由 _only_new 滤掉。头一次没有起点，只看最新的一个区块。
+        criteria["fromBlock"] = hex(self.from_block) if self.from_block else "latest"
+        criteria["toBlock"] = "latest"
+        body = await self._post([
+            self._req("eth_blockNumber", [], 1),
+            self._req("eth_getLogs", [criteria], 2),
+        ])
+        if isinstance(body, dict):
+            self._result(body)  # 整批被拒绝时，节点回的是单个错误对象
+            raise ChainRpcError("节点不支持批量请求", refused=True)
+        if not isinstance(body, list):
+            raise ChainRpcError("应答格式不对")
+        by_id = {item.get("id"): item for item in body if isinstance(item, dict)}
+        head = self._result(by_id.get(1))
+        logs = self._result(by_id.get(2))
+        try:
+            top = int(str(head), 16)
+        except ValueError:
+            raise ChainRpcError("eth_blockNumber 给的不是区块号") from None
+        if logs is None:
+            logs = []
+        if not isinstance(logs, list):
+            raise ChainRpcError("eth_getLogs 给的不是列表")
+        for lg in logs:
+            try:
+                top = max(top, int(str(lg.get("blockNumber")), 16))
+            except (AttributeError, ValueError):
+                continue
+        self.from_block = max(self.from_block, top)
+        self.settled = True
+        self.refusals = 0
+        return logs
+
+    def _only_new(self, logs: List[Any]) -> List[Dict[str, Any]]:
+        """滤掉已经交出去过的日志（logs 读法每次都会把最新那个区块重读一遍）。"""
+        recent = self._recent
+        out: List[Dict[str, Any]] = []
+        for lg in logs:
+            if not isinstance(lg, dict):
+                continue
+            key = (
+                str(lg.get("blockHash")), str(lg.get("transactionHash")),
+                str(lg.get("logIndex")), bool(lg.get("removed")),
+            )
+            if key in recent:
+                continue
+            recent[key] = None
+            out.append(lg)
+        while len(recent) > self._RECENT_MAX:
+            recent.popitem(last=False)
+        return out
+
+    def forget_position(self) -> None:
+        """丢掉"读到哪了"的记录，下一次从最新的区块读起（过滤器重建 / eth_getLogs 只查最新一个区块）。
+
+        监控任务每次启动时调一下。进程刚启动时本来就没有记录；监控任务被原地重启的话，节点上
+        那个旧过滤器里还攒着重启前后的日志，其中有些成交接口那边在重启前已经发过了 —— 新的监控
+        任务不记得这些（它只记得自己这一辈子里两条通道各见过哪些交易），照单全收就会发重。
+        这段空档里的成交交给接口去补：它那边的去重记录是落了盘的。
+        """
+        self.filter_id = None
+        self.from_block = 0
+
+    def _switch_mode(self, reason: str) -> None:
+        self.mode = "logs" if self.mode == "filter" else "filter"
+        self.settled = False
+        self.refusals = 0
+        self.filter_id = None
+        self.filter_losses.clear()
+        self.from_block = 0
+        now = time.monotonic()
+        if now - self._switch_logged >= 600:  # 两种读法都不行的节点会来回换，别刷屏
+            self._switch_logged = now
+            LOG.warning(
+                "[chain] %s，改用%s读日志",
+                reason, " eth_getLogs " if self.mode == "logs" else "过滤器",
+            )
+
+    def note_ok(self) -> None:
+        if self.fail_streak:
+            LOG.info("[chain] 节点恢复正常（之前连续失败 %d 次）", self.fail_streak)
+            self.fail_streak = 0
+        self.last_ok_at = time.monotonic()
+
+    def note_failure(self, exc: BaseException) -> None:
+        """记一次失败并安排退避。第一次失败不退避（下一拍就是重试），连着失败才把间隔拉长到
+        0.5s、1s、2s … 最多 _MAX_BACKOFF_SEC。链上通道停摆不影响告警：接口那条通道照常发。"""
+        now = time.monotonic()
+        self.fail_streak += 1
+        streak = self.fail_streak
+        backoff = 0.0 if streak == 1 else min(self._MAX_BACKOFF_SEC, 0.5 * 2 ** min(streak - 2, 8))
+        unexpected = False
+        if isinstance(exc, ChainRpcError):
+            reason = str(exc)
+            backoff = max(backoff, exc.wait)
+        elif isinstance(exc, (asyncio.TimeoutError, httpx.TimeoutException)):
+            reason = "请求超时"
+        elif isinstance(exc, httpx.HTTPError):
+            # 只报异常类型，不带异常文本：httpx 的报错里可能有完整 URL，而节点地址里可能带 key
+            reason = f"网络异常（{type(exc).__name__}）"
+        else:
+            reason = f"意外错误（{type(exc).__name__}）"
+            unexpected = True
+        self.last_error = reason
+        self.pause_until = max(self.pause_until, now + backoff)
+        if streak <= 3 or streak % 20 == 0:
+            LOG.warning(
+                "[chain] 读链上日志失败（连续第 %d 次）：%s，%s。这段时间的告警由 Predict 接口照常发",
+                streak, reason, f"{backoff:.1f}s 后重试" if backoff else "下一拍重试",
+                exc_info=exc if unexpected else None,
+            )
+        if isinstance(exc, ChainRpcError) and exc.refused:
+            if not self.settled:
+                self.refusals += 1
+            losses = self.filter_losses
+            flapping = (
+                self.mode == "filter" and len(losses) == losses.maxlen
+                and now - losses[0] <= self._FILTER_LOSS_WINDOW_SEC
+            )
+            if flapping:
+                self._switch_mode("节点上的过滤器反复丢失（它前面多半有负载均衡）")
+            elif self.refusals >= self._REFUSALS_TO_SWITCH:
+                method = "过滤器（eth_newFilter）" if self.mode == "filter" else " eth_getLogs "
+                self._switch_mode(f"节点不让用{method}")
 
 
 def market_title_of(m: Dict[str, Any]) -> str:
@@ -2516,6 +3113,16 @@ def format_speed_report(lang: str, snap: Dict[str, Any]) -> str:
     interval_cfg = float(snap.get("interval_cfg") or 0.0)
     period = snap.get("poll_period")
     wait_cap = float(snap.get("name_wait_cap") or 0.0)
+    chain = snap.get("chain")  # None = 没开链上直连
+    chain_lag = chain.get("lag") if chain else None
+    chain_rtt = chain.get("rtt") if chain else None
+    chain_lead = chain.get("lead") if chain else None
+    chain_interval = float(chain.get("interval") or 0.0) if chain else 0.0
+    # 链上通道这会儿真的在出数：大单是它先发的，① 就按它的数字算
+    chain_live = bool(
+        chain and not chain.get("disabled") and chain.get("healthy") and chain_lag and chain_rtt
+    )
+    seen_lag = chain_lag if chain_live else lag
 
     title = L("⚡ <b>测速</b>", "⚡ <b>Speed test</b>")
     if snap.get("region"):
@@ -2524,7 +3131,27 @@ def format_speed_report(lang: str, snap: Dict[str, Any]) -> str:
 
     # ---- 一笔成交走完全程，每段花多久 ----
     lines.append(L("<b>成交 → 推送，每段花多久</b>", "<b>Trade → alert, stage by stage</b>"))
-    if lag:
+    if chain_live:
+        lines.append(L(
+            f"① 成交 → bot 读到：中位 <b>{sec(chain_lag['p50'])}</b>"
+            f"（最快 {sec(chain_lag['min'])}，P90 {sec(chain_lag['p90'])}）· 链上直连",
+            f"① Trade → seen: median <b>{sec(chain_lag['p50'])}</b>"
+            f" (best {sec(chain_lag['min'])}, P90 {sec(chain_lag['p90'])}) · on-chain",
+        ))
+        versus: List[str] = []
+        if lag:
+            versus.append(L(
+                f"同样的成交 Predict 接口要 {sec(lag['p50'])}",
+                f"the Predict API takes {sec(lag['p50'])} for the same trades",
+            ))
+        if chain_lead:
+            versus.append(L(
+                f"链上早 中位 <b>{sec(chain_lead['p50'])}</b>",
+                f"on-chain is <b>{sec(chain_lead['p50'])}</b> earlier (median)",
+            ))
+        if versus:
+            lines.append("　 " + L("，", ", ").join(versus))
+    elif lag:
         lines.append(L(
             f"① 成交 → bot 拉到：中位 <b>{sec(lag['p50'])}</b>"
             f"（最快 {sec(lag['min'])}，P90 {sec(lag['p90'])}）",
@@ -2579,11 +3206,13 @@ def format_speed_report(lang: str, snap: Dict[str, Any]) -> str:
 
     # bot 自己在 ① 里占的那一小块：平均等半个轮询间隔 + 应答回来的那半程
     poll_share: Optional[float] = None
-    if rtt and interval > 0:
+    if chain_live:
+        poll_share = max(chain_interval, float(chain.get("period") or 0.0)) / 2 + chain_rtt["p50"] / 2
+    elif rtt and interval > 0:
         poll_share = max(interval, float(period or 0.0)) / 2 + rtt["p50"] / 2
-    if lag and send_sec is not None:
+    if seen_lag and send_sec is not None:
         # ①+③：名字已在缓存里的告警走的就是这两段；新钱包要再加上 ②
-        total = lag["p50"] + send_sec
+        total = seen_lag["p50"] + send_sec
         if poll_share is not None:
             row = L(
                 f"合计 ①+③：中位约 <b>{sec(total)}</b>，其中 bot 自己只占约 <b>{ms(poll_share + send_sec)}</b>",
@@ -2612,13 +3241,38 @@ def format_speed_report(lang: str, snap: Dict[str, Any]) -> str:
                 f", trade → sent median <b>{sec(alerts['e2e'])}</b>",
             )
         lines.append(measured)
+        if chain:
+            via = int(alerts.get("via_chain") or 0)
+            row = L(
+                f"其中链上先发 {via} 条，接口发 {int(alerts['n']) - via} 条",
+                f"{via} of them came from the chain, {int(alerts['n']) - via} from the API",
+            )
+            missed = int(chain.get("missed") or 0)
+            if missed:
+                row += L(
+                    f"（有 {missed} 笔大单所在的市场 bot 还没见过，头一笔只能走接口）",
+                    f" ({missed} big trades were in markets the bot hadn't seen yet — a market's first trade goes via the API)",
+                )
+            lines.append(row)
         if alerts.get("fanout") is not None:
             lines.append(L(
                 f"发给所有订阅者：最慢的一次用了 {sec(alerts['fanout'])}",
                 f"Fan-out to all subscribers: slowest run took {sec(alerts['fanout'])}",
             ))
 
-    if poll_share is not None:
+    if poll_share is not None and chain_live:
+        lines.append("")
+        lines.append(L(
+            f"① 里 bot 读链只占约 <b>{ms(poll_share)}</b>（间隔 {chain_interval:g}s、节点往返 {ms(chain_rtt['p50'])}，各算一半），"
+            "其余是新区块传到节点、能被读到之前的时间。",
+            f"Of ①, reading the chain is only ~<b>{ms(poll_share)}</b> (half the {chain_interval:g}s interval + half the"
+            f" {ms(chain_rtt['p50'])} round trip); the rest is the time a new block takes to reach the node.",
+        ))
+        lines.append(L(
+            "成交时间只精确到秒，所以 ① 和卡片上的“延迟”平均虚高约 0.5s。",
+            "Trade timestamps are whole seconds, so ① and the card's “delay” read ~0.5s high on average.",
+        ))
+    elif poll_share is not None:
         lines.append("")
         lines.append(L(
             f"① 里 bot 的轮询只占约 <b>{ms(poll_share)}</b>（间隔 {interval:g}s、往返 {ms(rtt['p50'])}，各算一半）。"
@@ -2658,6 +3312,29 @@ def format_speed_report(lang: str, snap: Dict[str, Any]) -> str:
     else:
         err = html.escape(str(snap.get("tg_error") or "?"))
         lines.append(L(f"Telegram API：❌ 没量到（{err}）", f"Telegram API: ❌ no reading ({err})"))
+    if chain:
+        if chain.get("disabled"):
+            why = html.escape(str(chain["disabled"]))
+            lines.append(L(f"BNB 链节点：已停用（{why}）", f"BNB Chain node: disabled ({why})"))
+        elif chain.get("healthy") and chain_rtt:
+            row = L(
+                f"BNB 链节点：往返中位 <b>{ms(chain_rtt['p50'])}</b>，P90 {ms(chain_rtt['p90'])}",
+                f"BNB Chain node: round trip median <b>{ms(chain_rtt['p50'])}</b>, P90 {ms(chain_rtt['p90'])}",
+            )
+            if chain.get("period"):
+                row += L(
+                    f" · 每秒读 {1.0 / float(chain['period']):.1f} 次",
+                    f" · {1.0 / float(chain['period']):.1f} reads/s",
+                )
+            if chain.get("mode") == "logs":
+                row += " · eth_getLogs"
+            lines.append(row)
+        else:
+            err = html.escape(str(chain.get("error") or L("还没连上", "not connected yet")))
+            lines.append(L(
+                f"BNB 链节点：❌ 这会儿不通（{err}），告警暂时只走 Predict 接口",
+                f"BNB Chain node: ❌ unreachable ({err}); alerts fall back to the Predict API",
+            ))
     # 按"最近这段时间平均多久发一个请求"折算，而不是数最近 60 秒发了几个：
     # 刚启动不满一分钟的时候，后者会把速率报低。
     per_sec = 1.0 / float(period) if period else int(snap.get("polls_60s") or 0) / 60.0
@@ -2672,6 +3349,16 @@ def format_speed_report(lang: str, snap: Dict[str, Any]) -> str:
             f" · limit {quota[0]}/min, {used}% used",
         )
     lines.append(row)
+    late_rows = int(snap.get("late_rows") or 0)
+    if late_rows:
+        late_alerts = int(alerts.get("late") or 0)
+        lines.append(L(
+            f"晚入库的成交：近 1 小时 {late_rows} 笔排到了接口第一页后面（普通轮询看不到），靠深拉补到"
+            + (f"，其中 {late_alerts} 笔发了告警" if late_alerts else ""),
+            f"Late-listed trades: {late_rows} in the last hour landed below the API's first page"
+            " (invisible to normal polls) and were picked up by the deep poll"
+            + (f"; {late_alerts} of them were alerted" if late_alerts else ""),
+        ))
     if snap.get("pending") or snap.get("dropped"):
         lines.append(L(
             f"出站队列：待发 {int(snap.get('pending') or 0)} 条，启动以来因积压丢弃 {int(snap.get('dropped') or 0)} 条",
@@ -2680,6 +3367,28 @@ def format_speed_report(lang: str, snap: Dict[str, Any]) -> str:
 
     # ---- 还能怎么快 ----
     tips: List[str] = []
+    # 链上直连没开 / 没在干活：这一项值 1 秒左右，比下面哪一条都大，放最前面
+    if chain is None:
+        tips.append(L(
+            "Predict 接口要在成交上链一秒多之后才出数，这是现在延迟的大头。设环境变量 "
+            "<code>BSC_RPC_URL=https://bsc-dataseed.bnbchain.org</code> 开启链上直连："
+            "bot 直接读官方交易所合约的成交日志，告警能再快 1 秒左右",
+            "The Predict API only publishes a trade a second or more after it settles on-chain — most of the delay."
+            " Set <code>BSC_RPC_URL=https://bsc-dataseed.bnbchain.org</code> to read the exchange contracts'"
+            " trade logs directly: alerts arrive about 1s sooner",
+        ))
+    elif chain.get("disabled"):
+        tips.append(L(
+            "链上直连被停用了（原因见上），告警只走 Predict 接口；修好后重启 bot 才会重新启用",
+            "On-chain reading was disabled (see above); alerts use the Predict API only until the bot restarts",
+        ))
+    elif not chain.get("healthy"):
+        tips.append(L(
+            "链上节点这会儿连不上，告警退回只走 Predict 接口（慢 1 秒左右），节点恢复后自动接上。"
+            "一直这样的话换一个 BSC_RPC_URL",
+            "The chain node is unreachable; alerts fall back to the Predict API (about 1s slower) and"
+            " switch back automatically. If it persists, use another BSC_RPC_URL",
+        ))
     if http_t and http_t != "HTTP/2":
         tips.append(L(
             f"到 Telegram 的连接是 {http_t}、没走 HTTP/2：确认依赖里装的是 httpx[http2]，否则并发的告警要各建各的连接",
@@ -2704,11 +3413,36 @@ def format_speed_report(lang: str, snap: Dict[str, Any]) -> str:
             f"实际每 {sec(float(period))} 才发出一次轮询，比设定的 {interval:g}s 慢：接口这会儿应答慢、或者刚失败过，轮询在等它",
             f"Polls actually go out every {sec(float(period))}, slower than the {interval:g}s target: the API is slow or was just failing",
         ))
-    if rtt and rtt["p50"] >= SPEED_RTT_HIGH_SEC:
+    if chain and not chain.get("disabled") and chain.get("healthy"):
+        if chain_rtt and chain_rtt["p50"] >= SPEED_RTT_HIGH_SEC:
+            tips.append(L(
+                f"到链上节点往返 {ms(chain_rtt['p50'])} 偏高：换一个离部署区域近的节点（BSC_RPC_URL），这个数每降 100ms，告警快约 50ms",
+                f"Chain node round trip of {ms(chain_rtt['p50'])} is high: a node closer to the deploy region would help (BSC_RPC_URL)",
+            ))
+        if chain_lead and chain_lead["n"] >= 20 and chain_lead["p50"] < 0.3:
+            tips.append(L(
+                f"链上只比 Predict 接口早 {sec(chain_lead['p50'])}：这个节点拿到新区块偏慢，换一个节点试试",
+                f"On-chain is only {sec(chain_lead['p50'])} ahead of the Predict API: this node gets new blocks late — try another",
+            ))
+    if chain and int(chain.get("orphans") or 0) > 0:
         tips.append(L(
-            f"到 Predict 往返 {ms(rtt['p50'])} 偏高，多半是部署区域离得远。换个区域再 /speed 对比：这个数每降 100ms，告警快约 50ms，新钱包还要多省一次查名字的往返",
-            f"Predict round trip of {ms(rtt['p50'])} is high — likely the deploy region. Try another region and compare /speed",
+            f"近 24 小时有 {int(chain['orphans'])} 条链上先发的告警，之后没在 Predict 接口里出现"
+            "（可能是所在区块被重组丢掉、那笔单最后没成交，也可能只是接口没收录），详见日志里的 [chain]",
+            f"{int(chain['orphans'])} on-chain alert(s) in the last 24h never showed up in the Predict API"
+            " (their block may have been reorganised away, so the trade didn't happen — or the API just"
+            " never listed it) — see [chain] in the logs",
         ))
+    if rtt and rtt["p50"] >= SPEED_RTT_HIGH_SEC:
+        if chain_live:
+            tips.append(L(
+                f"到 Predict 往返 {ms(rtt['p50'])} 偏高（多半是部署区域离得远）。现在大单走链上，它只拖慢新钱包查名字的那一次往返",
+                f"Predict round trip of {ms(rtt['p50'])} is high (likely the deploy region). Alerts come from the chain now, so it only slows the name lookup for new wallets",
+            ))
+        else:
+            tips.append(L(
+                f"到 Predict 往返 {ms(rtt['p50'])} 偏高，多半是部署区域离得远。换个区域再 /speed 对比：这个数每降 100ms，告警快约 50ms，新钱包还要多省一次查名字的往返",
+                f"Predict round trip of {ms(rtt['p50'])} is high — likely the deploy region. Try another region and compare /speed",
+            ))
     if tg_probe and tg_probe["p50"] >= SPEED_RTT_HIGH_SEC:
         tips.append(L(
             f"到 Telegram 往返 {ms(tg_probe['p50'])} 偏高（Bot API 的机房一般认为在欧洲），这个数降多少，告警就快多少",
@@ -2726,10 +3460,17 @@ def format_speed_report(lang: str, snap: Dict[str, Any]) -> str:
             f"This host's clock is off by about {float(offset):+.1f}s vs Telegram: every “trade →” figure above carries that error",
         ))
     if not tips:
-        tips.append(L(
-            "bot 这一侧没什么可再压的了，剩下的延迟几乎都在 Predict 出数那一段",
-            "Nothing left to squeeze on the bot side — what remains is Predict's publishing lag",
-        ))
+        if chain_live and chain_lead:
+            tips.append(L(
+                f"告警已经走链上直连，比 Predict 接口早约 {sec(chain_lead['p50'])}；bot 这一侧没什么可再压的了",
+                f"Alerts already come straight from the chain, about {sec(chain_lead['p50'])} ahead of the Predict API"
+                " — nothing left to squeeze on the bot side",
+            ))
+        else:
+            tips.append(L(
+                "bot 这一侧没什么可再压的了",
+                "Nothing left to squeeze on the bot side",
+            ))
     lines.append("")
     lines.append(L("<b>还能怎么快</b>", "<b>What would make it faster</b>"))
     lines.extend(f"• {tip}" for tip in tips)
@@ -2746,12 +3487,14 @@ class TelegramBot:
         tg: Telegram,
         client: httpx.AsyncClient,
         predict: "Predict",
+        feed: "Optional[ChainFeed]" = None,
     ) -> None:
         self.cfg = cfg
         self.state = state
         self.tg = tg
         self.client = client
         self.predict = predict
+        self.feed = feed  # 链上直连（没开是 None）；/speed 读它的状态
         self.base = tg.base
         # 命令可以来自任何 chat（私聊 / 群 / 主告警频道）；回复就地。
         # 主告警频道（cfg.tg_chat_id）只用作告警目的地。
@@ -3550,6 +4293,8 @@ class TelegramBot:
         e2e: List[float] = []
         fanout: List[float] = []
         named = 0
+        via_chain = 0
+        late = 0
         for trace in list(tperf.alerts):
             if now - trace.seen_at > 3600 or not trace.first_sent_at:
                 continue
@@ -3557,6 +4302,10 @@ class TelegramBot:
             bot_side.append(took)
             if trace.name_wait > 0:
                 named += 1
+            if trace.source == "chain":
+                via_chain += 1
+            if trace.late:
+                late += 1
             send.append(trace.first_sent_at - trace.enqueued_at)
             if trace.executed_lag is not None:
                 e2e.append(trace.executed_lag + took)
@@ -3566,6 +4315,8 @@ class TelegramBot:
             snap["alerts"] = {
                 "n": len(bot_side),
                 "named": named,
+                "via_chain": via_chain,
+                "late": late,
                 "bot": _percentile(sorted(bot_side), 0.5),
                 "send": _percentile(sorted(send), 0.5),
                 "e2e": _percentile(sorted(e2e), 0.5) if e2e else None,
@@ -3580,11 +4331,30 @@ class TelegramBot:
         sent = [ts for ts in list(pperf.poll_sent) if now - ts <= 60]
         snap["poll_period"] = (sent[-1] - sent[0]) / (len(sent) - 1) if len(sent) >= 2 else None
         snap["polls_60s"] = predict.requests_last_minute()
+        snap["late_rows"] = sum(1 for ts in list(pperf.late_rows) if now - ts <= 3600)
         snap["quota"] = predict.matches_quota()
         snap["http_tg"] = tperf.tg_http
         snap["cf_colo"] = pperf.cf_colo
         snap["pending"] = tg.pending_alerts()
         snap["dropped"] = sum(tg._outbox_dropped.values())
+
+        # 链上直连
+        feed = self.feed
+        if feed is not None:
+            asked = [ts for ts, _ in list(pperf.chain_rtt) if now - ts <= 60]
+            snap["chain"] = {
+                "mode": feed.mode,
+                "healthy": feed.healthy,
+                "error": feed.last_error,
+                "disabled": feed.disabled,
+                "interval": cfg.chain_poll_interval_sec,
+                "period": (asked[-1] - asked[0]) / (len(asked) - 1) if len(asked) >= 2 else None,
+                "rtt": pperf.summarize(pperf.chain_rtt, 60, now),
+                "lag": pperf.summarize(pperf.chain_lag, 300, now),
+                "lead": pperf.summarize(pperf.chain_lead, 300, now),
+                "missed": sum(1 for ts, _ in list(pperf.chain_miss) if now - ts <= 3600),
+                "orphans": sum(1 for ts, _ in list(pperf.chain_orphans) if now - ts <= 86400),
+            }
         return snap
 
     async def _set_threshold(
@@ -3922,6 +4692,7 @@ def event_value_usdt(event: Dict[str, Any], cfg: Config) -> Decimal:
     if amount > 0 and price > 0:
         fallback_notional = amount * price
         if 0 < fallback_notional < Decimal("1000000000"):
+            fallback_notional = fallback_notional.quantize(USDT_DUST)  # 抹零头，见 USDT_DUST
             global _notional_fallback_logged
             if not _notional_fallback_logged:
                 _notional_fallback_logged = True
@@ -3960,7 +4731,11 @@ def event_price_usdt(event: Dict[str, Any], notional: Decimal, amount: Decimal) 
     per-share 价格，会算出离谱数（e.g. 200,000,000,000,000,000¢）。
     """
     if notional > 0 and amount > 0:
-        return notional / amount
+        price = notional / amount
+        try:
+            return price.quantize(USDT_DUST)  # 抹零头，见 USDT_DUST
+        except InvalidOperation:
+            return price  # 数字离谱到没法取整（份额近乎为 0）：原样返回，不能让一张卡片因此发不出去
     return Decimal("0")
 
 
@@ -4427,6 +5202,14 @@ MONITOR_HEARTBEAT_SEC = 60.0
 # 同时在途的轮询请求上限。正常只有一两个在途（往返比间隔长才会重叠）；接口整体变慢时
 # 到这个数就不再加码，等有请求回来了再发，不会越堆越多。
 POLL_MAX_IN_FLIGHT = 4
+# 接口里的成交按成交时间从新到旧排，但入库有先有后：同一秒的几笔里，有的要晚一两秒才出现，
+# 一出现就排在比它新的几十笔后面（实测 3 分钟 1666 笔里，第一次出现就排在第 30 位以后的有 6 笔，
+# 最深到第 41 位）。普通轮询只看第一页（MATCHES_PAGE_SIZE 条），第一页里有处理过的就不往后翻，
+# 这种成交以前会被永久漏掉。所以每隔 REST_SWEEP_EVERY_SEC 秒，把一拍普通轮询换成"深拉"：
+# 一页按接口上限拉，覆盖不到最新那笔往前 REST_SWEEP_WINDOW_SEC 秒就接着往后翻。
+# 请求数不变；实测一页 150 条比 30 条只慢十几毫秒。
+REST_SWEEP_EVERY_SEC = 1.0
+REST_SWEEP_WINDOW_SEC = 10.0
 # 连续失败时，两次轮询之间最长隔多久（秒）。
 POLL_MAX_BACKOFF_SEC = 30.0
 # 收到停止信号后，给还在途的轮询请求多久跑完（秒）。
@@ -4468,6 +5251,7 @@ class _MatchMonitor:
         predict: Predict,
         tg: Telegram,
         stop: asyncio.Event,
+        feed: Optional[ChainFeed] = None,
     ) -> None:
         self.cfg = cfg
         self.state = state
@@ -4475,12 +5259,24 @@ class _MatchMonitor:
         self.tg = tg
         self.stop = stop
         self.perf = predict.perf
+        # ---- 链上直连（feed 为 None = 没开，下面这些都不会被用到）----
+        self.feed = feed
+        self.chain_task: "Optional[asyncio.Task[None]]" = None
+        # outcome 的链上 token id → (市场, outcome, 名字是不是成交方带的那种写法)，
+        # 从接口返回的成交里学来，见 _learn_tokens
+        self.token_markets: Dict[str, Tuple[Dict[str, Any], Dict[str, Any], bool]] = {}
+        # 两条通道互相去重：接口已经处理过的交易 → 拉到的时刻；链上读到过的交易 → 读到的时刻
+        self.rest_txs: "OrderedDict[str, float]" = OrderedDict()
+        self.chain_txs: "OrderedDict[str, float]" = OrderedDict()
+        # 链上已经发了告警、还没在接口里出现的交易 → 发的时刻
+        self.chain_unconfirmed: Dict[str, float] = {}
+        # 接口轮询最近一次成功的时刻，以及"从什么时候起一直是通的"（中间断过就重新算）
+        self.rest_ok_at = time.monotonic()
+        self.rest_ok_since = self.rest_ok_at
         # seen 至少要装得下"一轮最多能拉回来的条数"的两倍：每轮都会把拉回来的整页过一遍，
-        # 页里的旧成交必须还在 seen 里，否则会被当成新成交反复推送。默认的 10000 远大于
-        # 这个下限，这里只是防 MAX_SEEN_IDS 被配得比一页还小。
-        rows_per_round = cfg.matches_page_size + (cfg.matches_max_pages - 1) * max(
-            cfg.matches_page_size, MATCHES_PAGE_MAX,
-        )
+        # 页里的旧成交必须还在 seen 里，否则会被当成新成交反复推送。深拉每页都按接口上限拉。
+        # 默认的 10000 远大于这个下限，这里只是防 MAX_SEEN_IDS 被配得太小。
+        rows_per_round = MATCHES_PAGE_MAX * cfg.matches_max_pages
         self.seen_cap = max(cfg.max_seen_ids, 2 * rows_per_round)
         self.seen: "OrderedDict[str, None]" = load_seen(cfg.seen_state_path, self.seen_cap)
         # 从磁盘加载到了 seen，说明这是重启续跑（不是空白首次部署）。续跑场景下
@@ -4491,7 +5287,13 @@ class _MatchMonitor:
         self.seen_save_task: "Optional[asyncio.Task[None]]" = None
         self.seen_save_again = False
         self.last_seen_save = time.monotonic()
-        self.heartbeat = dict.fromkeys(("polls", "new", "filtered", "main", "subs"), 0)
+        self.heartbeat = dict.fromkeys(
+            (
+                "polls", "new", "late", "filtered", "main", "subs",
+                "chain_logs", "chain_alerts", "chain_unknown", "chain_stale",
+            ),
+            0,
+        )
         self.heartbeat_since = time.monotonic()
         self.fail_streak = 0
         self.last_fail_at = 0.0
@@ -4506,12 +5308,17 @@ class _MatchMonitor:
     async def run(self) -> None:
         try:
             await self._first_round()
+            if self.feed is not None and not self.stop.is_set():
+                # 第一轮跑完再开：它定下了"哪些算历史成交"，链上通道只管这之后的新区块
+                self.chain_task = asyncio.create_task(self._chain_loop())
             await self._tick_loop()
             await self._wind_down()
         finally:
             # 正常收尾走到这里时两个集合都已经空了；被取消（收尾超时 / 任务被重启）时把
             # 子任务一并带走。等名字的那些告警在被取消时会先按短地址入队，不会丢。
             leftovers = [*self.polls, *self.dispatches]
+            if self.chain_task is not None:
+                leftovers.append(self.chain_task)
             for task in leftovers:
                 task.cancel()
             if leftovers:
@@ -4548,6 +5355,7 @@ class _MatchMonitor:
         stop_waiter = asyncio.create_task(self.stop.wait())
         try:
             next_tick = time.monotonic()
+            next_sweep = next_tick + REST_SWEEP_EVERY_SEC
             while not self.stop.is_set():
                 now = time.monotonic()
                 due = max(next_tick, self.pause_until)
@@ -4560,7 +5368,11 @@ class _MatchMonitor:
                         {*self.polls, stop_waiter}, return_when=asyncio.FIRST_COMPLETED,
                     )
                     continue
-                task = asyncio.create_task(self._poll_round())
+                # 隔一阵把这一拍换成深拉（见 REST_SWEEP_EVERY_SEC）：请求数不变，捞晚入库的成交
+                sweep = now >= next_sweep
+                if sweep:
+                    next_sweep = now + REST_SWEEP_EVERY_SEC
+                task = asyncio.create_task(self._poll_round(sweep=sweep))
                 self.polls.add(task)
                 task.add_done_callback(self.polls.discard)
                 # 固定节拍：下一拍从"这一拍本该开始的时刻"起算，不受请求耗时影响。
@@ -4575,6 +5387,11 @@ class _MatchMonitor:
     async def _wind_down(self) -> None:
         """stop 置位后的正常收尾（被 cancel 不会到这）：在途的轮询给一点时间跑完，
         还在等名字的告警发出去，最后把攒着的 seen 写掉。"""
+        if self.chain_task is not None:
+            # 链上通道先停：它只在等节点应答 / 等下一拍的时候才会被打断，
+            # "判重 → 标记 → 入队"是一段同步代码，不会停在半截
+            self.chain_task.cancel()
+            await asyncio.gather(self.chain_task, return_exceptions=True)
         if self.polls:
             _, late = await asyncio.wait(set(self.polls), timeout=POLL_STOP_GRACE_SEC)
             for task in late:
@@ -4593,21 +5410,32 @@ class _MatchMonitor:
 
     # ---------- 一轮轮询 ----------
 
-    async def _poll_round(self, first: bool = False) -> bool:
-        """拉一轮、处理一轮。永远不抛异常（取消除外）；返回这一轮成功与否。"""
+    async def _poll_round(self, first: bool = False, sweep: bool = False) -> bool:
+        """拉一轮、处理一轮。永远不抛异常（取消除外）；返回这一轮成功与否。
+        sweep=True 是深拉（见 REST_SWEEP_EVERY_SEC）。"""
         started = time.monotonic()
         try:
-            # 首次启动且 seen 为空时，只拉一页 seed，避免 fetch_new_matches 因为
-            # 没有"已知"事件而连翻 max_pages 把全站历史都拉下来。
+            # 首次部署（seen 是空的）：没有"已知"成交可以停下，不能按补单的规矩一路翻满
+            # max_pages 把全站历史拉下来；只 seed 深拉够得着的那一段（第一页按接口上限拉，
+            # 不够覆盖最新那笔往前 REST_SWEEP_WINDOW_SEC 秒就接着翻）。只 seed 一小页的话，
+            # 下面那些历史成交会被之后的深拉当成新的推出去。
             seeding = first and not self.resumed_from_disk
+            late: "Optional[set[str]]" = set() if sweep else None
             fetched, hit_max = await self.predict.fetch_new_matches(
                 seen_ids=self.seen,
                 page_size=self.cfg.matches_page_size,
-                max_pages=1 if seeding else self.cfg.matches_max_pages,
+                max_pages=self.cfg.matches_max_pages,
                 patient=self.patient,
+                scan_back_sec=REST_SWEEP_WINDOW_SEC if sweep or seeding else 0.0,
+                catch_up=not seeding,
+                late_ids=late,
             )
-            took = time.monotonic() - started
-            alerted = self._ingest(fetched, hit_max, first=first, seeding=seeding)
+            finished = time.monotonic()
+            took = finished - started
+            if finished - self.rest_ok_at > CHAIN_REST_GAP_SEC:
+                self.rest_ok_since = finished  # 接口刚断过一阵（失败 / 被限速暂停），从现在重新算
+            self.rest_ok_at = finished
+            alerted = self._ingest(fetched, hit_max, first=first, seeding=seeding, late_ids=late)
             if self.fail_streak:
                 LOG.info("[matches] 轮询恢复正常（之前连续失败 %d 次）", self.fail_streak)
                 self.fail_streak = 0
@@ -4707,13 +5535,15 @@ class _MatchMonitor:
         *,
         first: bool,
         seeding: bool,
+        late_ids: "Optional[set[str]]" = None,
     ) -> int:
-        """去重 → 过滤 → 分发。返回这一轮过了最低门槛的成交数（> 0 时调用方立刻把 seen 落盘）。"""
+        """去重 → 过滤 → 分发。返回这一轮过了最低门槛的成交数（> 0 时调用方立刻把 seen 落盘）。
+        late_ids：深拉捞到的、普通轮询看不到的那些（见 fetch_new_matches），只用来统计。"""
         cfg, state, seen = self.cfg, self.state, self.seen
         received_mono = time.monotonic()
         received_wall = time.time()
 
-        # seed 那一轮只拉一页、必然"翻满"，不算追不上
+        # seed 那一轮本来就不追"已知"成交，不算追不上
         if hit_max and not seeding:
             LOG.warning(
                 "fetch_new_matches 翻满 %d 页仍未追上 seen — "
@@ -4752,12 +5582,13 @@ class _MatchMonitor:
         # 后面的发送顺序都跟成交的先后一致。
         # 这里的判重不能省：重叠着跑的另一个轮询可能刚把同一笔标记过。
         fetched_n = len(fetched)
-        new_events: List[Dict[str, Any]] = []
+        # (成交, 是不是深拉才捞到的晚入库成交)
+        new_events: List[Tuple[Dict[str, Any], bool]] = []
         for eid, ev in reversed(fetched):
             if eid in seen:
                 continue
             seen[eid] = None
-            new_events.append(ev)
+            new_events.append((ev, late_ids is not None and eid in late_ids))
         new_n = len(new_events)
         if new_n:
             self.seen_dirty = True
@@ -4770,27 +5601,24 @@ class _MatchMonitor:
         # notional 在这里算一次，随事件一路传到 _dispatch_match，不再重复解析。
         # 绝大多数轮次没有新成交，那时连最低门槛都不用算。
         min_threshold = state.threshold_usdt
-        # (成交, 金额, 成交 → 拉到 的秒数；时间戳缺失为 None)
-        fresh: List[Tuple[Dict[str, Any], Decimal, Optional[float]]] = []
+        # (成交, 金额, 成交 → 拉到 的秒数（时间戳缺失为 None）, 是不是深拉捞到的晚入库成交)
+        fresh: List[Tuple[Dict[str, Any], Decimal, Optional[float], bool]] = []
+        late_n = 0
         if new_events:
-            for _cid, _info in state.subscribers.items():
-                # Telegram 已拒收的订阅者、主频道残留的订阅条目都不会被分发，
-                # 不参与拉低门槛
-                if _info.get("unreachable") or _cid == state.main_chat_id:
-                    continue
-                try:
-                    sub_th = Decimal(str(_info.get("threshold_usdt", "0")))
-                    if sub_th > 0 and sub_th < min_threshold:
-                        min_threshold = sub_th
-                except (InvalidOperation, ValueError, TypeError):
-                    continue
+            min_threshold = self._min_threshold()
             feed_lag = self.perf.feed_lag
-            for ev in new_events:
+            chained = self.feed is not None
+            for ev, late in new_events:
                 ts = parse_iso_ts(ev.get("executedAt") or ev.get("createdAt"))
                 lag = received_wall - ts.timestamp() if ts is not None else None
                 # 启动后第一轮拉到的是停机期间 / 历史的成交，不算进"出数延迟"的统计
                 if lag is not None and not first:
                     feed_lag.append((received_mono, lag))
+                if late:
+                    late_n += 1
+                    self.perf.late_rows.append(received_mono)
+                if chained and self._chain_handled(ev, received_mono):
+                    continue  # 这笔交易的告警已经由链上通道发过了
                 try:
                     notional = event_value_usdt(ev, cfg)
                 except Exception:
@@ -4799,7 +5627,7 @@ class _MatchMonitor:
                     LOG.exception("[matches] 成交金额解码异常，跳过这一笔")
                     continue
                 if notional >= min_threshold:
-                    fresh.append((ev, notional, lag))
+                    fresh.append((ev, notional, lag, late))
         filtered_n = len(fresh)
 
         # 实时性过滤：丢掉 executedAt 距 now 超过 max_alert_age_sec 的事件。
@@ -4845,8 +5673,8 @@ class _MatchMonitor:
         elif fresh:
             # fresh 已经是"旧 → 新"，按成交先后入队。
             batch = [
-                (ev, notional, AlertTrace(executed_lag=lag, seen_at=received_mono))
-                for ev, notional, lag in fresh
+                (ev, notional, AlertTrace(executed_lag=lag, seen_at=received_mono, late=late))
+                for ev, notional, lag, late in fresh
             ]
             self._alert(batch, round_info)
         else:
@@ -4860,12 +5688,38 @@ class _MatchMonitor:
         hb = self.heartbeat
         hb["polls"] += 1
         hb["new"] += new_n
+        hb["late"] += late_n
         # 首次启动只记不发的那一轮不算进"过阈值"，不然第一行心跳会对不上入队数
         if should_alert:
             hb["filtered"] += filtered_n
+        if self.chain_unconfirmed:
+            if hit_max:
+                # 接口这一轮翻满了页还没追上，中间有一段成交它再也不会返回了：
+                # 之前链上发的那些没法核对，不再跟踪（不然到点会被误报成"没确认"）
+                self.chain_unconfirmed.clear()
+            else:
+                self._sweep_unconfirmed(received_mono)
         if received_mono - self.heartbeat_since >= MONITOR_HEARTBEAT_SEC:
             self._log_heartbeat(received_mono)
         return filtered_n
+
+    def _min_threshold(self) -> Decimal:
+        """全局阈值和所有订阅者各自的阈值里最低的那个。成交额过了它才值得往下走，
+        到分发时再按每个接收方自己的门槛筛一遍。"""
+        state = self.state
+        min_threshold = state.threshold_usdt
+        for _cid, _info in state.subscribers.items():
+            # Telegram 已拒收的订阅者、主频道残留的订阅条目都不会被分发，
+            # 不参与拉低门槛
+            if _info.get("unreachable") or _cid == state.main_chat_id:
+                continue
+            try:
+                sub_th = Decimal(str(_info.get("threshold_usdt", "0")))
+                if sub_th > 0 and sub_th < min_threshold:
+                    min_threshold = sub_th
+            except (InvalidOperation, ValueError, TypeError):
+                continue
+        return min_threshold
 
     def _log_heartbeat(self, now: float) -> None:
         hb = self.heartbeat
@@ -4873,14 +5727,16 @@ class _MatchMonitor:
         rtt = self.perf.summarize(self.perf.poll_rtt, span, now)
         lag = self.perf.summarize(self.perf.feed_lag, span, now)
         LOG.info(
-            "[matches] 心跳：近 %.0fs 轮询 %d 次%s，新成交 %d 条%s，"
-            "过阈值 %d 条 → 入队 main=%d subs=%d；待发 %d 条",
+            "[matches] 心跳：近 %.0fs 轮询 %d 次%s，新成交 %d 条%s%s，"
+            "过阈值 %d 条 → 入队 main=%d subs=%d；待发 %d 条%s",
             span, hb["polls"],
             f"（往返中位 {rtt['p50'] * 1000:.0f}ms）" if rtt else "",
             hb["new"],
             f"（成交→拉到 中位 {lag['p50']:.2f}s）" if lag else "",
+            f"，其中 {hb['late']} 条入库晚、排到了第一页后面，靠深拉补到" if hb["late"] else "",
             hb["filtered"], hb["main"], hb["subs"],
             self.tg.pending_alerts(),
+            self._chain_heartbeat(span, now) if self.feed is not None else "",
         )
         self.heartbeat = dict.fromkeys(hb, 0)
         self.heartbeat_since = now
@@ -4890,7 +5746,7 @@ class _MatchMonitor:
     def _alert(
         self,
         batch: List[Tuple[Dict[str, Any], Decimal, AlertTrace]],
-        round_info: Tuple[int, int, int, Decimal, int],
+        round_info: Any,
     ) -> None:
         """把一批过阈值的成交送去分发。钱包显示名已在缓存里的立刻入队；
         要现查名字的那几笔转到后台，最多等 USERNAME_WAIT_SEC，不拖住别的成交和轮询。
@@ -4923,7 +5779,7 @@ class _MatchMonitor:
         self,
         group: List[Tuple[Dict[str, Any], Decimal, AlertTrace]],
         signers: "set[str]",
-        round_info: Tuple[int, int, int, Decimal, int],
+        round_info: Any,
     ) -> None:
         started = time.monotonic()
         try:
@@ -4941,9 +5797,10 @@ class _MatchMonitor:
     def _dispatch_group(
         self,
         group: List[Tuple[Dict[str, Any], Decimal, AlertTrace]],
-        round_info: Tuple[int, int, int, Decimal, int],
+        round_info: Any,
         name_wait: float = 0.0,
     ) -> None:
+        """round_info 只用来写日志：接口那一轮的统计（元组），或者链上那一批的描述（字符串）。"""
         sent_main = 0
         sent_subs = 0
         worst_lag: Optional[float] = None
@@ -4964,6 +5821,14 @@ class _MatchMonitor:
                 )
         self.heartbeat["main"] += sent_main
         self.heartbeat["subs"] += sent_subs
+        if isinstance(round_info, str):
+            LOG.info(
+                "[chain] %s → 入队 main=%d subs=%d/%d｜出块→读到 %s，等名字 %.0fms",
+                round_info, sent_main, sent_subs, len(self.state.subscribers),
+                f"{worst_lag:.2f}s" if worst_lag is not None else "?",
+                name_wait * 1000,
+            )
+            return
         fetched_n, new_n, filtered_n, min_threshold, fresh_n = round_info
         LOG.info(
             "[matches] fetched=%d new=%d filtered=%d(min_th=$%s) fresh=%d"
@@ -4974,6 +5839,296 @@ class _MatchMonitor:
             name_wait * 1000,
         )
 
+    # ---------- 链上直连 ----------
+
+    def _learn_tokens(self, ev: Dict[str, Any]) -> None:
+        """从接口返回的一笔成交里，记下它那个市场各个 outcome 的链上 token id。
+        链上日志里只有 token id，靠这张表才知道是哪个市场、哪个选项。
+
+        outcome 的名字有两个来源，写法不一定一样（体育类市场：成交方带的是 "Celtics" / "Over"，
+        市场自带的列表里是 "BOS" / "Over 212.5"）。卡片用的是成交方带的那个，所以以它为准，
+        每次都按最新的记（市场改了标题也跟着变）；市场列表只用来补上"还没人成交过"的那一边
+        （名字按 party_outcome_name 换成成交方的写法），等它有了成交再换成成交方给的。
+        """
+        market = ev.get("market")
+        if not isinstance(market, dict):
+            return
+        known = self.token_markets
+        slim: Optional[Dict[str, Any]] = None
+        makers = ev.get("makers")
+        parties = [ev.get("taker"), *(makers if isinstance(makers, list) else ())]
+        listed = market.get("outcomes")
+        for exact, outcomes in (
+            (True, [p.get("outcome") for p in parties if isinstance(p, dict)]),
+            (False, listed if isinstance(listed, list) else ()),
+        ):
+            for outcome in outcomes:
+                if not isinstance(outcome, dict):
+                    continue
+                token = str(outcome.get("onChainId") or "")
+                if not token or (not exact and token in known):
+                    continue
+                if slim is None:
+                    slim = {key: market[key] for key in _CHAIN_MARKET_KEYS if market.get(key) is not None}
+                known[token] = (
+                    slim,
+                    {
+                        "name": outcome.get("name") if exact else party_outcome_name(outcome),
+                        "indexSet": outcome.get("indexSet"),
+                        "onChainId": token,
+                    },
+                    exact,
+                )
+        while len(known) > CHAIN_TOKEN_CACHE_MAX:
+            del known[next(iter(known))]
+
+    def _chain_handled(self, ev: Dict[str, Any], now: float) -> bool:
+        """链上直连开着时，接口拉到的每笔新成交都先过这里：学它的市场、记下交易哈希，
+        并回答"这笔交易的告警是不是已经由链上通道发过了"（发过 → 接口这边不再发）。"""
+        self._learn_tokens(ev)
+        tx = extract_tx_hash(ev).lower()
+        if not _TX_HASH_RE.fullmatch(tx):
+            # 两条通道靠交易哈希认出"是同一笔"。接口哪天不给了（或者给的不是链上的哈希），
+            # 就没法去重，继续读链只会每单发两遍 —— 停掉链上通道，退回只走接口。
+            feed = self.feed
+            if feed is not None and not feed.disabled:
+                feed.disabled = "接口返回的成交不带交易哈希，没法和链上去重"
+                LOG.error("[chain] %s。链上直连已停用，告警只走 Predict 接口", feed.disabled)
+            return False
+        if tx not in self.rest_txs:
+            self.rest_txs[tx] = now
+            if len(self.rest_txs) > CHAIN_TX_MEMORY:
+                self.rest_txs.popitem(last=False)
+            chain_at = self.chain_txs.get(tx)
+            if chain_at is not None:
+                self.perf.chain_lead.append((now, now - chain_at))
+        if ("tx:" + tx) not in self.seen:
+            return False
+        self.chain_unconfirmed.pop(tx, None)
+        return True
+
+    async def _chain_warmup(self) -> None:
+        """开始读链之前，把最近几百笔成交过一遍，先认识一批正在交易的市场。
+        不是必须的：没认识的市场，头一笔成交由接口发，同时也就认识了。所以失败了不重试。"""
+        after: Optional[str] = None
+        try:
+            for _ in range(CHAIN_WARMUP_PAGES):
+                params: Dict[str, Any] = {"first": MATCHES_PAGE_MAX}
+                if after:
+                    params["after"] = after
+                data = await self.predict.get("/v1/orders/matches", params=params, patient=True)
+                rows = data.get("data") or []
+                for ev in rows:
+                    if isinstance(ev, dict):
+                        self._learn_tokens(ev)
+                after = data.get("cursor") or (data.get("pageInfo") or {}).get("endCursor")
+                if not after or len(rows) < MATCHES_PAGE_MAX:
+                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOG.info("[chain] 预热市场表没跑完（%s），不影响使用", type(exc).__name__)
+
+    async def _chain_loop(self) -> None:
+        """链上通道的轮询：一次只发一个请求、按固定节拍；出错由 ChainFeed 记账和退避。
+        这里出任何岔子都只影响链上通道自己，接口轮询那条通道不受牵连。"""
+        feed = self.feed
+        assert feed is not None
+        try:
+            await self._chain_poll_forever(feed)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # 循环里该兜的都兜了，走到这里是代码有 bug。没人等这个任务的结果，不记下来的话
+            # 链上通道就悄悄没了：写日志，并标成停用，/speed 和心跳里都看得到。
+            feed.disabled = "链上通道内部出错，详见日志"
+            LOG.exception("[chain] 链上通道意外退出，已停用，告警只走 Predict 接口")
+
+    async def _chain_poll_forever(self, feed: ChainFeed) -> None:
+        interval = self.cfg.chain_poll_interval_sec
+        feed.forget_position()
+        await self._chain_warmup()
+        LOG.info(
+            "[chain] 链上直连已开启：节点 %s，每 %gs 读一次官方交易所合约的成交日志（已认识 %d 个市场选项）",
+            feed.host, interval, len(self.token_markets),
+        )
+        next_tick = time.monotonic()
+        while not self.stop.is_set() and not feed.disabled:
+            now = time.monotonic()
+            due = max(next_tick, feed.pause_until)
+            if now < due:
+                await _sleep_or_stop(self.stop, due - now)
+                continue
+            try:
+                logs = await feed.poll()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                feed.note_failure(exc)
+            else:
+                feed.note_ok()
+                if logs:
+                    try:
+                        self._chain_ingest(logs)
+                    except Exception:
+                        LOG.exception("[chain] 处理链上日志出错（这一批留给接口发）")
+            # 固定节拍；请求比间隔还慢时紧接着发下一个，不重叠也不补发
+            next_tick = max(next_tick + interval, time.monotonic())
+
+    def _chain_ingest(self, logs: List[Dict[str, Any]]) -> None:
+        """处理节点新给的一批日志：解码 → 去重 → 过阈值的拼成事件送去分发。
+        和接口那边的 _ingest 一样是一段不含 await 的同步代码，两边的"判重 + 标记"不会交错。"""
+        hb = self.heartbeat
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        # 按交易分组。同一笔交易的日志在同一个区块里，节点一定一起给
+        by_tx: Dict[str, List[ChainTrade]] = {}
+        for lg in logs:
+            if lg.get("removed"):
+                tx = str(lg.get("transactionHash") or "").lower()
+                if tx in self.chain_unconfirmed:
+                    LOG.warning(
+                        "[chain] 区块重组：已发告警的成交 tx=%s 所在的区块被换掉了。"
+                        "交易通常会被重新打包（不会再发一遍）；一直没被打包的话稍后会再报一条", tx,
+                    )
+                continue
+            trade = parse_orders_matched(lg)
+            if trade is None:
+                continue
+            if trade.block_ts is None:
+                # 没有出块时间，就分不清这条日志是刚发生的、还是节点落后 / 追块时吐出来的老成交，
+                # 卡片上的成交时间和延迟也没处来。这种节点不用。
+                feed = self.feed
+                if feed is not None and not feed.disabled:
+                    feed.disabled = "节点给的日志不带出块时间（blockTimestamp），没法判断成交的新旧"
+                    LOG.error(
+                        "[chain] %s。链上直连已停用，告警只走 Predict 接口；换一个节点（BSC_RPC_URL）后重启",
+                        feed.disabled,
+                    )
+                return
+            by_tx.setdefault(trade.tx, []).append(trade)
+        if not by_tx:
+            return
+        hb["chain_logs"] += sum(len(trades) for trades in by_tx.values())
+
+        min_threshold = self._min_threshold()
+        batch: List[Tuple[Dict[str, Any], Decimal, AlertTrace]] = []
+        claimed: List[str] = []
+        for tx, trades in by_tx.items():
+            try:
+                picked = self._chain_pick(tx, trades, min_threshold, now_mono, now_wall)
+            except Exception:
+                LOG.exception("[chain] 解析链上成交出错 tx=%s（留给接口发）", tx)
+                continue
+            if picked:
+                claimed.append(tx)
+                batch.extend(picked)
+        while len(self.chain_txs) > CHAIN_TX_MEMORY:
+            self.chain_txs.popitem(last=False)
+        if not batch:
+            return
+
+        # 先标记、再入队，中间没有会失败的步骤：标记了就一定发出去，
+        # 接口稍后拉到同一笔交易时看到标记就不再发。
+        for tx in claimed:
+            self.seen["tx:" + tx] = None
+            self.chain_unconfirmed[tx] = now_mono
+        self.seen_dirty = True
+        hb["filtered"] += len(batch)
+        hb["chain_alerts"] += len(batch)
+        self._alert(batch, f"日志 {len(logs)} 条，过阈值 {len(batch)} 笔(min_th=${min_threshold})")
+        self._request_seen_save()  # 有告警发出去 → 立刻落盘，重启后接口那边才不会补发一遍
+
+    def _chain_pick(
+        self,
+        tx: str,
+        trades: List[ChainTrade],
+        min_threshold: Decimal,
+        now_mono: float,
+        now_wall: float,
+    ) -> List[Tuple[Dict[str, Any], Decimal, AlertTrace]]:
+        """一笔交易里的成交，哪些该由链上通道发。返回空列表 = 这笔交易链上不管，留给接口。"""
+        cfg, perf = self.cfg, self.perf
+        rest_at = self.rest_txs.get(tx)
+        if rest_at is not None:
+            # 接口先拉到了（节点这会儿落后）：已经按接口那边的流程处理过
+            perf.chain_lead.append((now_mono, rest_at - now_mono))
+            return []
+        if tx in self.chain_txs or ("tx:" + tx) in self.seen:
+            return []  # 处理过了：区块重组后交易被重新打包，或者 bot 重启前发过
+        self.chain_txs[tx] = now_mono
+
+        block_ts = trades[0].block_ts
+        if block_ts is None:
+            return []  # _chain_ingest 已经拦过，这里只是不让类型为 None 的值往下走
+        lag = now_wall - block_ts
+        perf.chain_lag.append((now_mono, lag))
+        # 出块时间和本机时间对不上（太旧，或者跑到了未来）的都不发
+        if abs(lag) > CHAIN_MAX_AGE_SEC or (0 < cfg.max_alert_age_sec < lag):
+            self.heartbeat["chain_stale"] += len(trades)
+            return []
+
+        usdt_scale = Decimal(10) ** cfg.usdt_wei_decimals
+        big: List[Tuple[ChainTrade, Decimal]] = []
+        for trade in trades:
+            notional = (Decimal(trade.usdt_wei) / usdt_scale).quantize(USDT_DUST)
+            if notional >= min_threshold:
+                big.append((trade, notional))
+        if not big:
+            return []
+        # 去重是按交易哈希做的，所以一笔交易要么由链上把该发的都发了、要么整笔留给接口：
+        # 过了阈值的成交里只要有一条认不出市场，就整笔留给接口。
+        known = [self.token_markets.get(trade.token_id) for trade, _ in big]
+        if any(hit is None for hit in known):
+            perf.chain_miss.append((now_mono, float(max(notional for _, notional in big))))
+            self.heartbeat["chain_unknown"] += 1
+            return []
+        out: List[Tuple[Dict[str, Any], Decimal, AlertTrace]] = []
+        for (trade, notional), hit in zip(big, known):
+            if hit is None:
+                continue
+            event = chain_trade_event(trade, hit[0], hit[1], notional, cfg)
+            out.append((event, notional, AlertTrace(executed_lag=lag, seen_at=now_mono, source="chain")))
+        return out
+
+    def _sweep_unconfirmed(self, now: float) -> None:
+        """链上发过告警的成交，过了 CHAIN_CONFIRM_SEC 还没在接口里出现的，报一条日志、不再跟踪。
+
+        只算"接口一直通着"的时间：接口自己断过的话（失败 / 被限速暂停），从它恢复时重新算，
+        不然接口一恢复就会把断线期间的告警全报成"没确认"。"""
+        for tx, sent_at in list(self.chain_unconfirmed.items()):
+            waited = now - max(sent_at, self.rest_ok_since)
+            if waited < CHAIN_CONFIRM_SEC:
+                continue
+            del self.chain_unconfirmed[tx]
+            self.perf.chain_orphans.append((now, now - sent_at))
+            LOG.warning(
+                "[chain] 链上已发告警的成交 tx=%s，过了 %.0fs 还没出现在 Predict 接口里："
+                "所在区块可能被重组丢掉了（这笔单最后没成交），也可能只是接口没收录",
+                tx, now - sent_at,
+            )
+
+    def _chain_heartbeat(self, span: float, now: float) -> str:
+        """心跳日志里链上通道的那一段。"""
+        feed, hb, perf = self.feed, self.heartbeat, self.perf
+        assert feed is not None
+        if feed.disabled:
+            return f"｜链上：已停用（{feed.disabled}）"
+        parts = [f"日志 {hb['chain_logs']} 条", f"先发 {hb['chain_alerts']} 笔"]
+        if hb["chain_unknown"]:
+            parts.append(f"{hb['chain_unknown']} 笔大单的市场还没见过（留给接口发了）")
+        if hb["chain_stale"]:
+            parts.append(f"{hb['chain_stale']} 条到得太晚没用（节点落后，或者本机时钟不准）")
+        lead = perf.summarize(perf.chain_lead, span, now)
+        if lead:
+            parts.append(f"比接口早 中位 {lead['p50']:.2f}s")
+        rtt = perf.summarize(perf.chain_rtt, span, now)
+        if rtt:
+            parts.append(f"节点往返 {rtt['p50'] * 1000:.0f}ms")
+        if not feed.healthy and feed.last_error:
+            parts.append(f"节点这会儿不通（{feed.last_error}）")
+        return "｜链上：" + "，".join(parts)
+
 
 async def monitor_matches(
     cfg: Config,
@@ -4981,8 +6136,9 @@ async def monitor_matches(
     predict: Predict,
     tg: Telegram,
     stop: asyncio.Event,
+    feed: Optional[ChainFeed] = None,
 ) -> None:
-    await _MatchMonitor(cfg, state, predict, tg, stop).run()
+    await _MatchMonitor(cfg, state, predict, tg, stop, feed).run()
 
 
 # -------------------- 每小时摘要 --------------------
@@ -5211,6 +6367,8 @@ async def main() -> None:
         "启动配置: threshold=%s poll=%ss subscribers=%d",
         cfg.threshold_usdt, cfg.poll_interval_sec, len(state.subscribers),
     )
+    if not cfg.bsc_rpc_url:
+        LOG.info("链上直连没有开启（BSC_RPC_URL 没填），告警只走 Predict 接口")
 
     # 持久化路径自检：试着原子写一个 probe 文件。Railway 没挂 volume 时会失败，
     # 提早报警避免静默丢订阅者/seen/阈值。
@@ -5267,11 +6425,22 @@ async def main() -> None:
         limits=httpx.Limits(max_keepalive_connections=16, max_connections=32, keepalive_expiry=120),
         headers=headers,
     )
-    async with client, predict_client:
+    # - 链上直连（设了 BSC_RPC_URL 才有）：一次只有一个请求在途，同样走 HTTP/1.1，单独一个
+    #   连接池，节点那头卡住不会占掉 Predict / Telegram 的连接。
+    chain_client: Optional[httpx.AsyncClient] = None
+    if cfg.bsc_rpc_url:
+        chain_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(5.0),
+            http2=False,
+            limits=httpx.Limits(max_keepalive_connections=2, max_connections=4, keepalive_expiry=120),
+            headers=headers,
+        )
+    async with client, predict_client, (chain_client or contextlib.nullcontext()):
         perf = SpeedStats()  # 各环节耗时的滚动统计，/speed 读它
         tg = Telegram(cfg, client, perf)
         predict = Predict(cfg, predict_client, perf)
-        bot = TelegramBot(cfg, state, tg, client, predict)
+        feed = ChainFeed(cfg.bsc_rpc_url, chain_client, perf) if chain_client is not None else None
+        bot = TelegramBot(cfg, state, tg, client, predict, feed)
 
         def _on_chat_unreachable(chat_id: str, reason: str) -> None:
             # Telegram 明确拒收的订阅者（拉黑 / 注销 / 被踢）：打上标记，之后的 fanout
@@ -5291,7 +6460,8 @@ async def main() -> None:
         await tg.send(
             f"{t(state, 'match_started')}\n"
             f"{t(state, 'threshold')}: <b>${fmt_decimal(state.threshold_usdt, 2)} USDT</b>\n"
-            f"Mode: <code>matches</code> ｜ Poll: <code>{cfg.poll_interval_sec}s</code>\n"
+            f"Mode: <code>matches</code> ｜ Poll: <code>{cfg.poll_interval_sec}s</code>"
+            f"{' ｜ Chain: <code>on</code>' if feed is not None else ''}\n"
             f"{t(state, 'open_menu_hint')}",
             silent=True,
             reply_markup=_persistent_keyboard(),
@@ -5302,7 +6472,7 @@ async def main() -> None:
 
         # 成交大单监控（始终运行，盘口监控已移除）。
         monitor_task = _spawn(
-            "monitor_matches", lambda: monitor_matches(cfg, state, predict, tg, stop),
+            "monitor_matches", lambda: monitor_matches(cfg, state, predict, tg, stop, feed),
         )
         # 菜单/命令处理任务，与监控任务并行。
         bot_task = _spawn("telegram_bot", lambda: bot.run(stop))

@@ -1149,6 +1149,14 @@ class Board:
         self._save_lock = asyncio.Lock()
         self._sub_lock = threading.Lock()            # 读旧快照的线程也会登记细分
         self.persist_ok = self._prepare_dir()
+        # 在 Railway 上却没挂 Volume：能写，但每次重新部署都清空，网页上提示一句
+        self.ephemeral = self.persist_ok and storage_is_ephemeral(self.cfg.data_dir)
+        if self.ephemeral:
+            LOG.warning(
+                "[board] 榜单目录 %s 不在 Volume 上：Railway 每次重新部署都会清空，之前几天的榜单和"
+                "异常地址的账会丢，重启后还要从头补当天的成交。在 Railway 里给这个服务挂一个 Volume，"
+                "挂载路径填 %s", self.cfg.data_dir, volume_hint(self.cfg.data_dir),
+            )
         if load_state and self.persist_ok:
             self._load_state()
         if plan:
@@ -2453,6 +2461,8 @@ class Board:
             "wallets": len(self.days.get(today) or {}),
             "open_positions": len(self.pos),
             "persist": self.persist_ok,
+            "ephemeral": self.ephemeral,
+            "volume_path": volume_hint(self.cfg.data_dir) if self.ephemeral else "",
             "live": bool(self.watermark) and time.time() - self.watermark < 300,
             "watermark": self.watermark,
         }
@@ -3053,19 +3063,39 @@ async def _sleep_or_stop(stop: asyncio.Event, seconds: float) -> None:
 
 # ---------------------------------------------------------------- 管理员登录
 #
-# 网页只对管理员开放。管理员在 Telegram 里私聊 bot 发 /board，拿到一条 15 分钟内有效的登录链接
-# （/login?t=…），点开后服务器发一个 7 天的会话 cookie，再跳回首页、把链接里的 t 去掉。
-# 链接和 cookie 都是"Telegram 用户 id + 到期时间"加 HMAC 签名，服务器不存会话；每个请求都
-# 重新问一遍"这个 id 现在还是不是管理员"，从 ALLOWED_USER_IDS 里删掉的人重启后立刻进不来。
+# 网页只对管理员开放，两种登录办法：
+#   - 密码：Railway 变量里设 BOARD_PASSWORD，直接打开看板网址、输一次密码；
+#   - Telegram：ALLOWED_USER_IDS 里的人私聊 bot 发 /board，点 15 分钟内有效的登录链接（/login?t=…）。
+# 登录后服务器发一个会话 cookie，一年有效；签发满一天后再打开，就换一张新的、从这次打开重新算一年，
+# 所以一年里打开过一次就一直不用再登录。
+# 链接和 cookie 都是"用户 id + 到期时间"加 HMAC 签名，服务器不存会话：
+#   - Telegram 登录的会话，每个请求都重新问一遍"这个 id 现在还是不是管理员"，从 ALLOWED_USER_IDS
+#     里删掉的人，重新部署后就进不来；
+#   - 密码登录的会话，签名密钥里混着密码：改掉或删掉 BOARD_PASSWORD，用旧密码登录的浏览器全部失效；
+#   - 改 BOARD_KEY，两种会话全部失效。
 
 SESSION_COOKIE = "pb_session"
 LOGIN_TTL_SEC = 15 * 60
-SESSION_TTL_SEC = 7 * 86400
+SESSION_TTL_SEC = 365 * 86400      # 浏览器对 cookie 有效期有上限（Chrome 是 400 天），一年在上限以内
+SESSION_RENEW_SEC = 86400          # 会话签发满这么久，再打开时换一张新的
+PASSWORD_MIN_LEN = 8
+PASSWORD_UID = 0                   # 密码登录的会话没有 Telegram id，记 0（Telegram 的用户 id 都是正数）
+# 密码输错限流：全站 10 分钟里最多错 10 次，满了就等最早那次过 10 分钟，这期间输对了也不收，
+# 不然限流挡不住猜密码。按全站算、不按 IP：请求头里的 IP 客户端自己也能填。
+# 这样一天最多猜 1440 次；被人故意输错占满时，已经登录的浏览器和 Telegram 登录链接照常能用。
+LOGIN_FAIL_LIMIT = 10
+LOGIN_FAIL_WINDOW_SEC = 600.0
+LOGIN_BODY_MAX = 4096
 
 
 def board_secret(seed: str) -> bytes:
     """签名用的密钥：从 BOARD_KEY（没设就是 bot token）派生，不直接拿 token 去签。"""
     return hmac.new(seed.encode(), b"predict-board-login-v1", hashlib.sha256).digest()
+
+
+def password_secret(secret: bytes, password: str) -> bytes:
+    """密码登录的会话用的签名密钥：上面的密钥再混进密码的哈希，换了密码，旧会话就验不过了。"""
+    return hmac.new(secret, b"password|" + hashlib.sha256(password.encode()).digest(), hashlib.sha256).digest()
 
 
 def _b64(raw: bytes) -> str:
@@ -3094,6 +3124,37 @@ def check_token(secret: bytes, kind: str, token: str, now: Optional[float] = Non
     return int(parts[0])
 
 
+def token_exp(token: str) -> int:
+    """令牌里写的到期时间（只在验过签名之后用）。"""
+    try:
+        return int(token.split(".")[1])
+    except (IndexError, ValueError):
+        return 0
+
+
+class LoginLimiter:
+    """密码输错限流，全站一个桶：窗口里错满 limit 次就先别试了。"""
+
+    def __init__(self, limit: int = LOGIN_FAIL_LIMIT, window: float = LOGIN_FAIL_WINDOW_SEC) -> None:
+        self.limit = limit
+        self.window = window
+        self.fails: Deque[float] = deque(maxlen=limit)
+
+    def wait(self, now: Optional[float] = None) -> float:
+        """还要等几秒才能再试；0 = 现在就能试。"""
+        now = time.monotonic() if now is None else now
+        while self.fails and self.fails[0] <= now - self.window:
+            self.fails.popleft()
+        if len(self.fails) < self.limit:
+            return 0.0
+        return max(1.0, self.fails[0] + self.window - now)
+
+    def fail(self, now: Optional[float] = None) -> int:
+        """记一次输错，返回窗口里一共错了几次。"""
+        self.fails.append(time.monotonic() if now is None else now)
+        return len(self.fails)
+
+
 def _cookie(headers: Dict[str, str], name: str) -> str:
     for part in headers.get("cookie", "").split(";"):
         k, _, v = part.strip().partition("=")
@@ -3102,22 +3163,98 @@ def _cookie(headers: Dict[str, str], name: str) -> str:
     return ""
 
 
-_LOCKED_PAGE = (
-    "<!doctype html><html lang=zh-CN><meta charset=utf-8>"
-    "<meta name=viewport content='width=device-width, initial-scale=1'><title>Predict 盈亏榜 · 管理员</title>"
-    "<body style='font:16px/1.6 system-ui,sans-serif;max-width:32em;margin:12vh auto;padding:0 1.2em'>"
-    "<h1 style='font-size:20px'>{title}</h1><p>{body}</p></body></html>"
+# 锁着的页面（没登录时看到的）。没有脚本；密码框按 POST 提交到 /login。
+_LOCKED_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+_LOCKED_HEAD = (
+    "<!doctype html><html lang=zh-CN><head><meta charset=utf-8>"
+    "<meta name=viewport content='width=device-width, initial-scale=1'>"
+    "<meta name=color-scheme content='light dark'><meta name=referrer content=no-referrer>"
+    "<title>Predict 盈亏榜 · 管理员登录</title><style>"
+    ":root{--page:#f9f9f9;--surface:#fff;--ink:#191919;--ink-2:#666;--border:rgba(11,11,11,.14);"
+    "--accent:#257de0;--down:#c62828}"
+    "@media (prefers-color-scheme:dark){:root{--page:#0b0b0b;--surface:#191919;--ink:#efefef;--ink-2:#9c9c9c;"
+    "--border:rgba(255,255,255,.16);--accent:#338ced;--down:#ff6b6b}}"
+    "*{box-sizing:border-box}"
+    "body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px 16px;"
+    "background:var(--page);color:var(--ink);"
+    "font:15px/1.6 system-ui,-apple-system,'Segoe UI','PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif}"
+    "main{width:100%;max-width:360px;background:var(--surface);border:1px solid var(--border);"
+    "border-radius:14px;padding:24px 20px}"
+    "h1{font-size:19px;line-height:1.35;margin:0 0 6px}"
+    "p{margin:0 0 14px;color:var(--ink-2);font-size:14px}"
+    "label{display:block;font-size:13px;color:var(--ink-2);margin-bottom:6px}"
+    "input{width:100%;font:inherit;font-size:16px;padding:10px 12px;border:1px solid var(--border);"
+    "border-radius:10px;background:var(--page);color:var(--ink)}"
+    "input:focus{outline:2px solid var(--accent);outline-offset:1px}"
+    "button{width:100%;margin-top:12px;font:inherit;font-weight:600;padding:10px 12px;border:0;"
+    "border-radius:10px;background:var(--accent);color:#fff;cursor:pointer}"
+    "p.err{color:var(--down);margin:10px 0 0}"
+    "p.alt{margin:16px 0 0;font-size:13px}"
+    "</style></head><body><main>"
+)
+_LOCKED_FORM = (
+    "<form method=post action=/login>"
+    "<input type=text name=username autocomplete=username value='管理员' hidden>"
+    "<label for=pw>密码</label>"
+    "<input id=pw name=password type=password autocomplete=current-password required autofocus>"
+    "<button type=submit>登录</button>{error}</form>"
 )
 
 
-def _locked_page(title: str, body: str) -> bytes:
-    return _LOCKED_PAGE.format(title=_html(title), body=_html(body)).encode()
+def _locked_page(title: str, body: str, *, form: bool = False, error: str = "", alt: str = "") -> bytes:
+    parts = [_LOCKED_HEAD, f"<h1>{_html(title)}</h1>"]
+    if body:
+        parts.append(f"<p>{_html(body)}</p>")
+    if form:
+        parts.append(_LOCKED_FORM.format(error=f"<p class=err>{_html(error)}</p>" if error else ""))
+    elif error:
+        parts.append(f"<p class=err>{_html(error)}</p>")
+    if alt:
+        parts.append(f"<p class=alt>{_html(alt)}</p>")
+    parts.append("</main></body></html>")
+    return "".join(parts).encode()
+
+
+# ---------------------------------------------------------------- 存盘位置
+
+def _mount_point(path: str) -> Optional[str]:
+    """path 落在哪个挂载点上（读 /proc/self/mountinfo，取最长的前缀）；读不到返回 None。"""
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as f:
+            points = [fields[4].replace("\\040", " ") for fields in (line.split() for line in f) if len(fields) > 4]
+    except OSError:
+        return None
+    real = os.path.realpath(path)
+    best: Optional[str] = None
+    for p in points:
+        if (real == p or real.startswith(p.rstrip("/") + "/")) and (best is None or len(p) > len(best)):
+            best = p
+    return best
+
+
+def volume_hint(path: str) -> str:
+    """提示用户把 Volume 挂到哪儿：默认的 /data/… 就说 /data，自己改过路径的说那个目录。"""
+    real = os.path.abspath(path or ".")
+    return "/data" if real == "/data" or real.startswith("/data/") else real
+
+
+def storage_is_ephemeral(path: str) -> bool:
+    """在 Railway 上跑、而且 path 落在容器自己的文件系统里（没挂 Volume）：每次重新部署都会清空。
+    判断不了的（不在 Railway 上、读不到挂载表）一律当没问题，不乱报。"""
+    if not path or not any(k.startswith("RAILWAY_") for k in os.environ):
+        return False
+    vol = (os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or "").strip()
+    real = os.path.realpath(path)
+    if vol and (real == os.path.realpath(vol) or real.startswith(os.path.realpath(vol).rstrip("/") + "/")):
+        return False
+    return _mount_point(path) == "/"
 
 
 # ---------------------------------------------------------------- 网页
 
 class BoardServer:
-    """看板网页 + JSON 接口，只对管理员开放（见上面"管理员登录"）。只认 GET / HEAD 和固定的几个路径。
+    """看板网页 + JSON 接口，只对管理员开放（见上面"管理员登录"）。只认 GET / HEAD 和固定的几个路径，
+    外加密码登录的 POST /login。
 
     极简 HTTP/1.1：每个请求一个连接（Connection: close），读请求头最多 10 秒、16KB。
     Railway 前面有自己的代理做 TLS 和长连接，这里不需要更多。"""
@@ -3126,13 +3263,24 @@ class BoardServer:
 
     def __init__(
         self, board: Board, *, port: int, secret: bytes, is_admin: Callable[[int], bool],
-        host: Optional[str] = None,
+        host: Optional[str] = None, password: str = "", telegram_login: bool = True,
     ) -> None:
         self.board = board
         self.port = port
         self.host = host
         self.secret = secret
         self.is_admin = is_admin
+        # 锁着的页面上要不要提"Telegram 里发 /board"（没设管理员名单时那条路走不通）
+        self.telegram_login = telegram_login
+        password = (password or "").strip()
+        self.password_too_short = 0 < len(password) < PASSWORD_MIN_LEN
+        if self.password_too_short:
+            LOG.warning("[board] BOARD_PASSWORD 不到 %d 位，太容易猜，这次不开密码登录", PASSWORD_MIN_LEN)
+            password = ""
+        self.password_on = bool(password)
+        self._pw_hash = hashlib.sha256(password.encode()).digest() if password else b""
+        self.pw_secret: Optional[bytes] = password_secret(secret, password) if password else None
+        self.limiter = LoginLimiter()
         self._sem = asyncio.Semaphore(self.MAX_CONNECTIONS)
         page_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "leaderboard.html")
         try:
@@ -3198,56 +3346,52 @@ class BoardServer:
         else:
             return await self._send(writer, 431, "text/plain; charset=utf-8", b"headers too large")
         head_only = method == "HEAD"
-        if method not in ("GET", "HEAD"):
-            return await self._send(writer, 405, "text/plain; charset=utf-8", b"method not allowed",
-                                    extra={"Allow": "GET, HEAD"})
         split = urlsplit(target)
         path = split.path
+        if method not in ("GET", "HEAD") and not (method == "POST" and path == "/login"):
+            return await self._send(writer, 405, "text/plain; charset=utf-8", b"method not allowed",
+                                    extra={"Allow": "GET, HEAD, POST" if path == "/login" else "GET, HEAD"})
         params = {k: v[0] for k, v in parse_qs(split.query[:2048], keep_blank_values=True).items()}
         gz_ok = "gzip" in headers.get("accept-encoding", "")
         if path == "/healthz":
             return await self._send(writer, 200, "text/plain; charset=utf-8", b"ok", head_only=head_only)
         secure = "; Secure" if headers.get("x-forwarded-proto", "").split(",")[0].strip() == "https" else ""
-        if path == "/login":
-            uid = check_token(self.secret, "login", params.get("t", ""))
+        if method == "POST":
+            return await self._password_login(reader, writer, headers, secure)
+        if path == "/login" and "t" in params:
+            uid = check_token(self.secret, "login", params["t"])
             if uid is None or not self._admin(uid):
                 LOG.info("[board] 有人用无效或过期的登录链接打开看板")
-                return await self._send(
-                    writer, 401, "text/html; charset=utf-8",
-                    _locked_page("登录链接无效或已过期",
-                                 "登录链接 15 分钟内有效，只给管理员。请在 Telegram 里私聊 bot 发 /board，点新的登录链接。"),
-                    head_only=head_only,
-                )
-            session = sign_token(self.secret, "session", uid, SESSION_TTL_SEC)
-            return await self._send(writer, 303, "text/plain; charset=utf-8", b"", head_only=head_only, extra={
-                "Location": "/",
-                "Set-Cookie": f"{SESSION_COOKIE}={session}; Path=/; Max-Age={int(SESSION_TTL_SEC)}; HttpOnly; SameSite=Lax{secure}",
-            })
+                return await self._locked(writer, head_only, 401, title="登录链接无效或已过期",
+                                          error="登录链接 15 分钟内有效，只给管理员用。")
+            LOG.info("[board] 管理员 %s 用 Telegram 登录链接登录了网页看板", uid)
+            return await self._login_ok(writer, head_only, "session", uid, secure)
         if path == "/logout":
             return await self._send(writer, 303, "text/plain; charset=utf-8", b"", head_only=head_only, extra={
                 "Location": "/",
                 "Set-Cookie": f"{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax{secure}",
             })
-        uid = check_token(self.secret, "session", _cookie(headers, SESSION_COOKIE))
-        if uid is None or not self._admin(uid):
+        session = self._session(headers)
+        if session is None:
             if path.startswith("/api/"):
                 return await self._json(writer, {"error": "login required"}, gz_ok, head_only, status=401)
-            return await self._send(
-                writer, 401, "text/html; charset=utf-8",
-                _locked_page("这个看板只对管理员开放",
-                             "在 Telegram 里私聊 bot 发 /board，点消息里的登录链接（15 分钟内有效）。登录一次能用 7 天。"),
-                head_only=head_only,
-            )
-        if path in ("/", "/index.html"):
+            return await self._locked(writer, head_only, 401)
+        # 签发满一天的会话顺手换一张新的：一年里打开过一次就一直不用再登录
+        renew = self._renewal(session, secure)
+        if path in ("/", "/index.html", "/login"):
+            if path == "/login":   # 已经登录了还点 /login（比如浏览器的后退）：回首页
+                return await self._send(writer, 303, "text/plain; charset=utf-8", b"", head_only=head_only,
+                                        extra={"Location": "/", **renew})
             body, enc = (self.page_gz, "gzip") if gz_ok else (self.page, None)
             return await self._send(writer, 200, "text/html; charset=utf-8", body, head_only=head_only,
-                                    encoding=enc, extra={"Content-Security-Policy": self.csp}, cache="no-cache")
+                                    encoding=enc, extra={"Content-Security-Policy": self.csp, **renew},
+                                    cache="no-cache")
         if path == "/api/board":
             data = await self.board.board(
                 params.get("day") or None, params.get("group", "all"), params.get("sort", "pnl"),
                 _int_param(params.get("limit"), 100),
             )
-            return await self._json(writer, data, gz_ok, head_only)
+            return await self._json(writer, data, gz_ok, head_only, extra=renew)
         if path == "/api/trader":
             day = params.get("day") or None
             if day is not None and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
@@ -3255,19 +3399,103 @@ class BoardServer:
             data = await self.board.trader_live(params.get("addr", ""), day)
             if data is None:
                 return await self._json(writer, {"error": "bad address"}, gz_ok, head_only, status=400)
-            return await self._json(writer, data, gz_ok, head_only)
+            return await self._json(writer, data, gz_ok, head_only, extra=renew)
         if path == "/api/anomalies":
             data = await self.board.anomalies(_int_param(params.get("days"), 1), _int_param(params.get("limit"), 100))
-            return await self._json(writer, data, gz_ok, head_only)
+            return await self._json(writer, data, gz_ok, head_only, extra=renew)
         if path == "/api/wash":
             data = await self.board.wash(_int_param(params.get("days"), 1), _int_param(params.get("limit"), 30))
-            return await self._json(writer, data, gz_ok, head_only)
+            return await self._json(writer, data, gz_ok, head_only, extra=renew)
         if path == "/api/inspect":
             data = self.board.inspect(params.get("addr", "").strip(), refresh=params.get("refresh") == "1")
             if data is None:
                 return await self._json(writer, {"error": "bad address"}, gz_ok, head_only, status=400)
-            return await self._json(writer, data, gz_ok, head_only)
+            return await self._json(writer, data, gz_ok, head_only, extra=renew)
         return await self._send(writer, 404, "text/plain; charset=utf-8", b"not found", head_only=head_only)
+
+    # ------------------------------------------------------------ 登录
+
+    def _session(self, headers: Dict[str, str]) -> Optional[Tuple[str, int, str]]:
+        """这个请求的登录态：(会话种类, 用户 id, 令牌)；没登录、过期、被撤销返回 None。"""
+        token = _cookie(headers, SESSION_COOKIE)
+        if not token:
+            return None
+        uid = check_token(self.secret, "session", token)
+        if uid is not None:
+            return ("session", uid, token) if self._admin(uid) else None
+        if self.pw_secret is not None and check_token(self.pw_secret, "pw", token) == PASSWORD_UID:
+            return ("pw", PASSWORD_UID, token)
+        return None
+
+    def _session_cookie(self, kind: str, uid: int, secure: str) -> str:
+        secret = self.pw_secret if kind == "pw" else self.secret
+        token = sign_token(secret or self.secret, kind, uid, SESSION_TTL_SEC)
+        return f"{SESSION_COOKIE}={token}; Path=/; Max-Age={int(SESSION_TTL_SEC)}; HttpOnly; SameSite=Lax{secure}"
+
+    def _renewal(self, session: Tuple[str, int, str], secure: str) -> Dict[str, str]:
+        kind, uid, token = session
+        if token_exp(token) - time.time() > SESSION_TTL_SEC - SESSION_RENEW_SEC:
+            return {}
+        return {"Set-Cookie": self._session_cookie(kind, uid, secure)}
+
+    async def _login_ok(self, writer: asyncio.StreamWriter, head_only: bool, kind: str, uid: int, secure: str) -> None:
+        await self._send(writer, 303, "text/plain; charset=utf-8", b"", head_only=head_only, extra={
+            "Location": "/", "Set-Cookie": self._session_cookie(kind, uid, secure),
+        })
+
+    async def _locked(
+        self, writer: asyncio.StreamWriter, head_only: bool, status: int, *,
+        title: str = "这个看板只对管理员开放", error: str = "", retry_after: float = 0.0,
+    ) -> None:
+        """锁着的页面：开了密码登录就给密码框；管理员名单不空就提 Telegram 登录。"""
+        tg = "在 Telegram 里私聊 bot 发 /board，点消息里的登录链接。" if self.telegram_login else ""
+        if self.password_on:
+            body = "输入管理员密码。登录一次长期有效，换浏览器或者退出登录后才要再输。"
+            alt = ("也可以" + tg) if tg else ""
+        elif tg:
+            body, alt = tg + "登录一次长期有效。", ""
+        elif self.password_too_short:
+            body = "BOARD_PASSWORD 至少要 8 位，现在太短，没有开密码登录。改长以后重新部署，再打开这个网页。"
+            alt = ""
+        else:
+            body = "还没设登录方式：在 Railway 变量里设 BOARD_PASSWORD（至少 8 位），重新部署后打开这个网页输密码。"
+            alt = ""
+        page = _locked_page(title, body, form=self.password_on, error=error, alt=alt)
+        extra = {"Content-Security-Policy": _LOCKED_CSP}
+        if retry_after:
+            extra["Retry-After"] = str(int(math.ceil(retry_after)))
+        await self._send(writer, status, "text/html; charset=utf-8", page, head_only=head_only, extra=extra)
+
+    async def _password_login(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, headers: Dict[str, str], secure: str,
+    ) -> None:
+        """POST /login：密码对了发会话 cookie 跳回首页；错了回到锁着的页面。"""
+        raw_len = headers.get("content-length", "")
+        if "transfer-encoding" in headers or not raw_len.isdigit():
+            return await self._send(writer, 411, "text/plain; charset=utf-8", b"length required")
+        if int(raw_len) > LOGIN_BODY_MAX:
+            return await self._send(writer, 413, "text/plain; charset=utf-8", b"too large")
+        body = await asyncio.wait_for(reader.readexactly(int(raw_len)), 10.0)
+        if not self.password_on:
+            return await self._locked(writer, False, 401)
+        wait = self.limiter.wait()
+        if wait:
+            return await self._locked(
+                writer, False, 429, retry_after=wait,
+                error=f"密码输错太多次，{max(1, math.ceil(wait / 60))} 分钟后再试。",
+            )
+        try:
+            form = parse_qs(body.decode("utf-8", "replace"), keep_blank_values=True, max_num_fields=8)
+        except ValueError:
+            return await self._send(writer, 400, "text/plain; charset=utf-8", b"bad request")
+        given = (form.get("password") or [""])[0].strip()
+        if hmac.compare_digest(hashlib.sha256(given.encode()).digest(), self._pw_hash):
+            LOG.info("[board] 有人用密码登录了网页看板")
+            return await self._login_ok(writer, False, "pw", PASSWORD_UID, secure)
+        n = self.limiter.fail()
+        LOG.warning("[board] 网页看板的密码输错了（%d 分钟里第 %d 次，满 %d 次先停 %d 分钟）",
+                    int(LOGIN_FAIL_WINDOW_SEC // 60), n, LOGIN_FAIL_LIMIT, int(LOGIN_FAIL_WINDOW_SEC // 60))
+        return await self._locked(writer, False, 401, error="密码不对。")
 
     def _admin(self, uid: int) -> bool:
         try:
@@ -3276,12 +3504,16 @@ class BoardServer:
             LOG.debug("[board] 判断管理员出错", exc_info=True)
             return False
 
-    async def _json(self, writer: asyncio.StreamWriter, data: Any, gz_ok: bool, head_only: bool, status: int = 200) -> None:
+    async def _json(
+        self, writer: asyncio.StreamWriter, data: Any, gz_ok: bool, head_only: bool, status: int = 200,
+        extra: Optional[Dict[str, str]] = None,
+    ) -> None:
         body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
         enc = None
         if gz_ok and len(body) > 1024:
             body, enc = gzip.compress(body, 5), "gzip"
-        await self._send(writer, status, "application/json; charset=utf-8", body, head_only=head_only, encoding=enc)
+        await self._send(writer, status, "application/json; charset=utf-8", body, head_only=head_only,
+                         encoding=enc, extra=extra)
 
     async def _send(
         self, writer: asyncio.StreamWriter, status: int, ctype: str, body: bytes, *,
@@ -3289,8 +3521,8 @@ class BoardServer:
         cache: str = "no-store",
     ) -> None:
         reason = {200: "OK", 303: "See Other", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found",
-                  405: "Method Not Allowed", 429: "Too Many Requests",
-                  431: "Request Header Fields Too Large"}.get(status, "OK")
+                  405: "Method Not Allowed", 411: "Length Required", 413: "Content Too Large",
+                  429: "Too Many Requests", 431: "Request Header Fields Too Large"}.get(status, "OK")
         lines = [
             f"HTTP/1.1 {status} {reason}",
             f"Content-Type: {ctype}",

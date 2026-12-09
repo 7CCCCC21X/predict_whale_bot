@@ -196,9 +196,11 @@ class Config:
     board_enabled: bool = False
     # 看板网页监听的端口。Railway 给服务生成公网域名时会注入 PORT，默认跟着它走。
     board_port: int = 8080
-    # 网页只对管理员（ALLOWED_USER_IDS）开放，登录链接由 /board 私聊发出。BOARD_KEY 是签名密钥
-    # （可选，不设就从 bot token 派生）；改掉它，所有已登录的网页立刻失效。
+    # 网页只对管理员开放，两种登录办法：BOARD_PASSWORD 设了就能直接打开网页输密码；ALLOWED_USER_IDS
+    # 里的人私聊 bot 发 /board 拿登录链接。登录一次长期有效（见 leaderboard.py 的"管理员登录"）。
+    # BOARD_KEY 是签名密钥（可选，不设就从 bot token 派生）；改掉它，所有已登录的网页立刻失效。
     board_key: str = ""
+    board_password: str = ""
     # 看板的公网地址，/board 消息里给链接用。不填就用 Railway 的 RAILWAY_PUBLIC_DOMAIN。
     board_public_url: str = ""
 
@@ -303,6 +305,7 @@ class Config:
             board_enabled=env_bool("BOARD_ENABLED", True),
             board_port=parse_board_port(os.getenv("BOARD_PORT") or os.getenv("PORT") or ""),
             board_key=os.getenv("BOARD_KEY", "").strip(),
+            board_password=os.getenv("BOARD_PASSWORD", "").strip(),
             board_public_url=board_public_url_from_env(),
         )
 
@@ -1363,9 +1366,10 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "btn_board": "🏆 盈亏榜",
         "board_off": "网页盈亏看板没有开（BOARD_ENABLED=false）。",
         "board_no_url": "（看板网页还没有公网地址：Railway → 服务 → Settings → Networking → Generate Domain；或者设 BOARD_PUBLIC_URL）",
-        "board_login": "🔐 <a href=\"{url}\">登录网页看板</a>（盈亏榜、胜率、异常地址）\n<i>链接 15 分钟内有效，只给你自己用，别转发；登录一次能用 7 天。</i>",
+        "board_login": "🔐 <a href=\"{url}\">登录网页看板</a>（盈亏榜、胜率、异常地址）\n<i>链接 15 分钟内有效，只给你自己用，别转发。登录一次长期有效，以后直接打开 {home} 就行。</i>",
+        "board_password": "🔐 网页看板：{home}\n<i>用 Railway 变量 BOARD_PASSWORD 里设的密码登录，登录一次长期有效。</i>",
         "board_login_dm": "<i>网页看板只对管理员开放，登录链接只在私聊里发：私聊我发 /board。</i>",
-        "board_need_admins": "<i>网页看板只对管理员开放：先在 Railway 变量里设 ALLOWED_USER_IDS（管理员的 Telegram 数字 ID，逗号分隔），再私聊我发 /board 拿登录链接。</i>",
+        "board_need_admins": "<i>网页看板只对管理员开放，两种开法任选：在 Railway 变量里设 BOARD_PASSWORD（至少 8 位），直接打开看板网址输密码；或者设 ALLOWED_USER_IDS（管理员的 Telegram 数字 ID，逗号分隔），再私聊我发 /board 拿登录链接。</i>",
         "test_caption": "🧪 <b>测试推送</b>（不是真实成交）",
         "card_delay_fmt": "延迟 {n}s",
         "card_anon_wallet": "匿名钱包",
@@ -1473,9 +1477,10 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "btn_board": "🏆 PnL board",
         "board_off": "The web PnL board is turned off (BOARD_ENABLED=false).",
         "board_no_url": "(The board has no public address yet: Railway → service → Settings → Networking → Generate Domain, or set BOARD_PUBLIC_URL)",
-        "board_login": "🔐 <a href=\"{url}\">Log in to the web board</a> (PnL, win rate, unusual wallets)\n<i>The link works for 15 minutes and is for you only — don't forward it. A login lasts 7 days.</i>",
+        "board_login": "🔐 <a href=\"{url}\">Log in to the web board</a> (PnL, win rate, unusual wallets)\n<i>The link works for 15 minutes and is for you only — don't forward it. You stay logged in; afterwards just open {home}.</i>",
+        "board_password": "🔐 Web board: {home}\n<i>Log in with the password set in the BOARD_PASSWORD variable on Railway; you stay logged in.</i>",
         "board_login_dm": "<i>The web board is admin-only and login links are sent in private chat only: DM me /board.</i>",
-        "board_need_admins": "<i>The web board is admin-only: set ALLOWED_USER_IDS in Railway (admins' numeric Telegram IDs, comma-separated), then DM me /board for a login link.</i>",
+        "board_need_admins": "<i>The web board is admin-only. Either set BOARD_PASSWORD in Railway (8+ characters) and open the board's address to log in with it, or set ALLOWED_USER_IDS (admins' numeric Telegram IDs, comma-separated) and DM me /board for a login link.</i>",
         "test_caption": "🧪 <b>Test alert</b> (not a real trade)",
         "card_delay_fmt": "delay {n}s",
         "card_anon_wallet": "Anon wallet",
@@ -4279,6 +4284,11 @@ class TelegramBot:
         except (TypeError, ValueError):
             return False
 
+    @property
+    def board_password_on(self) -> bool:
+        """开了密码登录（BOARD_PASSWORD 够长；太短的看板那边不收）。"""
+        return leaderboard is not None and len(self.cfg.board_password) >= leaderboard.PASSWORD_MIN_LEN
+
     def board_login_url(self, user_id: Any) -> str:
         """给这个管理员的网页登录链接（15 分钟内有效）。没有公网地址返回空串。"""
         base = self.cfg.board_public_url
@@ -4306,11 +4316,18 @@ class TelegramBot:
                 text += "\n\n<i>" + self._t(chat_id, "board_no_url") + "</i>"
             else:
                 url = self.board_login_url(user_id)
-                text += "\n\n" + self._t(chat_id, "board_login").format(url=html.escape(url, quote=True))
+                text += "\n\n" + self._t(chat_id, "board_login").format(
+                    url=html.escape(url, quote=True), home=html.escape(self.cfg.board_public_url))
                 LOG.info("[board] 给管理员 %s 发了网页登录链接", user_id)
         elif not self._admin_user_ids and self._is_admin(user_id) and private:
-            # 没设管理员名单（老部署）：告诉能用命令的人怎么开网页
-            text += "\n\n" + self._t(chat_id, "board_need_admins")
+            # 没设管理员名单（老部署）：开了密码登录就给网址，没开就告诉能用命令的人怎么开网页
+            if not self.board_password_on:
+                text += "\n\n" + self._t(chat_id, "board_need_admins")
+            elif self.cfg.board_public_url:
+                text += "\n\n" + self._t(chat_id, "board_password").format(
+                    home=html.escape(self.cfg.board_public_url))
+            else:
+                text += "\n\n<i>" + self._t(chat_id, "board_no_url") + "</i>"
         await self.tg.send(text, chat_id=reply_chat_id)
 
     # ---------- /speed 测速 ----------
@@ -6536,19 +6553,26 @@ def _make_board(
         admins = cfg.allowed_user_ids
         server = leaderboard.BoardServer(
             board, port=cfg.board_port, secret=board_secret_of(cfg),
-            # 每个请求都重新判断：只认 ALLOWED_USER_IDS 里的人（空名单 = 谁都进不来）
+            # Telegram 登录的会话每个请求都重新判断：只认 ALLOWED_USER_IDS 里的人（空名单 = 这条路不通）
             is_admin=lambda uid: bool(admins) and uid in admins,
+            password=cfg.board_password, telegram_login=bool(admins),
         )
     except Exception:
         LOG.exception("[board] 看板启动失败，这次不开看板（告警照常）")
         return None, None
+    ways = []
+    if server.password_on:
+        ways.append("密码（BOARD_PASSWORD）")
+    if cfg.allowed_user_ids:
+        ways.append(f"{len(cfg.allowed_user_ids)} 个管理员私聊 /board 拿登录链接")
     LOG.info(
-        "[board] 看板已开：端口 %d%s，只对 %d 个管理员开放", cfg.board_port,
+        "[board] 看板已开：端口 %d%s；登录：%s", cfg.board_port,
         "，公网地址 " + cfg.board_public_url if cfg.board_public_url else "，还没有公网地址（Railway 里 Generate Domain）",
-        len(cfg.allowed_user_ids),
+        "、".join(ways) or "没有可用的登录方式",
     )
-    if not cfg.allowed_user_ids:
-        LOG.warning("[board] 没设 ALLOWED_USER_IDS：网页看板只对管理员开放，现在谁都登录不了")
+    if not ways:
+        LOG.warning("[board] 网页看板只对管理员开放，现在谁都登录不了：设 BOARD_PASSWORD（至少 8 位）直接用密码登录，"
+                    "或者设 ALLOWED_USER_IDS 让管理员私聊 bot 发 /board 拿登录链接")
     return board, server
 
 
@@ -6585,6 +6609,13 @@ async def main() -> None:
             "⚠️⚠️ 持久化路径不可写（%s）。Railway → Settings → Volumes "
             "挂个 1GB 到 /data 才能跨重启留住订阅者/seen/阈值。",
             cfg.runtime_state_path,
+        )
+    elif leaderboard is not None and leaderboard.storage_is_ephemeral(cfg.runtime_state_path):
+        # 能写，但写在容器自己的文件系统里：Railway 每次重新部署都清空
+        LOG.error(
+            "⚠️⚠️ %s 不在 Volume 上：Railway 每次重新部署都会清空订阅者、阈值和 seen。"
+            "在 Railway 里给这个服务挂一个 Volume，挂载路径填 %s。",
+            cfg.runtime_state_path, leaderboard.volume_hint(os.path.dirname(cfg.runtime_state_path) or "."),
         )
 
     stop = asyncio.Event()

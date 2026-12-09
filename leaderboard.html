@@ -541,7 +541,7 @@ details.table-view tr:hover { background: transparent; }
     var p = new URLSearchParams();
     for (var k in q) if (q[k] != null && q[k] !== '') p.set(k, q[k]);
     return fetch(path + '?' + p.toString(), { cache: 'no-store', credentials: 'same-origin' }).then(function (r) {
-      if (!r.ok) throw new Error(r.status === 401 ? '登录已过期：在 Telegram 里私聊 bot 发 /board，点新的登录链接' : 'HTTP ' + r.status);
+      if (!r.ok) throw new Error(r.status === 401 ? '登录已失效（可能改过密码或管理员名单）：刷新页面重新登录' : 'HTTP ' + r.status);
       return r.json();
     });
   }
@@ -657,10 +657,19 @@ details.table-view tr:hover { background: transparent; }
     // 每段不拆开换行，换行只落在「·」之间
     parts.forEach(function (p, i) { box.append(el('span', 'part', (i ? '· ' : '') + p)); });
   }
+  function storageNotice(d) {
+    var s = d && d.status;
+    if (!s || !s.ephemeral) return null;
+    var path = s.volume_path || '/data';
+    return ['没挂 Volume：Railway 每次重新部署都会清空之前几天的榜单和异常地址的账' +
+            (path === '/data' ? '，bot 的订阅者和阈值默认也存在这里，一样会丢' : '') +
+            '。在 Railway 里给这个服务挂一个 Volume，挂载路径填 ' + path + '。', 'error'];
+  }
   function renderNotice(d) {
     var box = $('notice');
     var msgs = [];
     if (state.error) msgs.push([state.error, 'error']);
+    if (storageNotice(d)) msgs.push(storageNotice(d));
     if (d) {
       if (!d.available) {
         msgs.push(['这一天没有数据。', '']);
@@ -862,6 +871,7 @@ details.table-view tr:hover { background: transparent; }
     var box = $('a-notice');
     var msgs = [];
     if (state.aerror) msgs.push([state.aerror, 'error']);
+    if (storageNotice(d)) msgs.push(storageNotice(d));
     if (d && d.coverage_from) {
       var t = timeFmt(d.tz, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(d.coverage_from * 1000));
       msgs.push(['看板从 ' + t + ' 开始记账，列表只算那之后的成交；点开地址看到的是现查的最近 3 天。', '']);

@@ -135,6 +135,12 @@ def board_public_url_from_env() -> str:
     return url.rstrip("/")
 
 
+def board_secret_of(cfg: "Config") -> bytes:
+    """网页看板登录链接和会话的签名密钥：BOARD_KEY 优先（改它能让所有已登录的网页失效），
+    没设就从 bot token 派生（重启、重新部署后登录照样有效）。"""
+    return leaderboard.board_secret(cfg.board_key or cfg.tg_bot_token)
+
+
 @dataclass(frozen=True)
 class Config:
     predict_api_base: str
@@ -190,7 +196,8 @@ class Config:
     board_enabled: bool = False
     # 看板网页监听的端口。Railway 给服务生成公网域名时会注入 PORT，默认跟着它走。
     board_port: int = 8080
-    # 访问口令（可选）：设了以后网页和接口都要带 ?key=口令，/board 给的链接自动带上。
+    # 网页只对管理员（ALLOWED_USER_IDS）开放，登录链接由 /board 私聊发出。BOARD_KEY 是签名密钥
+    # （可选，不设就从 bot token 派生）；改掉它，所有已登录的网页立刻失效。
     board_key: str = ""
     # 看板的公网地址，/board 消息里给链接用。不填就用 Railway 的 RAILWAY_PUBLIC_DOMAIN。
     board_public_url: str = ""
@@ -1356,6 +1363,9 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "btn_board": "🏆 盈亏榜",
         "board_off": "网页盈亏看板没有开（BOARD_ENABLED=false）。",
         "board_no_url": "（看板网页还没有公网地址：Railway → 服务 → Settings → Networking → Generate Domain；或者设 BOARD_PUBLIC_URL）",
+        "board_login": "🔐 <a href=\"{url}\">登录网页看板</a>（盈亏榜、胜率、异常地址）\n<i>链接 15 分钟内有效，只给你自己用，别转发；登录一次能用 7 天。</i>",
+        "board_login_dm": "<i>网页看板只对管理员开放，登录链接只在私聊里发：私聊我发 /board。</i>",
+        "board_need_admins": "<i>网页看板只对管理员开放：先在 Railway 变量里设 ALLOWED_USER_IDS（管理员的 Telegram 数字 ID，逗号分隔），再私聊我发 /board 拿登录链接。</i>",
         "test_caption": "🧪 <b>测试推送</b>（不是真实成交）",
         "card_delay_fmt": "延迟 {n}s",
         "card_anon_wallet": "匿名钱包",
@@ -1463,6 +1473,9 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "btn_board": "🏆 PnL board",
         "board_off": "The web PnL board is turned off (BOARD_ENABLED=false).",
         "board_no_url": "(The board has no public address yet: Railway → service → Settings → Networking → Generate Domain, or set BOARD_PUBLIC_URL)",
+        "board_login": "🔐 <a href=\"{url}\">Log in to the web board</a> (PnL, win rate, unusual wallets)\n<i>The link works for 15 minutes and is for you only — don't forward it. A login lasts 7 days.</i>",
+        "board_login_dm": "<i>The web board is admin-only and login links are sent in private chat only: DM me /board.</i>",
+        "board_need_admins": "<i>The web board is admin-only: set ALLOWED_USER_IDS in Railway (admins' numeric Telegram IDs, comma-separated), then DM me /board for a login link.</i>",
         "test_caption": "🧪 <b>Test alert</b> (not a real trade)",
         "card_delay_fmt": "delay {n}s",
         "card_anon_wallet": "Anon wallet",
@@ -3881,7 +3894,7 @@ class TelegramBot:
             if not self._start_speed_test(src):
                 await self.tg.send(self._t(chat_id, "speed_busy"), chat_id=src)
         elif cmd in ("/board", "/pnl", "/leaderboard"):
-            await self._send_board(chat_id, src, is_admin=is_admin)
+            await self._send_board(chat_id, src, user_id=user_id, private=chat_type == "private")
         elif cmd == "/dfreq":
             # 直接弹汇总频率子菜单（用按钮选档位，不用记 /set_summary 语法）
             await self.tg.send(
@@ -3967,7 +3980,7 @@ class TelegramBot:
         # 盈亏榜：只读，谁都能点；榜单另发一条消息
         if data == "board":
             await self.tg.answer_callback_query(cb_id, "✓")
-            await self._send_board(chat_id, src, is_admin=self._is_admin(user_id))
+            await self._send_board(chat_id, src, user_id=user_id, private=chat_type == "private")
             return
 
         # 测速：只读，谁都能点；结果另发一条消息
@@ -4256,30 +4269,48 @@ class TelegramBot:
 
     # ---------- /board 盈亏榜 ----------
 
-    def board_url(self) -> str:
-        """看板网页的链接；设了访问口令就把口令带上。没有公网地址时返回空串。"""
-        base = self.cfg.board_public_url
-        if not base:
-            return ""
-        if self.cfg.board_key:
-            return f"{base}/?key={quote(self.cfg.board_key, safe='')}"
-        return f"{base}/"
+    def _is_board_admin(self, user_id: Any) -> bool:
+        """网页看板的管理员：必须在 ALLOWED_USER_IDS 里。和 _is_admin 不同，名单为空时谁都不算
+        （空名单下 bot 命令谁都能用，是为了兼容老部署；网页里有全站的盈亏和异常地址，不能这样放开）。"""
+        if not self._admin_user_ids:
+            return False
+        try:
+            return int(user_id) in self._admin_user_ids
+        except (TypeError, ValueError):
+            return False
 
-    async def _send_board(self, chat_id: Any, reply_chat_id: Any, *, is_admin: bool) -> None:
-        """今日盈利榜前 10（带胜率和主要市场类型），附网页看板的链接。"""
+    def board_login_url(self, user_id: Any) -> str:
+        """给这个管理员的网页登录链接（15 分钟内有效）。没有公网地址返回空串。"""
+        base = self.cfg.board_public_url
+        if not base or leaderboard is None:
+            return ""
+        token = leaderboard.sign_token(board_secret_of(self.cfg), "login", int(user_id), leaderboard.LOGIN_TTL_SEC)
+        return f"{base}/login?t={token}"
+
+    async def _send_board(self, chat_id: Any, reply_chat_id: Any, *, user_id: Any, private: bool) -> None:
+        """今日盈利榜前 10（带胜率和主要市场类型）。网页只对管理员开放：登录链接只在管理员和
+        bot 的私聊里发（群里、频道里发出来别人也能点）。"""
         if self.board is None:
             await self.tg.send(self._t(chat_id, "board_off"), chat_id=reply_chat_id)
             return
         lang = self.state.get_lang_for(chat_id)
-        url = self.board_url()
         try:
-            text = await self.board.telegram_text(10, url, lang=lang)
+            text = await self.board.telegram_text(10, lang=lang)
         except Exception:
             LOG.exception("[board] 生成 Telegram 榜单出错")
             text = "⚠️ 盈亏榜暂时出不来，稍后再试" if lang == "zh" else "⚠️ Leaderboard unavailable, try again later"
-        if not url and is_admin:
-            # 只提示管理员：普通订阅者配不了这个
-            text += "\n\n<i>" + self._t(chat_id, "board_no_url") + "</i>"
+        if self._is_board_admin(user_id):
+            if not private:
+                text += "\n\n" + self._t(chat_id, "board_login_dm")
+            elif not self.cfg.board_public_url:
+                text += "\n\n<i>" + self._t(chat_id, "board_no_url") + "</i>"
+            else:
+                url = self.board_login_url(user_id)
+                text += "\n\n" + self._t(chat_id, "board_login").format(url=html.escape(url, quote=True))
+                LOG.info("[board] 给管理员 %s 发了网页登录链接", user_id)
+        elif not self._admin_user_ids and self._is_admin(user_id) and private:
+            # 没设管理员名单（老部署）：告诉能用命令的人怎么开网页
+            text += "\n\n" + self._t(chat_id, "board_need_admins")
         await self.tg.send(text, chat_id=reply_chat_id)
 
     # ---------- /speed 测速 ----------
@@ -6502,15 +6533,22 @@ def _make_board(
             name_of=predict.cached_username,
             lookup_names=lambda addrs: predict.start_username_lookups(addrs, max_inflight=4),
         )
-        server = leaderboard.BoardServer(board, port=cfg.board_port, key=cfg.board_key)
+        admins = cfg.allowed_user_ids
+        server = leaderboard.BoardServer(
+            board, port=cfg.board_port, secret=board_secret_of(cfg),
+            # 每个请求都重新判断：只认 ALLOWED_USER_IDS 里的人（空名单 = 谁都进不来）
+            is_admin=lambda uid: bool(admins) and uid in admins,
+        )
     except Exception:
         LOG.exception("[board] 看板启动失败，这次不开看板（告警照常）")
         return None, None
     LOG.info(
-        "[board] 看板已开：端口 %d%s%s", cfg.board_port,
+        "[board] 看板已开：端口 %d%s，只对 %d 个管理员开放", cfg.board_port,
         "，公网地址 " + cfg.board_public_url if cfg.board_public_url else "，还没有公网地址（Railway 里 Generate Domain）",
-        "，带访问口令" if cfg.board_key else "",
+        len(cfg.allowed_user_ids),
     )
+    if not cfg.allowed_user_ids:
+        LOG.warning("[board] 没设 ALLOWED_USER_IDS：网页看板只对管理员开放，现在谁都登录不了")
     return board, server
 
 

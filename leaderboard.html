@@ -48,6 +48,7 @@
   }
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html { -webkit-text-size-adjust: 100%; }
 body {
   margin: 0;
@@ -268,6 +269,47 @@ details.table-view tr:hover { background: transparent; }
 .defs dt { color: var(--ink); font-weight: 600; margin-top: 8px; }
 .defs dd { margin: 2px 0 0; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+/* 顶部：标题、退出、盈亏榜 / 异常地址切换 */
+.top-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.logout { font-size: 13px; color: var(--ink-2); white-space: nowrap; }
+.views { margin-top: 8px; }
+
+/* 异常地址 */
+.search { display: flex; gap: 6px; flex: 1 1 260px; min-width: 0; max-width: 460px; }
+.search input {
+  flex: 1; min-width: 0; height: 36px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--surface); color: var(--ink); font: inherit; font-size: 14px; font-variant-numeric: tabular-nums;
+}
+.search .btn { height: 36px; }
+.badge {
+  display: inline-block; font-size: 12px; padding: 1px 8px; border-radius: 10px; white-space: nowrap;
+  border: 1px solid var(--down); color: var(--down); margin-left: 6px; vertical-align: 1px; font-weight: 600;
+}
+.alist { list-style: none; margin: 0; padding: 0; }
+.alist > li { border-top: 1px solid var(--grid); }
+.alist > li:first-child { border-top: 0; }
+.arow {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "who pnl" "facts facts" "ex ex";
+  column-gap: 10px; row-gap: 4px; width: 100%; padding: 12px 14px; border: 0; background: transparent;
+  cursor: pointer; text-align: left;
+}
+.arow:hover { background: var(--hover); }
+.arow .who-btn { grid-area: who; }
+.a-pnl { grid-area: pnl; text-align: right; font-weight: 650; font-size: 16px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.a-pnl .t-meta { display: block; font-weight: 400; }
+.a-facts { grid-area: facts; display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 13px; }
+.a-facts span { white-space: nowrap; }
+.a-ex { grid-area: ex; font-size: 12px; color: var(--ink-2); overflow-wrap: anywhere; }
+.flags { list-style: none; margin: 0 0 4px; padding: 0; }
+.flags li { padding: 8px 10px; border-radius: 10px; background: var(--chip); margin-bottom: 6px; font-size: 13px; }
+.flags b { display: block; font-size: 14px; }
+.wlist .t-meta b { font-weight: 600; color: var(--ink); }
+.st-won { color: var(--up); }
+.st-lost { color: var(--down); }
+@media (min-width: 760px) {
+  .arow { grid-template-columns: minmax(0, 15em) minmax(0, 1fr) auto; grid-template-areas: "who facts pnl" "who ex pnl"; align-items: center; }
+}
 @media (forced-colors: active) {
   .bar-fill, .meter-fill, .t-bar span { background: Highlight; }
   .bar-track, .meter, .t-bar { border: 1px solid CanvasText; }
@@ -280,10 +322,29 @@ details.table-view tr:hover { background: transparent; }
 <body>
 <div class="wrap">
   <header class="top">
-    <h1>Predict 盈亏榜</h1>
+    <div class="top-row">
+      <h1 id="page-title">Predict 盈亏榜</h1>
+      <a class="logout" href="/logout">退出登录</a>
+    </div>
+    <div class="seg views" id="views" role="group" aria-label="页面">
+      <button type="button" data-view="board" aria-pressed="true">盈亏榜</button>
+      <button type="button" data-view="anomaly" aria-pressed="false">异常地址</button>
+    </div>
     <p class="status" id="status" role="status" aria-live="polite">加载中…</p>
   </header>
-  <nav class="filters" aria-label="筛选">
+  <nav class="filters" id="anomaly-filters" aria-label="异常地址筛选" hidden>
+    <div class="seg" id="periods" role="group" aria-label="时间范围">
+      <button type="button" data-days="1" aria-pressed="true">今天</button>
+      <button type="button" data-days="3" aria-pressed="false">近 3 天</button>
+      <button type="button" data-days="7" aria-pressed="false">近 7 天</button>
+    </div>
+    <form class="search" id="search" role="search">
+      <label class="sr" for="search-input">查任意地址</label>
+      <input id="search-input" type="text" inputmode="text" autocomplete="off" spellcheck="false" placeholder="查任意地址：0x…" maxlength="42">
+      <button type="submit" class="btn">查</button>
+    </form>
+  </nav>
+  <nav class="filters" id="board-filters" aria-label="筛选">
     <label><span class="sr">日期</span><select id="day" aria-label="日期"></select></label>
     <div class="seg" id="sorts" role="group" aria-label="榜单">
       <button type="button" data-sort="pnl" aria-pressed="true">盈利榜</button>
@@ -352,6 +413,31 @@ details.table-view tr:hover { background: transparent; }
       </dl>
     </footer>
   </main>
+  <main id="anomaly-main" hidden>
+    <div class="notice" id="a-notice" hidden></div>
+    <section class="kpis" id="a-kpis" aria-label="概况"></section>
+    <section class="card" aria-labelledby="a-h">
+      <div class="board-head">
+        <h2 id="a-h">提前下注的钱包</h2>
+        <p class="hint" id="a-hint"></p>
+      </div>
+      <ul class="alist" id="a-rows"></ul>
+      <p class="empty" id="a-empty" hidden></p>
+    </section>
+    <footer class="defs">
+      <h2>怎么算"异常"</h2>
+      <dl>
+        <dt>提前下注</dt>
+        <dd>5 分钟、15 分钟、1 小时这种短的涨跌盘，开盘前谁也不知道那时的价格会往哪走，正常人在开盘前后才下单。<span id="a-rule">开盘前 1 小时以上就主动吃单买进</span>的钱包列在这里；赚得多的排前面。只算主动吃单的买入：挂单被别人吃掉的多半是做市商在远期窗口报价，不算。</dd>
+        <dt>运气异常</dt>
+        <dd>按它自己的买入价当胜率（花 0.58 买 = 58% 会赢），算出"预期赢几个"；实际赢的比这多到概率不到千分之一，就标"运气异常"。这个概率是往大里估的，只会少标、不会冤枉人。</dd>
+        <dt>点开一个地址</dt>
+        <dd>现拉它最近 3 天的全部成交，逐个窗口列出：开盘前多久买的、买的哪边、均价、结果；还看下单是不是总在整点后几秒（程序下单）、成交对手是不是几乎只有一个。示例 0xE9f2… 就是每天北京时间 1 点到 2 点，提前整 5 小时扫单买进黄金 15 分钟盘。</dd>
+        <dt>数据从哪来</dt>
+        <dd>列表来自看板自己记的账（从看板开始记账算起）；点开的详情是现查的。</dd>
+      </dl>
+    </footer>
+  </main>
 </div>
 
 <dialog id="drawer" aria-labelledby="d-title">
@@ -369,15 +455,18 @@ details.table-view tr:hover { background: transparent; }
   'use strict';
   var $ = function (id) { return document.getElementById(id); };
   var params = new URLSearchParams(location.search);
-  var KEY = params.get('key') || '';
   var SORTS = { pnl: '盈利榜', loss: '亏损榜', winrate: '胜率榜', volume: '成交额榜' };
   var GROUPS = { all: '全部', crypto: '加密', finance: '金融', sports: '体育', esports: '电竞', politics: '政治', other: '其它' };
   var state = {
     day: /^\d{4}-\d{2}-\d{2}$/.test(params.get('day') || '') ? params.get('day') : '',
     group: GROUPS[params.get('group')] ? params.get('group') : 'all',
     sort: SORTS[params.get('sort')] ? params.get('sort') : 'pnl',
-    limit: 100, data: null, timer: 0, seq: 0, traderSeq: 0, opener: null, trader: null, daysKey: ''
+    limit: 100, data: null, timer: 0, seq: 0, traderSeq: 0, opener: null, trader: null, daysKey: '',
+    view: params.get('view') === 'anomaly' ? 'anomaly' : 'board',
+    adays: ['1', '3', '7'].indexOf(params.get('days')) >= 0 ? +params.get('days') : 1,
+    adata: null, aseq: 0, aerror: '', pollTimer: 0
   };
+  var ADDR_RE = /^0x[0-9a-fA-F]{40}$/;
 
   // ---------- 小工具（所有接口来的文字都走 textContent，不拼 HTML）
   function el(tag, cls, text) {
@@ -425,24 +514,28 @@ details.table-view tr:hover { background: transparent; }
   function api(path, q) {
     var p = new URLSearchParams();
     for (var k in q) if (q[k] != null && q[k] !== '') p.set(k, q[k]);
-    if (KEY) p.set('key', KEY);
     return fetch(path + '?' + p.toString(), { cache: 'no-store', credentials: 'same-origin' }).then(function (r) {
-      if (!r.ok) throw new Error(r.status === 401 ? '口令不对或缺口令' : 'HTTP ' + r.status);
+      if (!r.ok) throw new Error(r.status === 401 ? '登录已过期：在 Telegram 里私聊 bot 发 /board，点新的登录链接' : 'HTTP ' + r.status);
       return r.json();
     });
   }
   function syncUrl() {
     var p = new URLSearchParams();
-    if (state.day) p.set('day', state.day);
-    if (state.group !== 'all') p.set('group', state.group);
-    if (state.sort !== 'pnl') p.set('sort', state.sort);
-    if (KEY) p.set('key', KEY);
+    if (state.view === 'anomaly') {
+      p.set('view', 'anomaly');
+      if (state.adays !== 1) p.set('days', state.adays);
+    } else {
+      if (state.day) p.set('day', state.day);
+      if (state.group !== 'all') p.set('group', state.group);
+      if (state.sort !== 'pnl') p.set('sort', state.sort);
+    }
     var s = p.toString();
     history.replaceState(null, '', location.pathname + (s ? '?' + s : ''));
   }
 
   // ---------- 拉数据
   function load() {
+    if (state.view === 'anomaly') return loadAnomalies();
     var seq = ++state.seq;
     clearTimeout(state.timer);
     document.body.classList.add('loading');
@@ -463,6 +556,10 @@ details.table-view tr:hover { background: transparent; }
   }
   function schedule() {
     clearTimeout(state.timer);
+    if (state.view === 'anomaly') {
+      state.timer = setTimeout(function () { if (document.hidden) schedule(); else load(); }, 120000);
+      return;
+    }
     var d = state.data;
     var ms = 30000;
     if (d && !state.error) {
@@ -472,8 +569,13 @@ details.table-view tr:hover { background: transparent; }
     if (ms) state.timer = setTimeout(function () { if (document.hidden) schedule(); else load(); }, ms);
   }
   document.addEventListener('visibilitychange', function () {
+    if (document.hidden) return;
+    if (state.view === 'anomaly') {
+      if (state.adata && Date.now() / 1000 - state.adata.generated_at > 120) load();
+      return;
+    }
     var d = state.data;
-    if (!document.hidden && d && d.day === d.today && Date.now() / 1000 - d.generated_at > 30) load();
+    if (d && d.day === d.today && Date.now() / 1000 - d.generated_at > 30) load();
   });
 
   // ---------- 画页面
@@ -652,6 +754,268 @@ details.table-view tr:hover { background: transparent; }
   }
   function setGroup(g) { state.group = g; state.limit = 100; syncUrl(); load(); }
 
+  // ---------- 两个页面：盈亏榜 / 异常地址
+  function setView(v) {
+    state.view = v;
+    var anomaly = v === 'anomaly';
+    $('board-filters').hidden = anomaly;
+    $('main').hidden = anomaly;
+    $('anomaly-filters').hidden = !anomaly;
+    $('anomaly-main').hidden = !anomaly;
+    $('page-title').textContent = anomaly ? 'Predict 异常地址' : 'Predict 盈亏榜';
+    document.title = anomaly ? 'Predict 异常地址' : 'Predict 盈亏榜';
+    Array.prototype.forEach.call(document.querySelectorAll('#views button'), function (b) {
+      b.setAttribute('aria-pressed', b.getAttribute('data-view') === v ? 'true' : 'false');
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('#periods button'), function (b) {
+      b.setAttribute('aria-pressed', +b.getAttribute('data-days') === state.adays ? 'true' : 'false');
+    });
+  }
+  Array.prototype.forEach.call(document.querySelectorAll('#views button'), function (b) {
+    b.addEventListener('click', function () {
+      var v = b.getAttribute('data-view');
+      if (v === state.view) return;
+      setView(v); syncUrl(); load();
+    });
+  });
+  Array.prototype.forEach.call(document.querySelectorAll('#periods button'), function (b) {
+    b.addEventListener('click', function () { state.adays = +b.getAttribute('data-days'); setView('anomaly'); syncUrl(); load(); });
+  });
+  $('search').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var v = $('search-input').value.trim();
+    if (!ADDR_RE.test(v)) {
+      $('search-input').setCustomValidity('地址是 0x 开头的 42 位');
+      $('search-input').reportValidity();
+      return;
+    }
+    $('search-input').setCustomValidity('');
+    openInspect(v, $('search-input'));
+  });
+  $('search-input').addEventListener('input', function () { this.setCustomValidity(''); });
+
+  function loadAnomalies() {
+    var seq = ++state.aseq;
+    clearTimeout(state.timer);
+    document.body.classList.add('loading');
+    api('/api/anomalies', { days: state.adays }).then(function (d) {
+      if (seq !== state.aseq) return;
+      state.adata = d;
+      state.aerror = '';
+      renderAnomalies(d);
+    }).catch(function (e) {
+      if (seq !== state.aseq) return;
+      state.aerror = '加载失败（' + e.message + '）';
+      renderANotice(state.adata);
+    }).then(function () {
+      if (seq !== state.aseq) return;
+      document.body.classList.remove('loading');
+      schedule();
+    });
+  }
+  function hours(sec) { var h = sec / 3600; return (h >= 10 ? Math.round(h) : h.toFixed(1)) + ' 小时'; }
+  function oddsText(p) { return p <= 1e-12 ? '1/10¹²' : '1/' + fmtInt.format(1 / p); }
+  function renderANotice(d) {
+    var box = $('a-notice');
+    var msgs = [];
+    if (state.aerror) msgs.push([state.aerror, 'error']);
+    if (d && d.coverage_from) {
+      var t = timeFmt(d.tz, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(d.coverage_from * 1000));
+      msgs.push(['看板从 ' + t + ' 开始记账，列表只算那之后的成交；点开地址看到的是现查的最近 3 天。', '']);
+    }
+    box.replaceChildren();
+    msgs.forEach(function (m) { box.append(el('p', m[1], m[0])); });
+    box.hidden = !msgs.length;
+  }
+  function renderAnomalies(d) {
+    var st = d.status || {};
+    var box = $('status');
+    box.replaceChildren();
+    var t = timeFmt(d.tz, { hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(new Date(d.generated_at * 1000));
+    var parts = [(d.days === 1 ? '今天' : '近 ' + d.days + ' 天') + '，' + t + ' 更新（' + tzLabel(d.tz) + '）'];
+    if (st.backfilling) parts.push('正在补之前的成交 ' + pct(st.backfill_done) + '，名单还会变');
+    parts.forEach(function (p, i) { box.append(el('span', 'part', (i ? '· ' : '') + p)); });
+    renderANotice(d);
+    var r = d.rules || {};
+    $('a-rule').textContent = '开盘前 ' + r.lead_h + ' 小时以上就主动吃单买进、至少 ' + r.min_windows + ' 个窗口、合计不少于 ' + usd(r.min_vol);
+    $('a-hint').textContent = '一档不超过 ' + r.window_max_min + ' 分钟的涨跌盘，开盘前 ' + r.lead_h + ' 小时以上主动买进至少 '
+      + r.min_windows + ' 个窗口。按估算盈亏排，点一行看逐笔分析。';
+    var vol = d.rows.reduce(function (a, x) { return a + x.vol; }, 0);
+    var lucky = d.rows.filter(function (x) { return x.lucky; }).length;
+    $('a-kpis').replaceChildren(
+      tile('列入名单', fmtInt.format(d.flagged), '共 ' + fmtInt.format(d.scanned) + ' 个钱包提前下过注'),
+      tile('提前下注金额', compactUsd(vol), '名单里的合计'),
+      tile('运气异常', fmtInt.format(lucky), '赢得远超买入价')
+    );
+    var ul = $('a-rows');
+    var frag = document.createDocumentFragment();
+    var tf = timeFmt(d.tz, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+    d.rows.forEach(function (x) {
+      var li = el('li');
+      var b = el('button', 'arow');
+      b.type = 'button';
+      var who = el('span', 'who-btn');
+      var nm = el('span', 'who-name', x.name || shortAddr(x.addr));
+      if (x.lucky) nm.append(el('span', 'badge', '运气异常'));
+      who.append(nm);
+      if (x.name) who.append(el('span', 'who-addr', shortAddr(x.addr)));
+      var pnl = el('span', 'a-pnl ' + tone(x.pnl), x.settled ? '≈' + signed(x.pnl) : '—');
+      pnl.append(el('span', 't-meta', x.settled ? '已结算 ' + x.settled + ' 个' : '还没结算'));
+      var facts = el('span', 'a-facts');
+      facts.append(
+        el('span', null, x.windows + ' 个窗口 · 平均提前 ' + hours(x.lead)),
+        el('span', null, '金额 ' + compactUsd(x.vol)),
+        el('span', null, x.settled ? x.win + '胜' + x.loss + '负（按买入价预期赢 ' + x.expected.toFixed(1) + '）' : '')
+      );
+      x.types.forEach(function (tp) {
+        var c = el('span', 'chip');
+        c.append(el('b', null, tp.s), document.createTextNode(' ' + pct(tp.share)));
+        facts.append(c);
+      });
+      var ex = el('span', 'a-ex', x.examples.length ? '最近：' + x.examples.map(function (e) {
+        return tf.format(new Date(e.start * 1000)) + ' 开盘（提前 ' + hours(e.lead) + '）';
+      }).join('；') : '');
+      b.append(who, facts, pnl, ex);
+      b.setAttribute('aria-label', (x.name || x.addr) + '，查看逐笔分析');
+      b.addEventListener('click', function () { openInspect(x.addr, b); });
+      li.append(b);
+      frag.append(li);
+    });
+    ul.replaceChildren(frag);
+    var empty = $('a-empty');
+    empty.hidden = d.rows.length > 0;
+    empty.textContent = d.rows.length ? '' : (d.status && d.status.backfilling ? '还在补成交，过一会儿再看。' : '这段时间没有符合条件的钱包。');
+  }
+
+  // ---------- 查地址：现拉最近 3 天的成交，后台算，页面每 1.5 秒问一次
+  function openInspect(addr, opener) {
+    var seq = ++state.traderSeq;
+    clearTimeout(state.pollTimer);
+    state.opener = opener;
+    state.trader = null;
+    $('d-title').textContent = shortAddr(addr);
+    $('d-sub').textContent = addr;
+    $('d-body').replaceChildren(el('p', 'muted', '正在拉这个地址最近 3 天的成交…'));
+    if (!dlg.open) dlg.showModal();
+    $('d-title').focus();
+    pollInspect(addr, seq, false, 0);
+  }
+  function pollInspect(addr, seq, refresh, tries) {
+    api('/api/inspect', { addr: addr, refresh: refresh ? '1' : '' }).then(function (r) {
+      if (seq !== state.traderSeq || !dlg.open) return;
+      if (r.state === 'running' || r.state === 'busy') {
+        if (tries > 60) { $('d-body').replaceChildren(el('p', 'error', '等太久了，关掉再点一次试试。')); return; }
+        if (r.state === 'busy') $('d-body').replaceChildren(el('p', 'muted', '刚查了很多地址，排队中…'));
+        state.pollTimer = setTimeout(function () { pollInspect(addr, seq, false, tries + 1); }, 1500);
+        return;
+      }
+      renderInspect(r);
+    }).catch(function (e) {
+      if (seq !== state.traderSeq) return;
+      $('d-body').replaceChildren(el('p', 'error', '加载失败（' + e.message + '）'));
+    });
+  }
+  function renderInspect(r) {
+    var body = $('d-body');
+    body.replaceChildren();
+    $('d-title').textContent = r.name || shortAddr(r.addr);
+    $('d-sub').textContent = r.addr;
+    if (r.state === 'error') { body.append(el('p', 'error', '没查到（' + r.error + '），过一会儿再试。')); return; }
+    var links = el('div', 'links');
+    links.append(link(r.profile, 'Predict 主页 ↗', 'btn'), link(r.bscscan, 'BscScan ↗', 'btn'));
+    var again = el('button', 'btn', '重新查');
+    again.type = 'button';
+    again.addEventListener('click', function () {
+      var seq = ++state.traderSeq;
+      body.replaceChildren(el('p', 'muted', '正在重新拉…'));
+      pollInspect(r.addr, seq, true, 0);
+    });
+    links.append(again);
+    body.append(links);
+    var tz = state.adata ? state.adata.tz : (state.data ? state.data.tz : 'Asia/Shanghai');
+    var tf = timeFmt(tz, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+    var span = r.n ? tf.format(new Date(r.from * 1000)) + ' – ' + tf.format(new Date(r.to * 1000)) : '';
+    body.append(el('p', 'hint', '最近 ' + Math.round(r.hours / 24) + ' 天 ' + fmtInt.format(r.n) + ' 笔成交' + (span ? '（' + span + '，' + tzLabel(tz) + '）' : '')
+      + (r.truncated ? '。成交太多，只拉了最近的一部分' : '') + (r.partial_error ? '。没拉全：' + r.partial_error : '')));
+    if (r.flags.length) {
+      body.append(el('h3', null, '发现'));
+      var fl = el('ul', 'flags');
+      r.flags.forEach(function (f) {
+        var li = el('li');
+        li.append(el('b', null, f.title), document.createTextNode(f.detail));
+        fl.append(li);
+      });
+      body.append(fl);
+    } else if (r.n) {
+      body.append(el('p', 'muted', '没发现提前下注、定时下单这类异常。'));
+    }
+    var settled = r.wins + r.losses;
+    var k = el('div', 'kpis small');
+    k.append(
+      tile('成交额', compactUsd(r.vol), fmtInt.format(r.markets) + ' 个市场'),
+      tile('主动吃单', pct(r.taker_share), r.bursts + ' 次主动下单'),
+      tile('已结算', settled ? r.wins + ' 胜 ' + r.losses + ' 负' : '—', settled ? '胜率 ' + pct(r.wins / settled) : '还没结算'),
+      tile('估算盈亏', settled ? '≈' + signed(r.pnl) : '—', '已结算的市场', settled ? tone(r.pnl) : '')
+    );
+    body.append(k);
+    if (r.early && r.early.n) {
+      var e = r.early;
+      body.append(el('h3', null, '提前下注'));
+      body.append(el('p', null, e.n + ' 个窗口在开盘前就主动买进，中位提前 ' + hours(e.median_lead)
+        + (e.avg_price != null ? '，均价 ' + e.avg_price.toFixed(2) : '') + '。'
+        + (e.settled ? '已结算 ' + e.settled + ' 个，赢 ' + e.wins + ' 个（按买入价预期 ' + e.expected.toFixed(1) + ' 个'
+          + (e.luck < 0.5 ? '，这么走运的概率约 ' + oddsText(e.luck) : '') + '），估算盈亏 ' + signed(e.pnl) + '。' : '还没结算。')));
+    }
+    if (r.counterparty) {
+      var c = r.counterparty;
+      body.append(el('h3', null, '最大的成交对手'));
+      var cp = el('p');
+      cp.append(link(c.profile, c.name || shortAddr(c.addr)), document.createTextNode(' · 占成交额 ' + pct(c.share) + '（' + compactUsd(c.vol) + '）'));
+      body.append(cp);
+    }
+    if (r.series && r.series.length) {
+      body.append(el('h3', null, '主要市场'));
+      var chips = el('div', 'types');
+      r.series.forEach(function (x) {
+        var ch = el('span', 'chip');
+        ch.append(el('b', null, x.s), document.createTextNode(' ' + pct(x.share)));
+        chips.append(ch, document.createTextNode(' '));
+      });
+      body.append(chips);
+    }
+    if (r.windows && r.windows.length) {
+      body.append(el('h3', null, '逐个市场（最新的在前）'));
+      var wl = el('ul', 'tlist wlist');
+      r.windows.forEach(function (w) {
+        var li = el('li');
+        var left = el('div');
+        left.append(link(w.url, w.title || ('#' + w.mid), 't-name'));
+        var meta = el('div', 't-meta');
+        var bits = [w.s];
+        if (w.start) bits.push(tf.format(new Date(w.start * 1000)) + ' 开盘');
+        if (w.lead != null && w.lead > 0) bits.push('提前 ' + hours(w.lead) + '买');
+        if (w.held.length) bits.push('持 ' + w.held.join('/'));
+        if (w.avg_buy != null) bits.push('均价 ' + w.avg_buy.toFixed(2));
+        bits.push('成交 ' + compactUsd(w.vol));
+        bits.push(w.role === 'taker' ? '主动吃单' : w.role === 'maker' ? '挂单' : '吃单+挂单');
+        meta.textContent = bits.join(' · ');
+        if (w.early) { var eb = el('b', null, ' · 提前下注'); meta.append(eb); }
+        left.append(meta);
+        var right = el('div', 't-fig');
+        if (w.pnl != null) {
+          right.append(el('span', w.status === 'WON' ? 'st-won' : w.status === 'LOST' ? 'st-lost' : '', w.status === 'WON' ? '赢 ' : w.status === 'LOST' ? '输 ' : '平 '));
+          right.append(el('span', tone(w.pnl), signed(w.pnl)));
+        } else {
+          right.append(el('span', 'muted', '未结算'));
+        }
+        li.append(left, right);
+        wl.append(li);
+      });
+      body.append(wl);
+      body.append(el('p', 'hint', '一个市场的结果 = 现金进出（含手续费）+ 结算时手里份额的兑付；按成交算的估算值。'));
+    }
+  }
+
   // ---------- 筛选
   $('day').addEventListener('change', function () { state.day = this.value; state.limit = 100; syncUrl(); load(); });
   Array.prototype.forEach.call(document.querySelectorAll('#sorts button'), function (b) {
@@ -667,6 +1031,8 @@ details.table-view tr:hover { background: transparent; }
   $('d-close').addEventListener('click', function () { dlg.close(); });
   dlg.addEventListener('click', function (e) { if (e.target === dlg) dlg.close(); });
   dlg.addEventListener('close', function () {
+    clearTimeout(state.pollTimer);
+    state.traderSeq++;
     state.trader = null;
     if (state.opener && document.contains(state.opener)) state.opener.focus();
   });
@@ -694,6 +1060,10 @@ details.table-view tr:hover { background: transparent; }
     body.replaceChildren();
     var links = el('div', 'links');
     links.append(link(t.profile, 'Predict 主页 ↗', 'btn'), link(t.bscscan, 'BscScan ↗', 'btn'));
+    var chk = el('button', 'btn', '查交易规律（异常检查）');
+    chk.type = 'button';
+    chk.addEventListener('click', function () { openInspect(t.addr, state.opener); });
+    links.append(chk);
     body.append(links);
     var asOf = '';
     if (t.pnl != null) {
@@ -867,6 +1237,7 @@ details.table-view tr:hover { background: transparent; }
     }, 150);
   });
 
+  setView(state.view);
   syncUrl();
   load();
 })();

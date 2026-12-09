@@ -38,6 +38,13 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import httpx
 from dotenv import load_dotenv
 
+try:
+    import leaderboard  # 网页盈亏看板
+    _LEADERBOARD_IMPORT_ERROR = ""
+except Exception as _exc:  # 看板是附加功能：模块出了问题只关掉看板，告警照常
+    leaderboard = None  # type: ignore[assignment]
+    _LEADERBOARD_IMPORT_ERROR = f"{type(_exc).__name__}: {_exc}"
+
 
 LOG = logging.getLogger("predict_whale_bot")
 
@@ -93,6 +100,47 @@ def parse_rpc_url(raw: str) -> str:
     return url
 
 
+def parse_board_port(raw: str) -> int:
+    """看板网页的端口。没填或写错就用 8080（写错只告警：看板是附加功能，不该拦住 bot 启动）。"""
+    raw = (raw or "").strip()
+    if not raw:
+        return 8080
+    try:
+        port = int(raw)
+    except ValueError:
+        port = 0
+    if not 1 <= port <= 65535:
+        LOG.warning("看板端口 %r 不是合法端口号，改用 8080", raw[:20])
+        return 8080
+    return port
+
+
+def board_public_url_from_env() -> str:
+    """/board 消息里给的看板地址：BOARD_PUBLIC_URL 优先，没填就用 Railway 生成的公网域名。"""
+    url = (os.getenv("BOARD_PUBLIC_URL") or "").strip()
+    if not url:
+        domain = (os.getenv("RAILWAY_PUBLIC_DOMAIN") or "").strip()
+        url = f"https://{domain}" if domain else ""
+    if url and "://" not in url:
+        url = "https://" + url
+    if url:
+        try:
+            parts = urlsplit(url)
+            ok = parts.scheme in {"http", "https"} and bool(parts.hostname)
+        except ValueError:
+            ok = False
+        if not ok:
+            LOG.warning("BOARD_PUBLIC_URL 不是合法的网址，/board 里先不给链接")
+            return ""
+    return url.rstrip("/")
+
+
+def board_secret_of(cfg: "Config") -> bytes:
+    """网页看板登录链接和会话的签名密钥：BOARD_KEY 优先（改它能让所有已登录的网页失效），
+    没设就从 bot token 派生（重启、重新部署后登录照样有效）。"""
+    return leaderboard.board_secret(cfg.board_key or cfg.tg_bot_token)
+
+
 @dataclass(frozen=True)
 class Config:
     predict_api_base: str
@@ -142,6 +190,17 @@ class Config:
     # 付费节点的地址里往往带着 key，所以这个值本身绝不进日志 / 消息，要显示只显示主机名。
     bsc_rpc_url: str = ""
     chain_poll_interval_sec: float = 0.1
+
+    # 网页盈亏看板（见 leaderboard.py）。从环境变量读时默认开，BOARD_ENABLED=false 关掉；
+    # 这里的 False 只是代码里直接构造 Config（测试）时的默认值。
+    board_enabled: bool = False
+    # 看板网页监听的端口。Railway 给服务生成公网域名时会注入 PORT，默认跟着它走。
+    board_port: int = 8080
+    # 网页只对管理员（ALLOWED_USER_IDS）开放，登录链接由 /board 私聊发出。BOARD_KEY 是签名密钥
+    # （可选，不设就从 bot token 派生）；改掉它，所有已登录的网页立刻失效。
+    board_key: str = ""
+    # 看板的公网地址，/board 消息里给链接用。不填就用 Railway 的 RAILWAY_PUBLIC_DOMAIN。
+    board_public_url: str = ""
 
     @property
     def threshold_usdt_wei(self) -> int:
@@ -240,6 +299,11 @@ class Config:
             bsc_rpc_url=parse_rpc_url(os.getenv("BSC_RPC_URL", "")),
             # 多久问一次节点（秒）。BNB Chain 约 0.45s 出一个块，0.1s → 平均多等 50ms。
             chain_poll_interval_sec=max(0.05, float(os.getenv("CHAIN_POLL_INTERVAL_SEC", "0.1"))),
+
+            board_enabled=env_bool("BOARD_ENABLED", True),
+            board_port=parse_board_port(os.getenv("BOARD_PORT") or os.getenv("PORT") or ""),
+            board_key=os.getenv("BOARD_KEY", "").strip(),
+            board_public_url=board_public_url_from_env(),
         )
 
 
@@ -1296,6 +1360,12 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "btn_speed": "⚡ 测速",
         "speed_running": "⏱ 测速中，稍等几秒…",
         "speed_busy": "⏳ 刚测过，过几秒再点",
+        "btn_board": "🏆 盈亏榜",
+        "board_off": "网页盈亏看板没有开（BOARD_ENABLED=false）。",
+        "board_no_url": "（看板网页还没有公网地址：Railway → 服务 → Settings → Networking → Generate Domain；或者设 BOARD_PUBLIC_URL）",
+        "board_login": "🔐 <a href=\"{url}\">登录网页看板</a>（盈亏榜、胜率、异常地址）\n<i>链接 15 分钟内有效，只给你自己用，别转发；登录一次能用 7 天。</i>",
+        "board_login_dm": "<i>网页看板只对管理员开放，登录链接只在私聊里发：私聊我发 /board。</i>",
+        "board_need_admins": "<i>网页看板只对管理员开放：先在 Railway 变量里设 ALLOWED_USER_IDS（管理员的 Telegram 数字 ID，逗号分隔），再私聊我发 /board 拿登录链接。</i>",
         "test_caption": "🧪 <b>测试推送</b>（不是真实成交）",
         "card_delay_fmt": "延迟 {n}s",
         "card_anon_wallet": "匿名钱包",
@@ -1327,6 +1397,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
             "<code>/menu</code>  打开主菜单\n"
             "<code>/summary</code>  立刻看一次摘要\n"
             "<code>/speed</code>  测速：成交到推送各环节花多久\n"
+            "<code>/board</code>  今日盈亏榜（胜率、市场类型；附网页看板链接）\n"
             "<code>/pause</code> · <code>/resume</code>  暂停 / 恢复推送\n"
             "<code>/lang zh|en</code>  中英切换\n"
             "<code>/unsubscribe</code>  退订私聊\n\n"
@@ -1399,6 +1470,12 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "btn_speed": "⚡ Speed",
         "speed_running": "⏱ Measuring, give it a few seconds…",
         "speed_busy": "⏳ Just measured — try again in a few seconds",
+        "btn_board": "🏆 PnL board",
+        "board_off": "The web PnL board is turned off (BOARD_ENABLED=false).",
+        "board_no_url": "(The board has no public address yet: Railway → service → Settings → Networking → Generate Domain, or set BOARD_PUBLIC_URL)",
+        "board_login": "🔐 <a href=\"{url}\">Log in to the web board</a> (PnL, win rate, unusual wallets)\n<i>The link works for 15 minutes and is for you only — don't forward it. A login lasts 7 days.</i>",
+        "board_login_dm": "<i>The web board is admin-only and login links are sent in private chat only: DM me /board.</i>",
+        "board_need_admins": "<i>The web board is admin-only: set ALLOWED_USER_IDS in Railway (admins' numeric Telegram IDs, comma-separated), then DM me /board for a login link.</i>",
         "test_caption": "🧪 <b>Test alert</b> (not a real trade)",
         "card_delay_fmt": "delay {n}s",
         "card_anon_wallet": "Anon wallet",
@@ -1430,6 +1507,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
             "<code>/menu</code>  open main menu\n"
             "<code>/summary</code>  one-shot summary right now\n"
             "<code>/speed</code>  speed test: where the delay goes\n"
+            "<code>/board</code>  today's PnL leaderboard (win rate, market types; links the web board)\n"
             "<code>/pause</code> · <code>/resume</code>  stop / start alerts\n"
             "<code>/lang zh|en</code>  switch language\n"
             "<code>/unsubscribe</code>  stop DM alerts\n\n"
@@ -2047,9 +2125,14 @@ class Predict:
                 missing.add(address)
         return missing
 
-    def start_username_lookups(self, addresses: Iterable[str]) -> List["asyncio.Task[str]"]:
+    def start_username_lookups(
+        self, addresses: Iterable[str], max_inflight: Optional[int] = None,
+    ) -> List["asyncio.Task[str]"]:
         """给还没缓存的地址各起一个后台查询（同一个地址在途的不重复起），返回这些查询任务。
-        不等结果：调用方想等就自己 await，不想等就放着，查完自动进缓存。"""
+        不等结果：调用方想等就自己 await，不想等就放着，查完自动进缓存。
+
+        max_inflight：低优先级的调用（看板顺带补名字）传一个小数，在途查询到这么多就不再起新的，
+        把并发名额留给告警。"""
         now = time.monotonic()
         if now < self._username_paused_until:
             return []
@@ -2060,6 +2143,8 @@ class Predict:
                 continue
             task = self._username_tasks.get(key)
             if task is None:
+                if max_inflight is not None and len(self._username_tasks) >= max_inflight:
+                    break
                 task = asyncio.create_task(self.resolve_username(address))
                 self._username_tasks[key] = task
                 task.add_done_callback(functools.partial(self._username_task_done, key))
@@ -2923,6 +3008,7 @@ def _menu_keyboard(state: RuntimeState, *, chat_id: Optional[Any] = None) -> Dic
             [
                 {"text": t(view, "btn_blocked_list"), "callback_data": "blk:list"},
                 {"text": t(view, "btn_speed"), "callback_data": "speed"},
+                {"text": t(view, "btn_board"), "callback_data": "board"},
             ],
             [
                 {"text": t(view, "btn_lang_switch"), "callback_data": "lang:toggle"},
@@ -3047,6 +3133,11 @@ KEYBOARD_ALIASES = {
     "测速": "/speed",
     "speed": "/speed",
     "Speed": "/speed",
+    "盈亏榜": "/board",
+    "排行榜": "/board",
+    "看板": "/board",
+    "board": "/board",
+    "Board": "/board",
 }
 
 
@@ -3488,6 +3579,7 @@ class TelegramBot:
         client: httpx.AsyncClient,
         predict: "Predict",
         feed: "Optional[ChainFeed]" = None,
+        board: "Optional[leaderboard.Board]" = None,
     ) -> None:
         self.cfg = cfg
         self.state = state
@@ -3495,6 +3587,7 @@ class TelegramBot:
         self.client = client
         self.predict = predict
         self.feed = feed  # 链上直连（没开是 None）；/speed 读它的状态
+        self.board = board  # 网页盈亏看板（没开是 None）；/board 读它
         self.base = tg.base
         # 命令可以来自任何 chat（私聊 / 群 / 主告警频道）；回复就地。
         # 主告警频道（cfg.tg_chat_id）只用作告警目的地。
@@ -3622,6 +3715,7 @@ class TelegramBot:
                         {"command": "menu", "description": "打开监控菜单"},
                         {"command": "summary", "description": "查看当前窗口摘要"},
                         {"command": "speed", "description": "测速：成交到推送各环节花多久"},
+                        {"command": "board", "description": "今日盈亏榜（胜率、市场类型、网页看板）"},
                         {"command": "dfreq", "description": "汇总推送频率（点按钮选 30m / 1h / 关闭…）"},
                         {"command": "pause", "description": "暂停推送（DM 改自己 / 主频道 admin）"},
                         {"command": "resume", "description": "恢复推送"},
@@ -3799,6 +3893,8 @@ class TelegramBot:
         elif cmd in ("/speed", "/ping"):
             if not self._start_speed_test(src):
                 await self.tg.send(self._t(chat_id, "speed_busy"), chat_id=src)
+        elif cmd in ("/board", "/pnl", "/leaderboard"):
+            await self._send_board(chat_id, src, user_id=user_id, private=chat_type == "private")
         elif cmd == "/dfreq":
             # 直接弹汇总频率子菜单（用按钮选档位，不用记 /set_summary 语法）
             await self.tg.send(
@@ -3879,6 +3975,12 @@ class TelegramBot:
         if data == "summary":
             await self.tg.answer_callback_query(cb_id, "✓")
             await self._send_summary(reply_chat_id=src)
+            return
+
+        # 盈亏榜：只读，谁都能点；榜单另发一条消息
+        if data == "board":
+            await self.tg.answer_callback_query(cb_id, "✓")
+            await self._send_board(chat_id, src, user_id=user_id, private=chat_type == "private")
             return
 
         # 测速：只读，谁都能点；结果另发一条消息
@@ -4164,6 +4266,52 @@ class TelegramBot:
                 reply_markup=_menu_keyboard(self.state, chat_id=chat_id),
                 chat_id=src,
             )
+
+    # ---------- /board 盈亏榜 ----------
+
+    def _is_board_admin(self, user_id: Any) -> bool:
+        """网页看板的管理员：必须在 ALLOWED_USER_IDS 里。和 _is_admin 不同，名单为空时谁都不算
+        （空名单下 bot 命令谁都能用，是为了兼容老部署；网页里有全站的盈亏和异常地址，不能这样放开）。"""
+        if not self._admin_user_ids:
+            return False
+        try:
+            return int(user_id) in self._admin_user_ids
+        except (TypeError, ValueError):
+            return False
+
+    def board_login_url(self, user_id: Any) -> str:
+        """给这个管理员的网页登录链接（15 分钟内有效）。没有公网地址返回空串。"""
+        base = self.cfg.board_public_url
+        if not base or leaderboard is None:
+            return ""
+        token = leaderboard.sign_token(board_secret_of(self.cfg), "login", int(user_id), leaderboard.LOGIN_TTL_SEC)
+        return f"{base}/login?t={token}"
+
+    async def _send_board(self, chat_id: Any, reply_chat_id: Any, *, user_id: Any, private: bool) -> None:
+        """今日盈利榜前 10（带胜率和主要市场类型）。网页只对管理员开放：登录链接只在管理员和
+        bot 的私聊里发（群里、频道里发出来别人也能点）。"""
+        if self.board is None:
+            await self.tg.send(self._t(chat_id, "board_off"), chat_id=reply_chat_id)
+            return
+        lang = self.state.get_lang_for(chat_id)
+        try:
+            text = await self.board.telegram_text(10, lang=lang)
+        except Exception:
+            LOG.exception("[board] 生成 Telegram 榜单出错")
+            text = "⚠️ 盈亏榜暂时出不来，稍后再试" if lang == "zh" else "⚠️ Leaderboard unavailable, try again later"
+        if self._is_board_admin(user_id):
+            if not private:
+                text += "\n\n" + self._t(chat_id, "board_login_dm")
+            elif not self.cfg.board_public_url:
+                text += "\n\n<i>" + self._t(chat_id, "board_no_url") + "</i>"
+            else:
+                url = self.board_login_url(user_id)
+                text += "\n\n" + self._t(chat_id, "board_login").format(url=html.escape(url, quote=True))
+                LOG.info("[board] 给管理员 %s 发了网页登录链接", user_id)
+        elif not self._admin_user_ids and self._is_admin(user_id) and private:
+            # 没设管理员名单（老部署）：告诉能用命令的人怎么开网页
+            text += "\n\n" + self._t(chat_id, "board_need_admins")
+        await self.tg.send(text, chat_id=reply_chat_id)
 
     # ---------- /speed 测速 ----------
 
@@ -5252,6 +5400,7 @@ class _MatchMonitor:
         tg: Telegram,
         stop: asyncio.Event,
         feed: Optional[ChainFeed] = None,
+        board: "Optional[leaderboard.Board]" = None,
     ) -> None:
         self.cfg = cfg
         self.state = state
@@ -5259,6 +5408,8 @@ class _MatchMonitor:
         self.tg = tg
         self.stop = stop
         self.perf = predict.perf
+        # 网页盈亏看板：每条新成交（不管金额）都交给它记账，见 _feed_board
+        self.board = board
         # ---- 链上直连（feed 为 None = 没开，下面这些都不会被用到）----
         self.feed = feed
         self.chain_task: "Optional[asyncio.Task[None]]" = None
@@ -5299,7 +5450,8 @@ class _MatchMonitor:
         self.last_fail_at = 0.0
         self.patient = False     # 保守模式：连续失败后一次只发一个请求、耐心等应答
         self.pause_until = 0.0   # 这个时刻之前不发轮询（失败退避 / 被限速）
-        self.slow_interval_logged = 0.0
+        # 从负无穷起算：机器刚开机时 time.monotonic() 还不到 600，从 0 起算会把头一次警告吞掉
+        self.slow_interval_logged = float("-inf")
         self.polls: "set[asyncio.Task[bool]]" = set()
         self.dispatches: "set[asyncio.Task[None]]" = set()
 
@@ -5685,6 +5837,10 @@ class _MatchMonitor:
                 fetched_n, new_n, filtered_n, min_threshold,
             )
 
+        if self.board is not None and new_events:
+            # 看板记账排到下一轮事件循环：这一轮入队的告警先发出去，记账不占告警的时间
+            asyncio.get_running_loop().call_soon(self._feed_board, [ev for ev, _late in new_events])
+
         hb = self.heartbeat
         hb["polls"] += 1
         hb["new"] += new_n
@@ -5702,6 +5858,14 @@ class _MatchMonitor:
         if received_mono - self.heartbeat_since >= MONITOR_HEARTBEAT_SEC:
             self._log_heartbeat(received_mono)
         return filtered_n
+
+    def _feed_board(self, events: List[Dict[str, Any]]) -> None:
+        """把新成交交给看板记账（旧 → 新）。看板自己兜住所有异常，这里不会抛。"""
+        board = self.board
+        if board is None:
+            return
+        for ev in events:
+            board.ingest_live(ev)
 
     def _min_threshold(self) -> Decimal:
         """全局阈值和所有订阅者各自的阈值里最低的那个。成交额过了它才值得往下走，
@@ -6137,8 +6301,9 @@ async def monitor_matches(
     tg: Telegram,
     stop: asyncio.Event,
     feed: Optional[ChainFeed] = None,
+    board: "Optional[leaderboard.Board]" = None,
 ) -> None:
-    await _MatchMonitor(cfg, state, predict, tg, stop, feed).run()
+    await _MatchMonitor(cfg, state, predict, tg, stop, feed, board).run()
 
 
 # -------------------- 每小时摘要 --------------------
@@ -6345,6 +6510,48 @@ async def _supervise(
         delay = min(delay * 2, SUPERVISE_MAX_BACKOFF_SEC)
 
 
+def _make_board(
+    cfg: Config, predict: "Predict", client: Optional[httpx.AsyncClient],
+) -> "Tuple[Optional[leaderboard.Board], Optional[leaderboard.BoardServer]]":
+    """建网页盈亏看板。出任何问题只关看板、记日志，不影响告警。"""
+    if client is None or leaderboard is None:
+        return None, None
+    try:
+        board_cfg = leaderboard.BoardConfig.from_env(
+            api_base=cfg.predict_api_base,
+            api_key=cfg.predict_api_key,
+            tz_name=cfg.display_tz,
+            state_path_hint=cfg.seen_state_path,
+            user_url_template=cfg.user_url_template,
+            market_url_template=cfg.market_url_template,
+        )
+        board = leaderboard.Board(
+            board_cfg,
+            client,
+            # 榜单上的名字和告警卡片共用一份缓存；榜上缺名字的钱包顺带去查，
+            # 但最多占 4 个查名字的名额，留给告警的不被挤掉
+            name_of=predict.cached_username,
+            lookup_names=lambda addrs: predict.start_username_lookups(addrs, max_inflight=4),
+        )
+        admins = cfg.allowed_user_ids
+        server = leaderboard.BoardServer(
+            board, port=cfg.board_port, secret=board_secret_of(cfg),
+            # 每个请求都重新判断：只认 ALLOWED_USER_IDS 里的人（空名单 = 谁都进不来）
+            is_admin=lambda uid: bool(admins) and uid in admins,
+        )
+    except Exception:
+        LOG.exception("[board] 看板启动失败，这次不开看板（告警照常）")
+        return None, None
+    LOG.info(
+        "[board] 看板已开：端口 %d%s，只对 %d 个管理员开放", cfg.board_port,
+        "，公网地址 " + cfg.board_public_url if cfg.board_public_url else "，还没有公网地址（Railway 里 Generate Domain）",
+        len(cfg.allowed_user_ids),
+    )
+    if not cfg.allowed_user_ids:
+        LOG.warning("[board] 没设 ALLOWED_USER_IDS：网页看板只对管理员开放，现在谁都登录不了")
+    return board, server
+
+
 async def main() -> None:
     # 先读 .env、配好日志，再加载 Config / RuntimeState：LOG_LEVEL 可能就写在 .env 里；
     # 而加载阶段打的 INFO 日志（从磁盘恢复了哪些订阅者、各自阈值多少）在 basicConfig
@@ -6435,12 +6642,27 @@ async def main() -> None:
             limits=httpx.Limits(max_keepalive_connections=2, max_connections=4, keepalive_expiry=120),
             headers=headers,
         )
-    async with client, predict_client, (chain_client or contextlib.nullcontext()):
+    # - 网页盈亏看板（默认开）：补历史成交、查官方盈亏和市场结算都走这个池子，量不小，
+    #   跟告警轮询分开，不抢它的连接。
+    board_client: Optional[httpx.AsyncClient] = None
+    if cfg.board_enabled and leaderboard is not None:
+        board_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(20.0),
+            http2=False,
+            limits=httpx.Limits(max_keepalive_connections=8, max_connections=12, keepalive_expiry=60),
+            headers=headers,
+        )
+    elif cfg.board_enabled:
+        LOG.error("[board] 看板模块加载失败，这次不开看板（告警照常）：%s", _LEADERBOARD_IMPORT_ERROR)
+    async with client, predict_client, (chain_client or contextlib.nullcontext()), \
+            (board_client or contextlib.nullcontext()):
         perf = SpeedStats()  # 各环节耗时的滚动统计，/speed 读它
         tg = Telegram(cfg, client, perf)
         predict = Predict(cfg, predict_client, perf)
         feed = ChainFeed(cfg.bsc_rpc_url, chain_client, perf) if chain_client is not None else None
-        bot = TelegramBot(cfg, state, tg, client, predict, feed)
+        # 看板要在监控开始之前建好：它先读上次的存盘、定好要回补哪一段，再接实时成交
+        board, board_server = _make_board(cfg, predict, board_client)
+        bot = TelegramBot(cfg, state, tg, client, predict, feed, board)
 
         def _on_chat_unreachable(chat_id: str, reason: str) -> None:
             # Telegram 明确拒收的订阅者（拉黑 / 注销 / 被踢）：打上标记，之后的 fanout
@@ -6472,8 +6694,13 @@ async def main() -> None:
 
         # 成交大单监控（始终运行，盘口监控已移除）。
         monitor_task = _spawn(
-            "monitor_matches", lambda: monitor_matches(cfg, state, predict, tg, stop, feed),
+            "monitor_matches", lambda: monitor_matches(cfg, state, predict, tg, stop, feed, board),
         )
+        # 网页盈亏看板：后台记账（回补 / 结算 / 官方盈亏 / 存盘）和网页服务
+        board_tasks: "List[asyncio.Task[None]]" = []
+        if board is not None and board_server is not None:
+            board_tasks.append(_spawn("board", lambda: board.run(stop)))
+            board_tasks.append(_spawn("board_web", lambda: board_server.run(stop)))
         # 菜单/命令处理任务，与监控任务并行。
         bot_task = _spawn("telegram_bot", lambda: bot.run(stop))
         # 每 N 秒推一次摘要。state.summary_interval_sec=0 时任务空转直到被打开。
@@ -6504,8 +6731,17 @@ async def main() -> None:
         await asyncio.gather(monitor_task, return_exceptions=True)
         predict.cancel_username_lookups()
 
-        # 3) 已经入队的告警尽量发完，最后才是停止通知。
-        await tg.flush(SHUTDOWN_FLUSH_SEC)
+        # 3) 已经入队的告警尽量发完；同时看板存一次盘（实时成交这时已经停了，存下来的
+        #    "记到哪儿了"是准的，下次启动从这里接着补）。最后才是停止通知。
+        if board_tasks:
+            await asyncio.wait(board_tasks, timeout=5.0)
+            for task in board_tasks:
+                task.cancel()
+            await asyncio.gather(*board_tasks, return_exceptions=True)
+        await asyncio.gather(
+            tg.flush(SHUTDOWN_FLUSH_SEC),
+            board.close() if board is not None else asyncio.sleep(0),
+        )
         await tg.send(t(state, "stopped"), silent=True)
 
 

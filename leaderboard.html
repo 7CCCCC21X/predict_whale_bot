@@ -486,6 +486,53 @@ details.table-view tr:hover { background: transparent; }
 .m-skel-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
 .m-skel-box { height: 64px; border-radius: 10px; background: var(--page); border: 1px solid var(--grid); animation: m-pulse 1.2s ease-in-out infinite; }
 
+/* 自定义盈亏统计周期条 & 选择面板 */
+.m-metric-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 10px;
+}
+.m-metric-label { font-size: 12px; font-weight: 600; color: var(--ink-2); margin-right: 2px; }
+.m-metric-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.m-mchip {
+  display: inline-flex; align-items: center; gap: 2px; height: 26px; padding: 0 5px 0 10px;
+  border-radius: 13px; border: 1px solid var(--border); background: var(--surface);
+  color: var(--ink); font-size: 12px; font-weight: 550; box-shadow: var(--shadow);
+}
+.m-mchip.solo { padding-right: 10px; }
+.m-mchip-del {
+  border: 0; background: transparent; color: var(--ink-2); font-size: 13px; line-height: 1;
+  width: 18px; height: 18px; border-radius: 50%; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; padding: 0;
+}
+.m-mchip-del:hover { background: var(--down-bg); color: var(--down); }
+.m-metric-add {
+  height: 26px; padding: 0 10px; border-radius: 13px; border: 1px dashed var(--brand);
+  background: rgba(99, 85, 232, 0.06); color: var(--brand); font-size: 12px; font-weight: 600; cursor: pointer;
+}
+.m-metric-add:hover, .m-metric-add[aria-expanded="true"] { background: var(--brand); color: #fff; border-style: solid; }
+.m-metric-reset { font-size: 12px; color: var(--ink-2); margin-left: auto; }
+.m-metric-pop { padding: 12px 14px; margin-bottom: 10px; }
+.m-mp-head {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 6px; margin-bottom: 9px; font-size: 12.5px; color: var(--ink-2); font-weight: 550;
+}
+.m-mp-presets { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.m-mp-btn {
+  height: 28px; padding: 0 11px; border-radius: 14px; border: 1px solid var(--border);
+  background: var(--page); color: var(--ink-2); font-size: 12px; cursor: pointer; font-weight: 500;
+}
+.m-mp-btn:hover { border-color: var(--brand); color: var(--ink); }
+.m-mp-btn[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: var(--surface); font-weight: 600; }
+.m-mp-custom {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-top: 10px; border-top: 1px solid var(--grid);
+}
+.m-mp-custom input[type="number"] {
+  width: 118px; height: 30px; padding: 0 8px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--page); color: var(--ink); font: inherit; font-size: 13px; font-variant-numeric: tabular-nums;
+}
+.m-mp-custom input[type="number"]:focus { border-color: var(--brand); background: var(--surface); outline: none; box-shadow: 0 0 0 3px rgba(99, 85, 232, 0.12); }
+.m-mp-custom select { height: 30px; padding: 0 26px 0 8px; border-radius: 8px; font-size: 12.5px; }
+.m-mp-note { margin: 0 0 0 auto; font-size: 11.5px; }
+
 /* 两边合计盈亏对比卡片（与官方极简白底细线一致） */
 .m-sum-grid { display: grid; grid-template-columns: 1fr; gap: 10px; margin-bottom: 10px; }
 .m-sum-box {
@@ -513,7 +560,7 @@ details.table-view tr:hover { background: transparent; }
 .m-kpi-bar-up { background: var(--up); opacity: 0.72; }
 .m-kpi-bar-down { background: var(--down); opacity: 0.68; }
 
-/* 对比区：3 项盈亏差值 + 聪明钱信号进度条 */
+/* 对比区：各周期盈亏差值 + 聪明钱信号进度条 */
 .m-diff { padding: 12px 16px; }
 .m-diff-grid { display: grid; grid-template-columns: 1fr; gap: 8px; }
 .m-diff-item { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 13px; padding: 7px 10px; border-radius: 8px; background: var(--page); border: 1px solid var(--grid); }
@@ -669,6 +716,8 @@ details.table-view tr:hover { background: transparent; }
 .d-ctx-side.s0 { color: var(--side-a); }
 .d-ctx-side.s1 { color: var(--side-b); }
 .d-ctx-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.d-ctx-grid[data-cols="1"] { grid-template-columns: 1fr; }
+.d-ctx-grid[data-cols="2"], .d-ctx-grid[data-cols="4"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .d-ctx-cell { background: var(--surface); border: 1px solid var(--grid); border-radius: 8px; padding: 6px 8px; min-width: 0; }
 .d-ctx-l { font-size: 11px; color: var(--ink-2); }
 .d-ctx-v { font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -700,6 +749,8 @@ details.table-view tr:hover { background: transparent; }
 
 @media (min-width: 560px) {
   .m-sum-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .m-sum-kpis[data-cols="1"] { grid-template-columns: 1fr; }
+  .m-sum-kpis[data-cols="2"], .m-sum-kpis[data-cols="4"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .m-kpi { display: block; padding: 8px 10px 10px; }
   .m-kpi-l { font-size: 11px; }
   .m-kpi-v { text-align: left; margin-top: 2px; }
@@ -710,9 +761,12 @@ details.table-view tr:hover { background: transparent; }
   .m-ctrl-toggle { display: none; }
   .m-toolbar { display: flex; margin-top: 0; }
   .m-diff-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+  .m-diff-grid[data-cols="1"] { grid-template-columns: 1fr; }
+  .m-diff-grid[data-cols="2"], .m-diff-grid[data-cols="4"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .m-signals { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
   .m-mob-tabs { display: none; }
   .m-holders-shell .table-wrap { overflow: visible; }
+  .m-sides.xmany-cols .table-wrap { overflow-x: auto; }
   .m-table thead { position: static; width: auto; height: auto; overflow: visible; clip: auto; white-space: normal; display: table-header-group; }
   .m-table thead th {
     position: sticky; top: 56px; z-index: 2;
@@ -728,6 +782,10 @@ details.table-view tr:hover { background: transparent; }
   .m-table td.m-rank { width: 2.8em; text-align: center; padding-left: 10px; padding-right: 2px; }
   .m-table td.m-who { max-width: 14.5em; }
   .m-table td.m-pnl-cell { display: table-cell; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; font-weight: 550; font-size: 13px; }
+  .m-sides.many-cols .m-table thead th, .m-sides.many-cols .m-table td { padding-left: 4px; padding-right: 4px; }
+  .m-sides.many-cols .m-table td.m-pnl-cell { font-size: 12px; }
+  .m-sides.many-cols .m-table td.m-who { max-width: 11.5em; }
+  .m-sides.many-cols .m-ava { width: 26px; height: 26px; }
   .m-table td.m-pnls-mob { display: none; }
   .m-table td.m-shares { text-align: right; padding-right: 16px; }
   .m-table tfoot { display: table-footer-group; }
@@ -744,6 +802,7 @@ details.table-view tr:hover { background: transparent; }
   .m-hot-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (min-width: 1120px) {
+  .m-diff-grid[data-cols="4"] { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .m-sides { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .m-side-col + .m-side-col { border-top: 0; border-left: 1px solid var(--grid); }
 }
@@ -963,6 +1022,31 @@ details.table-view tr:hover { background: transparent; }
     <div id="m-result" hidden>
       <section class="card m-head-card" id="m-head-card"></section>
       <section id="m-summary" aria-label="两边合计盈亏对比">
+        <div class="m-metric-bar" id="m-metric-bar">
+          <span class="m-metric-label">盈亏周期</span>
+          <div class="m-metric-chips" id="m-metric-chips"></div>
+          <button type="button" class="m-metric-add" id="m-metric-toggle" aria-expanded="false">+ 自定义添加</button>
+          <button type="button" class="linkish m-metric-reset" id="m-metric-reset" hidden>恢复默认</button>
+        </div>
+        <div class="card m-metric-pop" id="m-metric-pop" hidden>
+          <div class="m-mp-head">
+            <span>自由增删盈亏周期（最多 6 项，联动合计、对比、表格、排序与导出）</span>
+            <button type="button" class="linkish" id="m-metric-close">完成</button>
+          </div>
+          <div class="m-mp-presets" id="m-mp-presets"></div>
+          <form class="m-mp-custom" id="m-mp-form">
+            <span class="hint">自定义周期：近</span>
+            <label class="sr" for="m-mp-num">数量</label>
+            <input id="m-mp-num" type="number" min="2" max="365" step="1" placeholder="如 5 / 15 / 60" required>
+            <label class="sr" for="m-mp-unit">单位</label>
+            <select id="m-mp-unit" aria-label="自定义周期单位">
+              <option value="d" selected>天（2–365 天）</option>
+              <option value="h">小时（1–24 小时）</option>
+            </select>
+            <button type="submit" class="btn sm primary">添加</button>
+            <span class="hint m-mp-note">30 天内秒出 · 超过 30 天按需补拉全历史</span>
+          </form>
+        </div>
         <div class="m-sum-grid" id="m-sum-grid"></div>
         <div class="card m-diff" id="m-diff" hidden></div>
       </section>
@@ -983,9 +1067,9 @@ details.table-view tr:hover { background: transparent; }
           <div class="m-toolbar" id="m-toolbar">
             <div class="seg" id="m-sorts" role="group" aria-label="排序方式">
               <button type="button" data-msort="shares" aria-pressed="true">按份额</button>
-              <button type="button" data-msort="pnl_all" aria-pressed="false">按总盈亏</button>
-              <button type="button" data-msort="pnl_1d" aria-pressed="false">按当天</button>
-              <button type="button" data-msort="pnl_7d" aria-pressed="false">按近 7 天</button>
+              <button type="button" data-msort="all" aria-pressed="false">按总盈亏</button>
+              <button type="button" data-msort="1d" aria-pressed="false">按当天</button>
+              <button type="button" data-msort="7d" aria-pressed="false">按近7天</button>
             </div>
             <button type="button" class="m-dir-btn" id="m-dir" data-dir="desc" title="点击切换降序 / 升序（看盈利最多或亏损最多）">↓ 降序</button>
             <div class="seg" id="m-pnl-filter" role="group" aria-label="盈亏筛选">
@@ -1018,8 +1102,8 @@ details.table-view tr:hover { background: transparent; }
       <dl>
         <dt>两边持有者与份额</dt>
         <dd>先拉取该市场的成交记录（最多 12,000 笔）找出所有参与交易的钱包并按份额排序；对未结算市场，排在前面的持有者会再通过 Predict 官方持仓接口核对当前实际持有份额（自动修正链上拆分、合并、平仓），已结算市场保留结算前的成交推算份额。点击任意用户可立刻查看本市场持仓速览及最近 3 天交易详情。</dd>
-        <dt>总盈亏 / 当天盈亏 / 近 7 天盈亏</dt>
-        <dd>均来自 Predict 官方的钱包累计盈亏曲线（predict.fun 个人主页同源）：总盈亏取最新累计值；当天盈亏取<span id="m-tz-name">北京时间</span>当天 0 点到现在的变动；近 7 天盈亏取最近 7 天的变动。显示 — 表示该地址在 Predict 上无公开盈亏账户。</dd>
+        <dt>自定义盈亏周期（总盈亏 / 当天 / 近 N 小时 / 近 N 天）</dt>
+        <dd>均来自 Predict 官方的钱包累计盈亏曲线（predict.fun 个人主页同源）：总盈亏取最新累计值；当天盈亏取<span id="m-tz-name">北京时间</span>当天 0 点到现在的变动；1–24 小时取小时曲线滚动变动，2–30 天取 30 天日线滚动变动（零额外请求秒出），超过 30 天按需补拉全历史曲线。支持最多同时展示 6 项并自动记住配置，显示 — 表示该地址在 Predict 上无公开盈亏账户。</dd>
         <dt>聪明钱占比、资金加权与异常标签</dt>
         <dd>合计为当前筛选条件下已查到盈亏持有者之和，并同步提供「盈利玩家持仓占比」与「资金加权均盈亏」（按各自份额加权，防止小仓位巨鲸拉偏直觉），也可通过「≥$100 / ≥$500 / ≥$2K」过滤小额噪音。同时持有两边的标「双边」（悬停可联动高亮对侧同地址），历史总盈亏 ≥ $10,000 且近 7 天盈利的标「聪明钱」，近 3 天命中看板异常规则的标「提前下注 / 对倒」。</dd>
       </dl>
@@ -1045,9 +1129,89 @@ details.table-view tr:hover { background: transparent; }
   var $ = function (id) { return document.getElementById(id); };
   var SORTS = { pnl: '盈利榜', loss: '亏损榜', winrate: '胜率榜', volume: '成交额榜' };
   var GROUPS = { all: '全部', crypto: '加密', finance: '金融', sports: '体育', esports: '电竞', politics: '政治', other: '其它' };
+  var MMETRICS_KEY = 'pb_market_metrics_v1';
+  var DEFAULT_METRICS = ['all', '1d', '7d'];
+  var MAX_METRICS = 6;
+  var METRIC_PRESETS = ['all', '1d', '1h', '6h', '12h', '24h', '3d', '7d', '14d', '30d', '90d', '180d', '365d'];
+  function normalizeMetricKey(raw) {
+    var s = String(raw || '').trim().toLowerCase();
+    if (s === 'all' || s === 'pnl_all') return 'all';
+    if (s === '1d' || s === 'pnl_1d') return '1d';
+    if (s === 'pnl_7d') return '7d';
+    var mh = /^(\d+)h$/.exec(s);
+    if (mh) {
+      var nh = +mh[1];
+      return (nh >= 1 && nh <= 24) ? (nh + 'h') : '';
+    }
+    var md = /^(\d+)d$/.exec(s);
+    if (md) {
+      var nd = +md[1];
+      if (nd === 1) return '1d';
+      return (nd >= 2 && nd <= 3650) ? (nd + 'd') : '';
+    }
+    return '';
+  }
+  function parseMetricsList(raw) {
+    var arr = Array.isArray(raw) ? raw : (typeof raw === 'string' ? raw.split(',') : []);
+    var out = [], seen = {};
+    for (var i = 0; i < arr.length; i++) {
+      var k = normalizeMetricKey(arr[i]);
+      if (k && !seen[k]) {
+        seen[k] = 1;
+        out.push(k);
+        if (out.length >= MAX_METRICS) break;
+      }
+    }
+    return out.length ? out : DEFAULT_METRICS.slice();
+  }
+  function isDefaultMetrics(list) {
+    return Array.isArray(list) && list.join(',') === DEFAULT_METRICS.join(',');
+  }
+  function readSavedMetrics() {
+    try {
+      var raw = JSON.parse(localStorage.getItem(MMETRICS_KEY) || 'null');
+      if (Array.isArray(raw) && raw.length) return parseMetricsList(raw);
+    } catch (e) {}
+    return DEFAULT_METRICS.slice();
+  }
+  function writeSavedMetrics(list) {
+    try { localStorage.setItem(MMETRICS_KEY, JSON.stringify(list)); } catch (e) {}
+  }
+  function metricInfo(key) {
+    if (key === 'all') {
+      return { key: 'all', label: '总盈亏', sumLabel: '总盈亏合计', diffLabel: '总盈亏对比', sortLabel: '按总盈亏', colLabel: '总盈亏', mobLabel: '总', tip: '历史累计总盈亏' };
+    }
+    if (key === '1d') {
+      return { key: '1d', label: '当天', sumLabel: '当天盈亏合计', diffLabel: '当天盈亏对比', sortLabel: '按当天', colLabel: '当天', mobLabel: '今', tip: '本地时区当天 0 点起' };
+    }
+    if (key.slice(-1) === 'h') {
+      var nh = +key.slice(0, -1);
+      return { key: key, label: '近 ' + nh + ' 小时', sumLabel: '近 ' + nh + ' 小时合计', diffLabel: '近 ' + nh + ' 小时对比', sortLabel: '按近' + nh + 'h', colLabel: '近' + nh + 'h', mobLabel: nh + 'h', tip: '最近 ' + nh + ' 小时滚动盈亏' };
+    }
+    var nd = +key.slice(0, -1);
+    if (nd === 365) {
+      return { key: key, label: '近 1 年', sumLabel: '近 1 年合计', diffLabel: '近 1 年对比', sortLabel: '按近1年', colLabel: '近1年', mobLabel: '1年', tip: '最近 365 天滚动盈亏' };
+    }
+    return { key: key, label: '近 ' + nd + ' 天', sumLabel: '近 ' + nd + ' 天合计', diffLabel: '近 ' + nd + ' 天对比', sortLabel: '按近' + nd + '天', colLabel: '近' + nd + '天', mobLabel: nd + '天', tip: '最近 ' + nd + ' 天滚动盈亏' };
+  }
+  function normalizeMsort(raw, metrics) {
+    if (!raw || raw === 'shares') return 'shares';
+    var mk = normalizeMetricKey(raw);
+    return (mk && metrics.indexOf(mk) >= 0) ? mk : 'shares';
+  }
+  function holderPnl(h, key) {
+    if (!h) return null;
+    if (h.pnls && Object.prototype.hasOwnProperty.call(h.pnls, key)) return h.pnls[key];
+    if (key === 'all') return h.pnl_all != null ? h.pnl_all : null;
+    if (key === '1d') return h.pnl_1d != null ? h.pnl_1d : null;
+    if (key === '7d') return h.pnl_7d != null ? h.pnl_7d : null;
+    return null;
+  }
   function readUrlState() {
     var p = new URLSearchParams(location.search);
     var v = p.get('view');
+    var rawM = p.get('metrics');
+    var mmetrics = rawM ? parseMetricsList(rawM) : readSavedMetrics();
     return {
       day: /^\d{4}-\d{2}-\d{2}$/.test(p.get('day') || '') ? p.get('day') : '',
       group: GROUPS[p.get('group')] ? p.get('group') : 'all',
@@ -1058,7 +1222,8 @@ details.table-view tr:hover { background: transparent; }
       mq: (p.get('q') || '').trim(),
       mmid: /^\d+$/.test(p.get('mid') || '') ? +p.get('mid') : 0,
       mtop: ['20', '50', '100', '200'].indexOf(p.get('top')) >= 0 ? +p.get('top') : 20,
-      msort: ['shares', 'pnl_all', 'pnl_1d', 'pnl_7d'].indexOf(p.get('msort')) >= 0 ? p.get('msort') : 'shares',
+      mmetrics: mmetrics,
+      msort: normalizeMsort(p.get('msort'), mmetrics),
       mdir: p.get('mdir') === 'asc' ? 'asc' : 'desc',
       mpf: ['win', 'loss'].indexOf(p.get('pf')) >= 0 ? p.get('pf') : 'all',
       mmin: ['100', '500', '2000'].indexOf(p.get('min')) >= 0 ? +p.get('min') : 0,
@@ -1071,9 +1236,9 @@ details.table-view tr:hover { background: transparent; }
     limit: 100, data: null, timer: 0, seq: 0, traderSeq: 0, opener: null, trader: null, daysKey: '',
     view: init.view, adays: init.adays, akind: init.akind,
     adata: null, aseq: 0, aerror: '', pollTimer: 0,
-    mq: init.mq, mmid: init.mmid, mtop: init.mtop, msort: init.msort, mdir: init.mdir,
+    mq: init.mq, mmid: init.mmid, mtop: init.mtop, mmetrics: init.mmetrics, msort: init.msort, mdir: init.mdir,
     mpf: init.mpf, mmin: init.mmin, mnodual: init.mnodual,
-    mfilter: '', mhistOpen: false, mhotOpen: false, mctrlOpen: false, mloading: false,
+    mfilter: '', mhistOpen: false, mhotOpen: false, mctrlOpen: false, mmetricOpen: false, mloading: false,
     mhot: null, mhotLoaded: false,
     mmob: 'all', mdata: null, mseq: 0, mtimer: 0, merror: '', msubKey: '',
     inspectCtx: null
@@ -1315,6 +1480,7 @@ details.table-view tr:hover { background: transparent; }
       if (state.mq) p.set('q', state.mq);
       if (state.mmid) p.set('mid', state.mmid);
       if (state.mtop !== 20) p.set('top', state.mtop);
+      if (!isDefaultMetrics(state.mmetrics)) p.set('metrics', state.mmetrics.join(','));
       if (state.msort !== 'shares') p.set('msort', state.msort);
       if (state.mdir === 'asc') p.set('mdir', 'asc');
       if (state.mpf !== 'all') p.set('pf', state.mpf);
@@ -1337,13 +1503,14 @@ details.table-view tr:hover { background: transparent; }
     state.day = u.day; state.group = u.group; state.sort = u.sort;
     state.adays = u.adays; state.akind = u.akind;
     state.mq = u.mq; state.mmid = u.mmid; state.mtop = u.mtop;
+    state.mmetrics = u.mmetrics;
     state.msort = u.msort; state.mdir = u.mdir; state.mpf = u.mpf;
     state.mmin = u.mmin; state.mnodual = u.mnodual;
     if (marketChanged) {
       state.mmob = 'all'; state.mfilter = ''; state.mdata = null; state.msubKey = '';
       if ($('m-input')) $('m-input').value = state.mq;
     }
-    state.mhistOpen = false; state.mhotOpen = false;
+    state.mhistOpen = false; state.mhotOpen = false; state.mmetricOpen = false;
     setView(u.view);
     load();
   });
@@ -1627,6 +1794,111 @@ details.table-view tr:hover { background: transparent; }
     });
     syncMarketButtons();
   }
+  var msortRenderedKey = '';
+  function renderMarketSortButtons() {
+    var box = $('m-sorts');
+    if (!box) return;
+    var key = state.mmetrics.join(',');
+    if (key !== msortRenderedKey) {
+      msortRenderedKey = key;
+      box.replaceChildren();
+      var items = [{ k: 'shares', label: '按份额' }];
+      state.mmetrics.forEach(function (m) {
+        var inf = metricInfo(m);
+        items.push({ k: m, label: inf.sortLabel });
+      });
+      items.forEach(function (it) {
+        var b = el('button', null, it.label);
+        b.type = 'button';
+        b.setAttribute('data-msort', it.k);
+        b.setAttribute('aria-pressed', state.msort === it.k ? 'true' : 'false');
+        b.addEventListener('click', function () { setMarketSort(it.k); });
+        box.append(b);
+      });
+    } else {
+      Array.prototype.forEach.call(box.querySelectorAll('button'), function (b) {
+        b.setAttribute('aria-pressed', b.getAttribute('data-msort') === state.msort ? 'true' : 'false');
+      });
+    }
+  }
+  function setMetrics(nextList, msg) {
+    var clean = parseMetricsList(nextList);
+    state.mmetrics = clean;
+    writeSavedMetrics(clean);
+    if (state.msort !== 'shares' && clean.indexOf(state.msort) < 0) {
+      state.msort = 'shares';
+    }
+    syncMarketButtons();
+    renderMetricBar();
+    syncUrl();
+    if (msg) toast(msg);
+    if (state.mq) loadMarket(false);
+  }
+  function toggleMetric(key) {
+    var k = normalizeMetricKey(key);
+    if (!k) return;
+    var inf = metricInfo(k);
+    var idx = state.mmetrics.indexOf(k);
+    if (idx >= 0) {
+      if (state.mmetrics.length <= 1) {
+        toast('至少保留 1 个盈亏周期');
+        return;
+      }
+      var next = state.mmetrics.slice();
+      next.splice(idx, 1);
+      setMetrics(next, '已移除 ' + inf.label);
+    } else {
+      if (state.mmetrics.length >= MAX_METRICS) {
+        toast('最多同时显示 ' + MAX_METRICS + ' 个周期，请先移除一个');
+        return;
+      }
+      setMetrics(state.mmetrics.concat([k]), '已添加 ' + inf.label);
+    }
+  }
+  function renderMetricBar() {
+    var chips = $('m-metric-chips');
+    if (chips) {
+      chips.replaceChildren();
+      var solo = state.mmetrics.length <= 1;
+      state.mmetrics.forEach(function (m) {
+        var inf = metricInfo(m);
+        var ch = el('span', 'm-mchip' + (solo ? ' solo' : ''));
+        ch.title = inf.tip;
+        ch.append(el('span', null, inf.label));
+        if (!solo) {
+          var del = el('button', 'm-mchip-del', '×');
+          del.type = 'button';
+          del.setAttribute('aria-label', '移除 ' + inf.label);
+          del.addEventListener('click', function () { toggleMetric(m); });
+          ch.append(del);
+        }
+        chips.append(ch);
+      });
+    }
+    if ($('m-metric-toggle')) {
+      $('m-metric-toggle').setAttribute('aria-expanded', state.mmetricOpen ? 'true' : 'false');
+    }
+    if ($('m-metric-reset')) {
+      $('m-metric-reset').hidden = isDefaultMetrics(state.mmetrics);
+    }
+    if ($('m-metric-pop')) {
+      $('m-metric-pop').hidden = !state.mmetricOpen;
+    }
+    var presets = $('m-mp-presets');
+    if (presets && state.mmetricOpen) {
+      presets.replaceChildren();
+      METRIC_PRESETS.forEach(function (k) {
+        var inf = metricInfo(k);
+        var on = state.mmetrics.indexOf(k) >= 0;
+        var b = el('button', 'm-mp-btn', (on ? '✓ ' : '+ ') + inf.label);
+        b.type = 'button';
+        b.title = inf.tip;
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
+        b.addEventListener('click', function () { toggleMetric(k); });
+        presets.append(b);
+      });
+    }
+  }
   function syncMarketButtons() {
     var inp = $('m-input');
     if (inp) {
@@ -1640,9 +1912,7 @@ details.table-view tr:hover { background: transparent; }
     Array.prototype.forEach.call(document.querySelectorAll('#m-tops button'), function (b) {
       b.setAttribute('aria-pressed', +b.getAttribute('data-top') === state.mtop ? 'true' : 'false');
     });
-    Array.prototype.forEach.call(document.querySelectorAll('#m-sorts button'), function (b) {
-      b.setAttribute('aria-pressed', b.getAttribute('data-msort') === state.msort ? 'true' : 'false');
-    });
+    renderMarketSortButtons();
     if ($('m-dir')) {
       $('m-dir').setAttribute('data-dir', state.mdir);
       $('m-dir').textContent = state.mdir === 'asc' ? '↑ 升序' : '↓ 降序';
@@ -1935,25 +2205,28 @@ details.table-view tr:hover { background: transparent; }
       smartShares: smartShares,
       pnlKnownShares: pnlKnownShares,
       smartShareRatio: pnlKnownShares > 0 ? smartShares / pnlKnownShares : null,
-      weightedPnlAll: pnlKnownShares > 0 ? weightedPnlSum / pnlKnownShares : null
+      weightedPnlAll: pnlKnownShares > 0 ? weightedPnlSum / pnlKnownShares : null,
+      m: {}
     };
-    ['pnl_all', 'pnl_1d', 'pnl_7d'].forEach(function (k) {
+    state.mmetrics.forEach(function (mk) {
       var vals = [];
       var pos = 0, neg = 0, sum = 0;
       rows.forEach(function (h) {
-        if (h[k] != null) {
-          vals.push(h[k]);
-          sum += h[k];
-          if (h[k] > 0.01) pos++;
-          else if (h[k] < -0.01) neg++;
+        var v = holderPnl(h, mk);
+        if (v != null) {
+          vals.push(v);
+          sum += v;
+          if (v > 0.01) pos++;
+          else if (v < -0.01) neg++;
         }
       });
-      stats[k] = { n: vals.length, sum: vals.length ? sum : null, med: medianOf(vals), pos: pos, neg: neg };
+      stats.m[mk] = { n: vals.length, sum: vals.length ? sum : null, med: medianOf(vals), pos: pos, neg: neg };
     });
     var sk = state.msort;
     var dir = state.mdir === 'asc' ? 1 : -1;
     rows.sort(function (a, b) {
-      var av = a[sk], bv = b[sk];
+      var av = sk === 'shares' ? a.shares : holderPnl(a, sk);
+      var bv = sk === 'shares' ? b.shares : holderPnl(b, sk);
       if (av == null && bv == null) return ((b.shares || 0) - (a.shares || 0));
       if (av == null) return 1;
       if (bv == null) return -1;
@@ -1990,21 +2263,28 @@ details.table-view tr:hover { background: transparent; }
       var priceStr = s.price != null ? ' (' + Math.round(s.price * 100) + '¢)' : '';
       var valStr = st.hasValue ? ' / ' + compactUsd(st.valueUsd) : '';
       lines.push(icon + ' ' + (s.name || ('选项' + (idx + 1))) + priceStr + '｜' + st.count + '人｜' + fmtShares(st.shares).text + ' 份' + valStr);
-      var pa = st.pnl_all, p1 = st.pnl_1d, p7 = st.pnl_7d;
-      var smart = st.smartShareRatio != null ? '｜盈利玩家占份额 ' + pct(st.smartShareRatio) : '';
-      var wavg = st.weightedPnlAll != null ? '｜资金加权均盈亏 ' + signedCompact(st.weightedPnlAll) : '';
-      lines.push('  总盈亏: ' + (pa.sum == null ? '—' : signed(pa.sum)) + (pa.n ? '（' + pa.pos + '盈' + pa.neg + '亏，中位 ' + signedCompact(pa.med) + '）' : ''));
-      lines.push('  当天: ' + (p1.sum == null ? '—' : signed(p1.sum)) + '｜近7天: ' + (p7.sum == null ? '—' : signed(p7.sum)) + smart + wavg);
+      var mParts = state.mmetrics.map(function (mk) {
+        var inf = metricInfo(mk);
+        var ms = st.m[mk] || { n: 0, sum: null, med: null, pos: 0, neg: 0 };
+        return inf.label + ': ' + (ms.sum == null ? '—' : signed(ms.sum))
+          + (ms.n ? '（' + ms.pos + '盈' + ms.neg + '亏，中位 ' + signedCompact(ms.med) + '）' : '');
+      });
+      lines.push('  ' + mParts.join('｜'));
+      var extra = [];
+      if (st.smartShareRatio != null) extra.push('盈利玩家占份额 ' + pct(st.smartShareRatio));
+      if (st.weightedPnlAll != null) extra.push('资金加权均盈亏 ' + signedCompact(st.weightedPnlAll));
+      if (extra.length) lines.push('  ' + extra.join('｜'));
     });
     if (sides.length >= 2) {
       var s0 = sides[0], s1 = sides[1], v0 = views[0].stats, v1 = views[1].stats;
       var leads = [];
-      [['pnl_all', '总盈亏'], ['pnl_1d', '当天'], ['pnl_7d', '近7天']].forEach(function (sp) {
-        var a = v0[sp[0]].sum, b = v1[sp[0]].sum;
+      state.mmetrics.forEach(function (mk) {
+        var inf = metricInfo(mk);
+        var a = (v0.m[mk] || {}).sum, b = (v1.m[mk] || {}).sum;
         if (a != null && b != null) {
           var delta = a - b;
-          if (Math.abs(delta) < 0.01) leads.push(sp[1] + '持平');
-          else leads.push((delta > 0 ? s0.name : s1.name) + ' ' + sp[1] + '领先 ' + compactUsd(Math.abs(delta)));
+          if (Math.abs(delta) < 0.01) leads.push(inf.label + '持平');
+          else leads.push((delta > 0 ? s0.name : s1.name) + ' ' + inf.label + '领先 ' + compactUsd(Math.abs(delta)));
         }
       });
       if (leads.length) lines.push('⚖️ 对比：' + leads.join('｜'));
@@ -2018,12 +2298,15 @@ details.table-view tr:hover { background: transparent; }
     return s;
   }
   function exportMarketCsv(d, sides, views) {
-    var rows = [['选项', '排名', '用户名', '钱包地址', '双边持仓', '异常标记', '份额', '持仓现值USD', '均价', '总盈亏USD', '当天盈亏USD', '近7天盈亏USD', '本市场盈亏USD', '持仓核对']];
+    var header = ['选项', '排名', '用户名', '钱包地址', '双边持仓', '异常标记', '份额', '持仓现值USD', '均价'];
+    state.mmetrics.forEach(function (mk) { header.push(metricInfo(mk).label + 'USD'); });
+    header.push('本市场盈亏USD', '持仓核对');
+    var rows = [header];
     sides.forEach(function (s, idx) {
       views[idx].rows.forEach(function (h, rIdx) {
         var vu = holderValueUsd(h, s);
         var fls = Array.isArray(h.flags) && h.flags.length ? h.flags.map(flagLabel).join('/') : '';
-        rows.push([
+        var row = [
           s.name || ('选项' + (idx + 1)),
           rIdx + 1,
           holderName(h),
@@ -2032,13 +2315,14 @@ details.table-view tr:hover { background: transparent; }
           fls,
           h.shares,
           vu == null ? '' : vu.toFixed(2),
-          h.avg_buy == null ? '' : h.avg_buy.toFixed(4),
-          h.pnl_all == null ? '' : h.pnl_all,
-          h.pnl_1d == null ? '' : h.pnl_1d,
-          h.pnl_7d == null ? '' : h.pnl_7d,
-          h.mkt_pnl == null ? '' : h.mkt_pnl,
-          h.verified ? '实时持仓' : '成交推算'
-        ]);
+          h.avg_buy == null ? '' : h.avg_buy.toFixed(4)
+        ];
+        state.mmetrics.forEach(function (mk) {
+          var v = holderPnl(h, mk);
+          row.push(v == null ? '' : v);
+        });
+        row.push(h.mkt_pnl == null ? '' : h.mkt_pnl, h.verified ? '实时持仓' : '成交推算');
+        rows.push(row);
       });
     });
     var csv = '\uFEFF' + rows.map(function (r) { return r.map(csvCell).join(','); }).join('\r\n');
@@ -2242,13 +2526,11 @@ details.table-view tr:hover { background: transparent; }
     }
   }
   function renderMarketSummary(sides, views) {
+    renderMetricBar();
     var grid = $('m-sum-grid');
     grid.replaceChildren();
-    var metrics = [
-      { k: 'pnl_all', label: '总盈亏合计' },
-      { k: 'pnl_1d', label: '当天盈亏合计' },
-      { k: 'pnl_7d', label: '近 7 天盈亏合计' }
-    ];
+    var mList = state.mmetrics.map(metricInfo);
+    var colAttr = String(Math.min(6, Math.max(1, mList.length)));
     sides.forEach(function (side, idx) {
       var v = views[idx];
       var st = v.stats;
@@ -2267,10 +2549,13 @@ details.table-view tr:hover { background: transparent; }
       head.append(left, el('span', 'm-sum-sub', subBits.join(' · ')));
       box.append(head);
       var kpis = el('div', 'm-sum-kpis');
-      metrics.forEach(function (m) {
-        var ms = st[m.k];
+      kpis.setAttribute('data-cols', colAttr);
+      mList.forEach(function (m) {
+        var ms = st.m[m.key] || { n: 0, sum: null, med: null, pos: 0, neg: 0 };
         var cell = el('div', 'm-kpi');
-        cell.append(el('div', 'm-kpi-l', m.label));
+        var labEl = el('div', 'm-kpi-l', m.sumLabel);
+        labEl.title = m.tip;
+        cell.append(labEl);
         var fv = fmtPnlBig(ms.sum);
         var valEl = el('div', 'm-kpi-v ' + fv.cls, fv.text);
         if (fv.title) valEl.title = fv.title;
@@ -2299,15 +2584,12 @@ details.table-view tr:hover { background: transparent; }
       var s0 = sides[0], s1 = sides[1];
       var v0 = views[0].stats, v1 = views[1].stats;
       var diffGrid = el('div', 'm-diff-grid');
-      var diffSpecs = [
-        { k: 'pnl_all', label: '总盈亏对比' },
-        { k: 'pnl_1d', label: '当天盈亏对比' },
-        { k: 'pnl_7d', label: '近 7 天对比' }
-      ];
-      diffSpecs.forEach(function (ds) {
-        var a = v0[ds.k], b = v1[ds.k];
+      diffGrid.setAttribute('data-cols', colAttr);
+      mList.forEach(function (ds) {
+        var a = v0.m[ds.key] || { n: 0, sum: null, pos: 0, neg: 0 };
+        var b = v1.m[ds.key] || { n: 0, sum: null, pos: 0, neg: 0 };
         var item = el('div', 'm-diff-item');
-        item.append(el('span', 'm-diff-l', ds.label));
+        item.append(el('span', 'm-diff-l', ds.diffLabel));
         var right = el('div', 'm-diff-v');
         if (a.sum != null && b.sum != null) {
           var delta = a.sum - b.sum;
@@ -2451,6 +2733,9 @@ details.table-view tr:hover { background: transparent; }
   function renderMarketSides(d, sides, views) {
     var wrap = $('m-sides');
     wrap.replaceChildren();
+    var mList = state.mmetrics.map(metricInfo);
+    wrap.classList.toggle('many-cols', mList.length >= 4);
+    wrap.classList.toggle('xmany-cols', mList.length >= 5);
     var totalHolders = sides.reduce(function (s, x) { return s + (x.holders_total || 0); }, 0);
     var catHolders = d.category && d.category.holders_count;
     var tabCount = totalHolders || catHolders || 0;
@@ -2499,14 +2784,13 @@ details.table-view tr:hover { background: transparent; }
       var tbl = el('table', 'm-table');
       var thead = el('thead');
       var htr = el('tr');
-      htr.append(
-        el('th', 'num', '#'),
-        el('th', null, '用户'),
-        sortTh('总盈亏', 'pnl_all'),
-        sortTh('当天', 'pnl_1d'),
-        sortTh('近7天', 'pnl_7d'),
-        sortTh('份额', 'shares')
-      );
+      htr.append(el('th', 'num', '#'), el('th', null, '用户'));
+      mList.forEach(function (mi) {
+        var th = sortTh(mi.colLabel, mi.key);
+        th.title = mi.tip;
+        htr.append(th);
+      });
+      htr.append(sortTh('份额', 'shares'));
       thead.append(htr);
       var tbody = el('tbody');
       rows.forEach(function (h, rIdx) {
@@ -2548,21 +2832,15 @@ details.table-view tr:hover { background: transparent; }
         btn.setAttribute('aria-label', (dispName || h.addr) + '，查看持仓与交易详情');
         whoTd.append(btn);
 
-        var cAll = fmtPnlCell(h.pnl_all, h.pnl_ready);
-        var c1d = fmtPnlCell(h.pnl_1d, h.pnl_ready);
-        var c7d = fmtPnlCell(h.pnl_7d, h.pnl_ready);
-
-        var tdAll = el('td', 'm-pnl-cell ' + cAll.cls, cAll.text);
-        if (cAll.title) tdAll.title = cAll.title;
-        var td1d = el('td', 'm-pnl-cell ' + c1d.cls, c1d.text);
-        if (c1d.title) td1d.title = c1d.title;
-        var td7d = el('td', 'm-pnl-cell ' + c7d.cls, c7d.text);
-        if (c7d.title) td7d.title = c7d.title;
-
+        var pnlCells = [];
         var mobPnl = el('td', 'm-pnls-mob');
-        [['总', cAll], ['今', c1d], ['7天', c7d]].forEach(function (pair) {
+        mList.forEach(function (mi) {
+          var c = fmtPnlCell(holderPnl(h, mi.key), h.pnl_ready);
+          var td = el('td', 'm-pnl-cell ' + c.cls, c.text);
+          if (c.title) td.title = c.title;
+          pnlCells.push(td);
           var sp = el('span');
-          sp.append(el('span', 'm-pl', pair[0]), el('span', pair[1].cls, pair[1].text));
+          sp.append(el('span', 'm-pl', mi.mobLabel), el('span', c.cls, c.text));
           mobPnl.append(sp);
         });
 
@@ -2590,7 +2868,9 @@ details.table-view tr:hover { background: transparent; }
         shTd.title = shTips.join(' · ');
 
         var ctx = { holder: h, side: side, sideIdx: idx, marketTitle: mktTitle };
-        tr.append(rankTd, whoTd, tdAll, td1d, td7d, mobPnl, shTd);
+        tr.append(rankTd, whoTd);
+        pnlCells.forEach(function (td) { tr.append(td); });
+        tr.append(mobPnl, shTd);
         if (h.dual && addrKey) {
           (dualRows[addrKey] = dualRows[addrKey] || []).push(tr);
           tr.addEventListener('mouseenter', function () {
@@ -2609,16 +2889,19 @@ details.table-view tr:hover { background: transparent; }
       var ftr = el('tr');
       var fEmpty = el('td', 'm-foot-empty');
       var fTitle = el('td', 'm-foot-title', (filtered ? '筛选合计' : '合计') + '（' + st.count + '人）');
-      var fAllV = fmtPnlCell(st.pnl_all.sum, true);
-      var f1dV = fmtPnlCell(st.pnl_1d.sum, true);
-      var f7dV = fmtPnlCell(st.pnl_7d.sum, true);
-      var fAll = el('td', fAllV.cls, fAllV.text); fAll.setAttribute('data-label', '总盈亏'); if (fAllV.title) fAll.title = fAllV.title;
-      var f1d = el('td', f1dV.cls, f1dV.text); f1d.setAttribute('data-label', '当天'); if (f1dV.title) f1d.title = f1dV.title;
-      var f7d = el('td', f7dV.cls, f7dV.text); f7d.setAttribute('data-label', '近7天'); if (f7dV.title) f7d.title = f7dV.title;
+      ftr.append(fEmpty, fTitle);
+      mList.forEach(function (mi) {
+        var ms = st.m[mi.key] || { sum: null };
+        var fv = fmtPnlCell(ms.sum, true);
+        var ftd = el('td', fv.cls, fv.text);
+        ftd.setAttribute('data-label', mi.colLabel);
+        if (fv.title) ftd.title = fv.title;
+        ftr.append(ftd);
+      });
       var fShFmt = fmtShares(st.shares);
       var fSh = el('td', 'm-shares m-sh-' + (idx % 2), fShFmt.text); fSh.setAttribute('data-label', '份额');
       fSh.title = fShFmt.title + (st.hasValue ? ' · 估值 ' + usd(st.valueUsd) : '');
-      ftr.append(fEmpty, fTitle, fAll, f1d, f7d, fSh);
+      ftr.append(fSh);
       tfoot.append(ftr);
 
       tbl.append(thead, tbody, tfoot);
@@ -2679,7 +2962,7 @@ details.table-view tr:hover { background: transparent; }
     state.mloading = true;
     if (!state.mdata) renderMarket(null);
     else renderMarketStatus(state.mdata);
-    var query = { q: state.mq, top: state.mtop };
+    var query = { q: state.mq, top: state.mtop, metrics: state.mmetrics.join(',') };
     if (state.mmid) query.market_id = state.mmid;
     if (refresh) query.refresh = '1';
     api('/api/market_holders', query).then(function (d) {
@@ -2772,6 +3055,53 @@ details.table-view tr:hover { background: transparent; }
     state.mctrlOpen = !state.mctrlOpen;
     syncMarketButtons();
   });
+  $('m-metric-toggle').addEventListener('click', function () {
+    state.mmetricOpen = !state.mmetricOpen;
+    renderMetricBar();
+  });
+  $('m-metric-close').addEventListener('click', function () {
+    state.mmetricOpen = false;
+    renderMetricBar();
+  });
+  $('m-metric-reset').addEventListener('click', function () {
+    state.mmetricOpen = false;
+    setMetrics(DEFAULT_METRICS.slice(), '已恢复默认周期（总盈亏 / 当天 / 近 7 天）');
+  });
+  $('m-mp-unit').addEventListener('change', function () {
+    var num = $('m-mp-num');
+    if (this.value === 'h') {
+      num.min = '1'; num.max = '24'; num.placeholder = '如 1 / 4 / 12';
+    } else {
+      num.min = '2'; num.max = '365'; num.placeholder = '如 5 / 15 / 60';
+    }
+    num.setCustomValidity('');
+  });
+  $('m-mp-num').addEventListener('input', function () { this.setCustomValidity(''); });
+  $('m-mp-form').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var num = $('m-mp-num');
+    var unit = $('m-mp-unit').value;
+    var n = parseInt(num.value, 10);
+    if (!isFinite(n) || (unit === 'h' ? (n < 1 || n > 24) : (n < 1 || n > 3650))) {
+      num.setCustomValidity(unit === 'h' ? '请输入 1 到 24 小时' : '请输入 2 到 365 天');
+      num.reportValidity();
+      return;
+    }
+    var key = (unit === 'd' && n === 1) ? (state.mmetrics.indexOf('1d') < 0 ? '1d' : '24h') : (n + unit);
+    var norm = normalizeMetricKey(key);
+    if (!norm) return;
+    if (state.mmetrics.indexOf(norm) >= 0) {
+      toast(metricInfo(norm).label + ' 已在列表中');
+      num.value = '';
+      return;
+    }
+    if (state.mmetrics.length >= MAX_METRICS) {
+      toast('最多同时显示 ' + MAX_METRICS + ' 个周期，请先移除一个');
+      return;
+    }
+    num.value = '';
+    setMetrics(state.mmetrics.concat([norm]), '已添加 ' + metricInfo(norm).label);
+  });
   function clearAllHist() {
     writeMarketHist([]);
     state.mhistOpen = false;
@@ -2790,9 +3120,6 @@ details.table-view tr:hover { background: transparent; }
       syncUrl();
       if (state.mq) loadMarket(false);
     });
-  });
-  Array.prototype.forEach.call(document.querySelectorAll('#m-sorts button'), function (b) {
-    b.addEventListener('click', function () { setMarketSort(b.getAttribute('data-msort')); });
   });
   $('m-dir').addEventListener('click', function () {
     state.mdir = state.mdir === 'desc' ? 'asc' : 'desc';
@@ -3079,12 +3406,12 @@ details.table-view tr:hover { background: transparent; }
     head.append(left, right);
     box.append(head);
     var grid = el('div', 'd-ctx-grid');
-    [
-      ['总盈亏', h.pnl_all], ['当天盈亏', h.pnl_1d], ['近 7 天', h.pnl_7d]
-    ].forEach(function (pair) {
+    grid.setAttribute('data-cols', String(Math.min(6, Math.max(1, state.mmetrics.length))));
+    state.mmetrics.forEach(function (mk) {
+      var inf = metricInfo(mk);
       var cell = el('div', 'd-ctx-cell');
-      cell.append(el('div', 'd-ctx-l', pair[0]));
-      var f = fmtPnlCell(pair[1], h.pnl_ready);
+      cell.append(el('div', 'd-ctx-l', inf.label));
+      var f = fmtPnlCell(holderPnl(h, mk), h.pnl_ready);
       var v = el('div', 'd-ctx-v ' + f.cls, f.text);
       if (f.title) v.title = f.title;
       cell.append(v);

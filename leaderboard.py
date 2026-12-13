@@ -772,6 +772,69 @@ def _first_float(*values: Any) -> Optional[float]:
     return None
 
 
+MARKET_DEFAULT_METRICS: Tuple[str, ...] = ("all", "1d", "7d")
+MARKET_MAX_METRICS = 6
+_METRIC_H_RE = re.compile(r"^(\d+)h$")
+_METRIC_D_RE = re.compile(r"^(\d+)d$")
+
+
+def parse_pnl_metrics(raw: Any) -> List[str]:
+    """解析自定义盈亏统计周期列表（支持 all / 1d / 1h..24h / 2d..3650d），去重且最多 6 项。"""
+    if raw is None:
+        return list(MARKET_DEFAULT_METRICS)
+    if isinstance(raw, str):
+        tokens = [x.strip().lower() for x in raw.split(",") if x.strip()]
+    elif isinstance(raw, (list, tuple)):
+        tokens = [str(x).strip().lower() for x in raw if str(x).strip()]
+    else:
+        return list(MARKET_DEFAULT_METRICS)
+    out: List[str] = []
+    seen: "set[str]" = set()
+    for tok in tokens:
+        norm = ""
+        if tok == "all":
+            norm = "all"
+        elif tok == "1d":
+            norm = "1d"
+        else:
+            mh = _METRIC_H_RE.fullmatch(tok)
+            if mh:
+                n = int(mh.group(1))
+                if 1 <= n <= 24:
+                    norm = f"{n}h"
+            else:
+                md = _METRIC_D_RE.fullmatch(tok)
+                if md:
+                    n = int(md.group(1))
+                    if n == 1:
+                        norm = "1d"
+                    elif 2 <= n <= 3650:
+                        norm = f"{n}d"
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+            if len(out) >= MARKET_MAX_METRICS:
+                break
+    return out or list(MARKET_DEFAULT_METRICS)
+
+
+def pnl_metric_tiers(metrics: Iterable[str]) -> "set[str]":
+    """根据需要的盈亏周期决定最少要拉哪些官方曲线档位：1d（小时）/ 30d（日线）/ all（全历史）。"""
+    tiers: "set[str]" = set()
+    for m in metrics:
+        if m == "1d" or m.endswith("h"):
+            tiers.add("1d")
+        elif m.endswith("d"):
+            n = int(m[:-1])
+            if n <= 30:
+                tiers.add("30d")
+            else:
+                tiers.add("all")
+    if not tiers:
+        tiers.add("1d")
+    return tiers
+
+
 def parse_pnl_points(points: Any) -> List[Tuple[int, float]]:
     """/v1/account/{addr}/pnl 的 points → 按时间升序、去重后的 [(unix_sec, cumulative_pnl), ...]。"""
     if not isinstance(points, list):
@@ -790,11 +853,9 @@ def parse_pnl_points(points: Any) -> List[Tuple[int, float]]:
     return sorted(by_x.items())
 
 
-def pnl_from_1d(
-    points: Any, clock: DayClock, fetched_at: float, stored_mid: Optional[Dict[int, float]] = None,
+def pnl_from_1d_pts(
+    pts: List[Tuple[int, float]], clock: DayClock, fetched_at: float, stored_mid: Optional[Dict[int, float]] = None,
 ) -> Tuple[Optional[float], Optional[float]]:
-    """/pnl?period=1d 曲线 → (总盈亏, 当天盈亏)。日子按 clock 时区 0 点切，与主看板同口径。"""
-    pts = parse_pnl_points(points)
     if not pts:
         return None, None
     live_y = pts[-1][1]
@@ -814,22 +875,56 @@ def pnl_from_1d(
     return live_y, live_y - base
 
 
-def pnl_from_7d(points: Any, fetched_at: float) -> Tuple[Optional[float], Optional[float]]:
-    """/pnl?period=7d 曲线 → (总盈亏, 近 7 天盈亏)。"""
-    pts = parse_pnl_points(points)
+def pnl_from_1d(
+    points: Any, clock: DayClock, fetched_at: float, stored_mid: Optional[Dict[int, float]] = None,
+) -> Tuple[Optional[float], Optional[float]]:
+    """/pnl?period=1d 曲线 → (总盈亏, 当天盈亏)。日子按 clock 时区 0 点切，与主看板同口径。"""
+    return pnl_from_1d_pts(parse_pnl_points(points), clock, fetched_at, stored_mid)
+
+
+def pnl_from_hours_pts(
+    pts: List[Tuple[int, float]], hours: int, fetched_at: float,
+) -> Tuple[Optional[float], Optional[float]]:
+    """/pnl?period=1d 小时曲线 → (总盈亏, 近 N 小时滚动盈亏)，1 <= hours <= 24。"""
     if not pts:
         return None, None
     live_y = pts[-1][1]
     xs = [x for x, _ in pts]
-    target = fetched_at - 7 * 86400
-    if len(pts) < 7 and xs[0] > fetched_at - 6 * 86400:
-        base = 0.0
-    elif target <= xs[0]:
-        base = pts[0][1]
+    target = fetched_at - hours * 3600
+    if target < xs[0]:
+        base = 0.0 if (len(pts) < 24 and xs[0] > fetched_at - 22 * 3600) else pts[0][1]
+    else:
+        i = bisect.bisect_right(xs, target) - 1
+        if i == len(xs) - 1 and len(pts) >= 2:
+            base = pts[i - 1][1]
+        else:
+            base = pts[max(0, i)][1]
+    return live_y, live_y - base
+
+
+def pnl_from_days_pts(
+    pts: List[Tuple[int, float]], days: int, fetched_at: float, *, window_days: Optional[int],
+) -> Tuple[Optional[float], Optional[float]]:
+    """/pnl?period=7d|30d|all 日线曲线 → (总盈亏, 近 N 天滚动盈亏)。"""
+    if not pts:
+        return None, None
+    live_y = pts[-1][1]
+    xs = [x for x, _ in pts]
+    target = fetched_at - days * 86400
+    if target < xs[0]:
+        if window_days is None or (len(pts) < window_days and xs[0] > fetched_at - (window_days - 1) * 86400):
+            base = 0.0
+        else:
+            base = pts[0][1]
     else:
         i = bisect.bisect_right(xs, target) - 1
         base = pts[max(0, i)][1]
     return live_y, live_y - base
+
+
+def pnl_from_7d(points: Any, fetched_at: float) -> Tuple[Optional[float], Optional[float]]:
+    """/pnl?period=7d 曲线 → (总盈亏, 近 7 天盈亏)。"""
+    return pnl_from_days_pts(parse_pnl_points(points), 7, fetched_at, window_days=7)
 
 
 def aggregate_market_matches(rows: Iterable[Dict[str, Any]], outcome_tokens: List[str]) -> Dict[str, Any]:
@@ -925,8 +1020,10 @@ def aggregate_market_matches(rows: Iterable[Dict[str, Any]], outcome_tokens: Lis
     }
 
 
-def summarize_side_holders(holders: List[Dict[str, Any]], shares_total: float) -> Dict[str, Any]:
-    """汇总一边已统计持有者的总盈亏 / 当天盈亏 / 近 7 天盈亏、盈亏人数、中位数与份额覆盖率。"""
+def summarize_side_holders(
+    holders: List[Dict[str, Any]], shares_total: float, metrics: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """汇总一边已统计持有者各盈亏周期的合计、盈亏人数、中位数与份额覆盖率。"""
     shares_covered = sum(float(h.get("shares") or 0.0) for h in holders)
     out: Dict[str, Any] = {
         "count": len(holders),
@@ -940,6 +1037,17 @@ def summarize_side_holders(holders: List[Dict[str, Any]], shares_total: float) -
         out[f"{key}_median"] = round(_median(vals), 2) if vals else None
         out[f"{key}_pos"] = sum(1 for v in vals if v > RESULT_FLAT)
         out[f"{key}_neg"] = sum(1 for v in vals if v < -RESULT_FLAT)
+    m_out: Dict[str, Dict[str, Any]] = {}
+    for m in (metrics or list(MARKET_DEFAULT_METRICS)):
+        vals = [float(h["pnls"][m]) for h in holders if isinstance(h.get("pnls"), dict) and h["pnls"].get(m) is not None]
+        m_out[m] = {
+            "count": len(vals),
+            "sum": round(sum(vals), 2) if vals else None,
+            "median": round(_median(vals), 2) if vals else None,
+            "pos": sum(1 for v in vals if v > RESULT_FLAT),
+            "neg": sum(1 for v in vals if v < -RESULT_FLAT),
+        }
+    out["metrics"] = m_out
     return out
 
 
@@ -1454,8 +1562,9 @@ class Board:
         self._market_states: "OrderedDict[int, Dict[str, Any]]" = OrderedDict()
         self._market_jobs: Dict[int, "asyncio.Task[None]"] = {}
         self._market_starts: Deque[float] = deque()
-        self._pnl7_cache: "OrderedDict[str, Tuple[float, Optional[float], Optional[float]]]" = OrderedDict()
-        self._pnl1_cache: "OrderedDict[str, Tuple[float, Optional[float], Optional[float]]]" = OrderedDict()
+        self._pnl1_cache: "OrderedDict[str, Tuple[float, Optional[float], Optional[float], List[Tuple[int, float]]]]" = OrderedDict()
+        self._pnl30_cache: "OrderedDict[str, Tuple[float, Optional[float], List[Tuple[int, float]], int]]" = OrderedDict()
+        self._pnl_all_cache: "OrderedDict[str, Tuple[float, Optional[float], List[Tuple[int, float]]]]" = OrderedDict()
         self._pos_cache: "OrderedDict[Tuple[int, str], Tuple[float, Dict[str, Dict[str, Any]], bool]]" = OrderedDict()
         # 存盘时账本冻结：新成交先排队，结算和回补入账先等一等，存下来的账和"记到哪儿了"才对得上
         self._frozen = False
@@ -3718,16 +3827,47 @@ class Board:
                     st["phase"] = "error"
                     st["error"] = "已切换至其它市场"
 
-    async def market_holders(
-        self, q: str, market_id: Optional[int] = None, top: int = MARKET_DEFAULT_TOP, refresh: bool = False,
-    ) -> Optional[Dict[str, Any]]:
-        """市场分析：输入市场链接 / slug / ID，查两边持有者各自的总盈亏、当天盈亏、近 7 天盈亏及两边合计。
+    def _sync_market_tiers(self, st: Dict[str, Any], metrics: List[str]) -> bool:
+        """同步请求所需的盈亏曲线档位；若新增了未拉取的档位返回 True（需增量补拉）。"""
+        req_tiers = pnl_metric_tiers(metrics)
+        need_curve = any(m.endswith("h") for m in metrics)
+        added = req_tiers - st["req_tiers"]
+        curve_added = need_curve and not st["need_1d_curve"]
+        if not added and not curve_added:
+            return False
+        st["req_tiers"].update(req_tiers)
+        if need_curve:
+            st["need_1d_curve"] = True
+            # 若某些钱包的 1d 此前走了 off_day 快捷缓存（没有小时曲线），清掉 1d 标记以便补拉曲线
+            for w in list(st["enriched_tiers"]["1d"]):
+                hit = self._pnl1_cache.get(w)
+                if hit is None or (hit[1] is not None and not hit[3]):
+                    st["enriched_tiers"]["1d"].discard(w)
+        st["req_ver"] = int(st.get("req_ver") or 0) + 1
+        st["enriched_wallets"] = {
+            w for w in st["enriched_wallets"]
+            if all(w in st["enriched_tiers"][t] for t in st["req_tiers"])
+            and (st["market"]["resolved"] or w in st["pos_attempted"])
+        }
+        return True
 
-        后台拉成交 + 核对持仓 + 查官方 PnL，接口每次立即返回当前快照（含进度与已查到的部分），
-        前端每 1.5 秒轮询一次直到 state == 'done'。结果缓存 5 分钟；调大 top 时复用已有数据增量补查。"""
+    async def market_holders(
+        self,
+        q: str,
+        market_id: Optional[int] = None,
+        top: int = MARKET_DEFAULT_TOP,
+        refresh: bool = False,
+        metrics: Optional[Any] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """市场分析：输入市场链接 / slug / ID，查两边持有者各自定义周期的盈亏及两边合计。
+
+        后台拉成交 + 核对持仓 + 按需查官方 PnL 曲线（1d 小时 / 30d 日线 / all 全历史），
+        接口每次立即返回当前快照（含进度与已查到的部分），前端每 1.5 秒轮询一次直到 state == 'done'。
+        结果缓存 5 分钟；调大 top 或新增超过 30 天的周期时复用已有数据增量补查。"""
         if parse_market_input(q) is None:
             return None
         top = max(1, min(MARKET_MAX_TOP, int(top)))
+        m_list = parse_pnl_metrics(metrics)
         now = time.time()
         # 轮询时前端带上已解析好的 market_id：直接走内存快照，不重查分类/市场详情
         if not refresh and market_id is not None and market_id > 0:
@@ -3737,25 +3877,26 @@ class Board:
                 st0["query"] = q
                 st0["last_polled_at"] = now
                 self._market_states.move_to_end(int(market_id))
+                tier_need = self._sync_market_tiers(st0, m_list)
                 if job0 is not None and not job0.done():
                     if top > st0["target_top"]:
                         st0["target_top"] = top
-                    return self._build_market_response(st0, top)
-                if st0["state"] == "done" and st0["target_top"] >= top:
-                    return self._build_market_response(st0, top)
-                if st0["state"] == "done" and top > st0["target_top"]:
-                    st0["target_top"] = top
+                    return self._build_market_response(st0, top, m_list)
+                if st0["state"] == "done" and st0["target_top"] >= top and not tier_need:
+                    return self._build_market_response(st0, top, m_list)
+                if st0["state"] == "done" and (top > st0["target_top"] or tier_need):
+                    st0["target_top"] = max(st0["target_top"], top)
                     st0["state"] = "running"
                     st0["phase"] = "enriching"
                     st0["error"] = ""
                     self._start_market_job(int(market_id), st0, skip_matches=True)
-                    return self._build_market_response(st0, top)
+                    return self._build_market_response(st0, top, m_list)
 
         cat_info, mkt_info, err = await self._resolve_market_query(q, market_id, refresh)
         if err or mkt_info is None or cat_info is None:
             return {
                 "state": "error", "phase": "error", "error": err or "未找到该市场",
-                "query": q, "tz": self.clock.tz_name, "top": top,
+                "query": q, "tz": self.clock.tz_name, "top": top, "metrics": m_list,
             }
 
         mid = int(mkt_info["id"])
@@ -3769,19 +3910,20 @@ class Board:
             st["query"] = q
             st["last_polled_at"] = now
             self._market_states.move_to_end(mid)
+            tier_need = self._sync_market_tiers(st, m_list)
             if running:
                 if top > st["target_top"]:
                     st["target_top"] = top
-                return self._build_market_response(st, top)
-            if st["state"] == "done" and st["target_top"] >= top:
-                return self._build_market_response(st, top)
-            if st["state"] == "done" and top > st["target_top"]:
-                st["target_top"] = top
+                return self._build_market_response(st, top, m_list)
+            if st["state"] == "done" and st["target_top"] >= top and not tier_need:
+                return self._build_market_response(st, top, m_list)
+            if st["state"] == "done" and (top > st["target_top"] or tier_need):
+                st["target_top"] = max(st["target_top"], top)
                 st["state"] = "running"
                 st["phase"] = "enriching"
                 st["error"] = ""
                 self._start_market_job(mid, st, skip_matches=True)
-                return self._build_market_response(st, top)
+                return self._build_market_response(st, top, m_list)
 
         self._reap_abandoned_market_jobs(now, keep_mid=mid, same_slug=str(mkt_info.get("slug") or ""))
         while self._market_starts and now - self._market_starts[0] > 600.0:
@@ -3789,21 +3931,26 @@ class Board:
         live_jobs = sum(1 for k, t in self._market_jobs.items() if k != mid and not t.done())
         if live_jobs >= MARKET_JOB_MAX or len(self._market_starts) >= MARKET_STARTS_PER_10MIN:
             if st is not None and st["state"] == "done":
-                return self._build_market_response(st, top)
+                return self._build_market_response(st, top, m_list)
             return {
                 "state": "busy", "phase": "busy", "error": "同时分析的市场太多了，请稍等几秒再试",
-                "query": q, "tz": self.clock.tz_name, "top": top, "category": cat_info, "market": mkt_info,
+                "query": q, "tz": self.clock.tz_name, "top": top, "metrics": m_list,
+                "category": cat_info, "market": mkt_info,
             }
 
         if running and job is not None:
             job.cancel()
         self._market_starts.append(now)
+        req_tiers = pnl_metric_tiers(m_list)
         st = {
             "mid": mid, "query": q, "state": "running", "phase": "matches", "error": "",
             "partial_error": "", "created_at": now, "updated_at": now, "last_polled_at": now, "fetched_at": 0.0,
             "target_top": top, "refresh": refresh, "category": cat_info, "market": mkt_info,
             "wallets": {}, "last_prices": {}, "live_pos": {}, "verified_wallets": set(),
-            "enriched_wallets": set(), "matches_pages": 0, "matches_count": 0,
+            "pos_attempted": set(), "enriched_wallets": set(),
+            "req_tiers": set(req_tiers), "need_1d_curve": any(m.endswith("h") for m in m_list),
+            "req_ver": 0, "enriched_tiers": {"1d": set(), "30d": set(), "all": set()},
+            "matches_pages": 0, "matches_count": 0,
             "matches_truncated": False, "rate_limited": False,
         }
         self._market_states[mid] = st
@@ -3814,7 +3961,7 @@ class Board:
             if old_job is not None and not old_job.done():
                 old_job.cancel()
         self._start_market_job(mid, st, skip_matches=False)
-        return self._build_market_response(st, top)
+        return self._build_market_response(st, top, m_list)
 
     def _start_market_job(self, mid: int, st: Dict[str, Any], *, skip_matches: bool) -> None:
         task = asyncio.get_running_loop().create_task(self._market_job(mid, st, skip_matches=skip_matches))
@@ -3952,53 +4099,89 @@ class Board:
             out.append(items)
         return out
 
-    async def _fetch_wallet_pnl7(
+    async def _fetch_wallet_pnl30(
         self, wallet: str, addr: str, force_refresh: bool,
-    ) -> Tuple[Optional[float], Optional[float], bool]:
+    ) -> Tuple[Optional[float], bool]:
+        """拉官方 30d 日线 PnL 曲线并缓存（覆盖 2d..30d 全部周期；若接口不支持 30d 则降级 7d）。"""
         now = time.time()
         if not force_refresh:
-            hit = self._pnl7_cache.get(wallet)
+            hit = self._pnl30_cache.get(wallet)
             if hit is not None and now - hit[0] < MARKET_PNL_TTL_SEC:
-                self._pnl7_cache.move_to_end(wallet)
-                return hit[1], hit[2], hit[1] is not None
+                self._pnl30_cache.move_to_end(wallet)
+                return hit[1], hit[1] is not None
         await self._wait_market_other()
-        resp = await self._get(f"/v1/account/{addr}/pnl", {"period": "7d"}, self.bucket_other)
+        win_days = 30
+        resp = await self._get(f"/v1/account/{addr}/pnl", {"period": "30d"}, self.bucket_other)
+        if resp is not None and resp.status_code == 400:
+            win_days = 7
+            await self._wait_market_other()
+            resp = await self._get(f"/v1/account/{addr}/pnl", {"period": "7d"}, self.bucket_other)
         fetched_at = time.time()
         if resp is None or resp.status_code not in (200, 404):
-            return None, None, False
+            return None, False
         if resp.status_code == 404:
-            self._cache_lru(self._pnl7_cache, wallet, (fetched_at, None, None), 5000)
-            return None, None, False
+            self._cache_lru(self._pnl30_cache, wallet, (fetched_at, None, [], win_days), 5000)
+            return None, False
         try:
             points = ((resp.json() or {}).get("data") or {}).get("points") or []
         except (ValueError, AttributeError):
-            return None, None, False
-        total_pnl, pnl_7d = pnl_from_7d(points, fetched_at)
-        self._cache_lru(self._pnl7_cache, wallet, (fetched_at, total_pnl, pnl_7d), 5000)
-        return total_pnl, pnl_7d, total_pnl is not None
+            return None, False
+        pts = parse_pnl_points(points)
+        total_pnl = pts[-1][1] if pts else None
+        self._cache_lru(self._pnl30_cache, wallet, (fetched_at, total_pnl, pts, win_days), 5000)
+        return total_pnl, total_pnl is not None
+
+    async def _fetch_wallet_pnl_all(
+        self, wallet: str, addr: str, force_refresh: bool,
+    ) -> Tuple[Optional[float], bool]:
+        """按需拉官方全历史 PnL 曲线（用户自定义 > 30 天周期时才触发）。"""
+        now = time.time()
+        if not force_refresh:
+            hit = self._pnl_all_cache.get(wallet)
+            if hit is not None and now - hit[0] < MARKET_PNL_TTL_SEC:
+                self._pnl_all_cache.move_to_end(wallet)
+                return hit[1], hit[1] is not None
+        await self._wait_market_other()
+        resp = await self._get(f"/v1/account/{addr}/pnl", {"period": "all"}, self.bucket_other)
+        fetched_at = time.time()
+        if resp is None or resp.status_code not in (200, 404):
+            return None, False
+        if resp.status_code == 404:
+            self._cache_lru(self._pnl_all_cache, wallet, (fetched_at, None, []), 5000)
+            return None, False
+        try:
+            points = ((resp.json() or {}).get("data") or {}).get("points") or []
+        except (ValueError, AttributeError):
+            return None, False
+        pts = parse_pnl_points(points)
+        total_pnl = pts[-1][1] if pts else None
+        self._cache_lru(self._pnl_all_cache, wallet, (fetched_at, total_pnl, pts), 5000)
+        return total_pnl, total_pnl is not None
 
     async def _fetch_wallet_pnl1(
-        self, wallet: str, addr: str, force_refresh: bool,
+        self, wallet: str, addr: str, force_refresh: bool, *, need_curve: bool = False,
     ) -> Tuple[Optional[float], Optional[float], bool]:
         now = time.time()
         today = self.today()
         if not force_refresh:
             hit = self._pnl1_cache.get(wallet)
             if hit is not None and now - hit[0] < MARKET_PNL_TTL_SEC and self.clock.day(hit[0]) == today:
-                self._pnl1_cache.move_to_end(wallet)
-                return hit[1], hit[2], hit[1] is not None
-            off = self.off_day.get(today, {}).get(wallet)
-            if off is not None and now - off[1] < MARKET_PNL_TTL_SEC:
-                cur = self.off_curve.get(wallet)
-                tot = cur[1][-1][1] if (cur is not None and cur[1]) else None
-                return tot, off[0], True
+                if not need_curve or hit[3] or hit[1] is None:
+                    self._pnl1_cache.move_to_end(wallet)
+                    return hit[1], hit[2], hit[1] is not None
+            if not need_curve:
+                off = self.off_day.get(today, {}).get(wallet)
+                if off is not None and now - off[1] < MARKET_PNL_TTL_SEC:
+                    cur = self.off_curve.get(wallet)
+                    tot = cur[1][-1][1] if (cur is not None and cur[1]) else None
+                    return tot, off[0], True
         await self._wait_market_other()
         resp = await self._get(f"/v1/account/{addr}/pnl", {"period": "1d"}, self.bucket_other)
         fetched_at = time.time()
         if resp is None or resp.status_code not in (200, 404):
             return None, None, False
         if resp.status_code == 404:
-            self._cache_lru(self._pnl1_cache, wallet, (fetched_at, None, None), 5000)
+            self._cache_lru(self._pnl1_cache, wallet, (fetched_at, None, None, []), 5000)
             return None, None, False
         try:
             points = ((resp.json() or {}).get("data") or {}).get("points") or []
@@ -4009,8 +4192,9 @@ class Board:
                 await asyncio.sleep(0.05)
             self._absorb_series(wallet, points, fetched_at)
             self.stats["pnl_fetches"] += 1
-        total_pnl, pnl_1d = pnl_from_1d(points, self.clock, fetched_at, self.off_mid.get(wallet))
-        self._cache_lru(self._pnl1_cache, wallet, (fetched_at, total_pnl, pnl_1d), 5000)
+        pts = parse_pnl_points(points)
+        total_pnl, pnl_1d = pnl_from_1d_pts(pts, self.clock, fetched_at, self.off_mid.get(wallet))
+        self._cache_lru(self._pnl1_cache, wallet, (fetched_at, total_pnl, pnl_1d, pts), 5000)
         return total_pnl, pnl_1d, total_pnl is not None
 
     async def _fetch_wallet_market_pos(
@@ -4067,25 +4251,62 @@ class Board:
     async def _enrich_one_holder(self, st: Dict[str, Any], wallet: str, disp: str, market_tokens: "set[str]") -> None:
         force = bool(st["refresh"])
         st["rate_limited"] = time.monotonic() < self.bucket_other.pause_until
-        if not st["market"]["resolved"]:
-            (_, _, acc7), (_, _, acc1), (pos_map, pos_ok) = await asyncio.gather(
-                self._fetch_wallet_pnl7(wallet, disp, force),
-                self._fetch_wallet_pnl1(wallet, disp, force),
-                self._fetch_wallet_market_pos(st["mid"], wallet, disp, market_tokens, force),
-            )
-            has_account = acc7 or acc1
+        req_tiers = set(st["req_tiers"])
+        need_curve = bool(st.get("need_1d_curve"))
+        tasks: List[Tuple[str, Any]] = []
+        if "1d" in req_tiers and wallet not in st["enriched_tiers"]["1d"]:
+            tasks.append(("1d", self._fetch_wallet_pnl1(wallet, disp, force, need_curve=need_curve)))
+        if "30d" in req_tiers and wallet not in st["enriched_tiers"]["30d"]:
+            tasks.append(("30d", self._fetch_wallet_pnl30(wallet, disp, force)))
+        if "all" in req_tiers and wallet not in st["enriched_tiers"]["all"]:
+            tasks.append(("all", self._fetch_wallet_pnl_all(wallet, disp, force)))
+        need_pos = not st["market"]["resolved"] and wallet not in st["pos_attempted"]
+        if need_pos:
+            tasks.append(("pos", self._fetch_wallet_market_pos(st["mid"], wallet, disp, market_tokens, force)))
+
+        results = await asyncio.gather(*(coro for _, coro in tasks)) if tasks else []
+        has_account = False
+        pos_res: Optional[Tuple[Optional[Dict[str, Dict[str, Any]]], bool]] = None
+        for (kind, _), res in zip(tasks, results):
+            if kind == "1d":
+                st["enriched_tiers"]["1d"].add(wallet)
+                if res[2]:
+                    has_account = True
+            elif kind == "30d":
+                st["enriched_tiers"]["30d"].add(wallet)
+                if res[1]:
+                    has_account = True
+            elif kind == "all":
+                st["enriched_tiers"]["all"].add(wallet)
+                if res[1]:
+                    has_account = True
+            elif kind == "pos":
+                st["pos_attempted"].add(wallet)
+                pos_res = res
+
+        if pos_res is not None:
+            pos_map, pos_ok = pos_res
+            if not has_account:
+                # 此前档位已有缓存也可证明该地址有 Predict 账户
+                p1 = self._pnl1_cache.get(wallet)
+                p30 = self._pnl30_cache.get(wallet)
+                pa = self._pnl_all_cache.get(wallet)
+                has_account = bool(
+                    (p1 is not None and p1[1] is not None)
+                    or (p30 is not None and p30[1] is not None)
+                    or (pa is not None and pa[1] is not None)
+                )
             # 有实际持仓一定可信；空列表且确认有 Predict 账户说明已合并/平仓（确为 0）；
             # 没有 Predict 账户的地址（如代理签名 EOA）不把成交推算的份额抹零
             if pos_ok and pos_map is not None and (bool(pos_map) or has_account):
                 self._cache_lru(self._pos_cache, (st["mid"], wallet), (time.time(), pos_map, True), 5000)
                 st["live_pos"][wallet] = pos_map
                 st["verified_wallets"].add(wallet)
-        else:
-            await asyncio.gather(
-                self._fetch_wallet_pnl7(wallet, disp, force),
-                self._fetch_wallet_pnl1(wallet, disp, force),
-            )
-        st["enriched_wallets"].add(wallet)
+
+        if all(wallet in st["enriched_tiers"][t] for t in st["req_tiers"]) and (
+            st["market"]["resolved"] or wallet in st["pos_attempted"]
+        ):
+            st["enriched_wallets"].add(wallet)
         st["rate_limited"] = time.monotonic() < self.bucket_other.pause_until
         st["updated_at"] = time.time()
         self.want_names([disp])
@@ -4119,10 +4340,16 @@ class Board:
         market_tokens = {o["token"] for o in st["market"]["outcomes"]}
         if not market_tokens:
             return
+        seen_ver = int(st.get("req_ver") or 0)
         attempted: "set[str]" = set(st["enriched_wallets"])
         scanned_per_side: List[int] = [0] * len(st["market"]["outcomes"])
 
         while True:
+            cur_ver = int(st.get("req_ver") or 0)
+            if cur_ver != seen_ver:
+                seen_ver = cur_ver
+                attempted = set(st["enriched_wallets"])
+                scanned_per_side = [0] * len(st["market"]["outcomes"])
             target = st["target_top"]
             max_scan = max(target * 2 + 20, 60)
             sides = self._rank_market_sides(st)
@@ -4167,13 +4394,19 @@ class Board:
                 break
             await asyncio.gather(*(self._enrich_one_holder(st, w, disp, market_tokens) for w, disp in batch))
 
-    def _wallet_pnl_snapshot(self, wallet: str) -> Tuple[Optional[float], Optional[float], Optional[float]]:
-        """从缓存读取 (总盈亏, 当天盈亏, 近 7 天盈亏)；哪个还没拉到就是 None。"""
+    def _wallet_pnl_values(
+        self, wallet: str, metrics: List[str],
+    ) -> Tuple[Dict[str, Optional[float]], Optional[float], Optional[float], Optional[float]]:
+        """从曲线缓存实时算出请求的所有自定义周期盈亏，以及兼容的 (pnl_all, pnl_1d, pnl_7d)。"""
         today = self.today()
-        p7 = self._pnl7_cache.get(wallet)
         p1 = self._pnl1_cache.get(wallet)
-        t7, tot7, d7 = (p7[0], p7[1], p7[2]) if p7 is not None else (0.0, None, None)
-        t1, tot1, d1 = (p1[0], p1[1], p1[2]) if (p1 is not None and self.clock.day(p1[0]) == today) else (0.0, None, None)
+        p30 = self._pnl30_cache.get(wallet)
+        pa = self._pnl_all_cache.get(wallet)
+
+        t1, tot1, d1, pts1 = (
+            (p1[0], p1[1], p1[2], p1[3]) if (p1 is not None and self.clock.day(p1[0]) == today)
+            else (0.0, None, None, [])
+        )
         if d1 is None:
             off = self.off_day.get(today, {}).get(wallet)
             if off is not None:
@@ -4182,13 +4415,41 @@ class Board:
                 cur = self.off_curve.get(wallet)
                 if cur is not None and cur[1]:
                     tot1 = cur[1][-1][1]
-        if tot1 is not None and tot7 is not None:
-            tot = tot1 if t1 >= t7 else tot7
-        else:
-            tot = tot7 if tot7 is not None else tot1
-        return tot, d1, d7
+        t30, tot30, pts30, win30 = (p30[0], p30[1], p30[2], p30[3]) if p30 is not None else (0.0, None, [], 30)
+        ta, tota, ptsa = (pa[0], pa[1], pa[2]) if pa is not None else (0.0, None, [])
 
-    def _build_market_response(self, st: Dict[str, Any], top: int) -> Dict[str, Any]:
+        cands = [(t, v) for t, v in ((t1, tot1), (t30, tot30), (ta, tota)) if v is not None]
+        tot = max(cands, key=lambda x: x[0])[1] if cands else None
+
+        def _calc_days(days: int) -> Optional[float]:
+            if pts30 and days <= win30:
+                _, val = pnl_from_days_pts(pts30, days, t30, window_days=win30)
+                return val
+            if ptsa:
+                _, val = pnl_from_days_pts(ptsa, days, ta, window_days=None)
+                return val
+            return None
+
+        d7 = _calc_days(7)
+        pnls: Dict[str, Optional[float]] = {}
+        for m in metrics:
+            val: Optional[float] = None
+            if m == "all":
+                val = tot
+            elif m == "1d":
+                val = d1
+            elif m.endswith("h"):
+                if pts1:
+                    _, val = pnl_from_hours_pts(pts1, int(m[:-1]), t1)
+            elif m.endswith("d"):
+                val = _calc_days(int(m[:-1]))
+            pnls[m] = None if val is None else round(val, 2)
+        return pnls, tot, d1, d7
+
+    def _build_market_response(
+        self, st: Dict[str, Any], top: int, metrics: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        m_list = list(metrics) if metrics else list(MARKET_DEFAULT_METRICS)
         ranked_sides = self._rank_market_sides(st)
         outcomes = st["market"]["outcomes"]
         wallets = st["wallets"]
@@ -4211,7 +4472,7 @@ class Board:
                 for o_idx, other_o in enumerate(outcomes):
                     if o_idx != s_idx:
                         other_sh += self._wallet_side_shares(st, w, other_o["token"])
-                p_all, p_1d, p_7d = self._wallet_pnl_snapshot(w)
+                pnls_map, p_all, p_1d, p_7d = self._wallet_pnl_values(w, m_list)
                 lp = (live_pos.get(w) or {}).get(tok)
                 w_meta = wallets.get(w) or {}
                 item = {
@@ -4231,6 +4492,7 @@ class Board:
                     "pnl_all": None if p_all is None else round(p_all, 2),
                     "pnl_1d": None if p_1d is None else round(p_1d, 2),
                     "pnl_7d": None if p_7d is None else round(p_7d, 2),
+                    "pnls": pnls_map,
                     "pnl_ready": w in enriched_set,
                     "flags": self._wallet_anomaly_flags(w),
                 }
@@ -4244,7 +4506,7 @@ class Board:
                 "price": o["price"],
                 "holders_total": len(ranked),
                 "shares_total": round(shares_total, 2),
-                "summary": summarize_side_holders(holders_out, shares_total),
+                "summary": summarize_side_holders(holders_out, shares_total, m_list),
                 "holders": holders_out,
             })
 
@@ -4261,6 +4523,7 @@ class Board:
             "tz": self.clock.tz_name,
             "top": top,
             "target_top": st["target_top"],
+            "metrics": m_list,
             "category": st["category"],
             "market": {k: v for k, v in st["market"].items() if k != "outcomes"},
             "progress": {
@@ -4792,6 +5055,7 @@ class BoardServer:
                 market_id=mid if mid > 0 else None,
                 top=_int_param(params.get("top"), MARKET_DEFAULT_TOP),
                 refresh=params.get("refresh") == "1",
+                metrics=params.get("metrics") or None,
             )
             if data is None:
                 return await self._json(writer, {"error": "请输入 predict.fun 市场链接、slug 或市场 ID"},

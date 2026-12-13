@@ -689,18 +689,29 @@ class DayClock:
 
 _MARKET_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$")
 _MARKET_ID_RE = re.compile(r"^\d{1,12}$")
+_PREDICT_URL_RE = re.compile(r"(?:https?://)?(?:[A-Za-z0-9-]+\.)*predict\.fun/[^\s<>\"'\]\）\】\)，。]+", re.I)
 
 
 def parse_market_input(raw: str) -> Optional[Tuple[str, str, Optional[int]]]:
     """解析用户输入的市场链接 / slug / 数字市场 ID → ('slug'|'id', 值, 可选 market_id)。
 
-    只接受 predict.fun（及其子域）的链接，不接受任意外部网址。"""
+    只接受 predict.fun（及其子域）的链接，不接受任意外部网址；兼容从 Telegram/分享文案里连文字一起粘贴。"""
     s = (raw or "").strip()
     if not s:
         return None
     low = s.lower()
+    url_cand = ""
     if "://" in s or low.startswith(("predict.fun/", "www.predict.fun/")):
-        url = s if "://" in s else "https://" + s
+        # 若整段里夹了其它文字（比如从 Telegram 转发复制的标题 + 链接），抽出 predict.fun 链接
+        m = _PREDICT_URL_RE.search(s)
+        url_cand = m.group(0) if (m and any(ch.isspace() for ch in s)) else s
+    else:
+        m = _PREDICT_URL_RE.search(s)
+        if m:
+            url_cand = m.group(0)
+    if url_cand:
+        url_cand = url_cand.rstrip(".,;:!?)】）】\"'")
+        url = url_cand if "://" in url_cand else "https://" + url_cand
         try:
             parts = urlsplit(url)
         except ValueError:
@@ -711,7 +722,7 @@ def parse_market_input(raw: str) -> Optional[Tuple[str, str, Optional[int]]]:
         segs = [unquote(seg).strip() for seg in parts.path.split("/") if seg]
         slug = ""
         for i, seg in enumerate(segs):
-            if seg.lower() in ("market", "markets") and i + 1 < len(segs):
+            if seg.lower() in ("market", "markets", "event", "events") and i + 1 < len(segs):
                 slug = segs[i + 1]
                 break
         if not slug or not _MARKET_SLUG_RE.fullmatch(slug):
@@ -724,7 +735,7 @@ def parse_market_input(raw: str) -> Optional[Tuple[str, str, Optional[int]]]:
                 opt_mid = int(val)
                 break
         return "slug", slug, opt_mid
-    if "/" in s or " " in s:
+    if "/" in s or any(ch.isspace() for ch in s):
         return None
     bare = s.lstrip("#")
     if _MARKET_ID_RE.fullmatch(bare) and int(bare) > 0:
@@ -751,6 +762,14 @@ def _plain_float(value: Any) -> Optional[float]:
     except (ValueError, OverflowError):
         return None
     return out if math.isfinite(out) else None
+
+
+def _first_float(*values: Any) -> Optional[float]:
+    for v in values:
+        f = _plain_float(v)
+        if f is not None:
+            return f
+    return None
 
 
 def parse_pnl_points(points: Any) -> List[Tuple[int, float]]:
@@ -3623,13 +3642,21 @@ class Board:
         for item in raw_list:
             if not isinstance(item, dict) or item.get("id") is None:
                 continue
-            outs = [str(o.get("name") or "") for o in (item.get("outcomes") or []) if isinstance(o, dict)]
+            item_outs = [o for o in (item.get("outcomes") or []) if isinstance(o, dict)]
+            outs = [str(o.get("name") or "") for o in item_outs]
+            yes_price = self._outcome_price(item_outs[0]) if item_outs else None
+            item_status = str(item.get("status") or "").upper()
+            item_resolved = item_status == "RESOLVED" or any(
+                str(o.get("status") or "").upper() in ("WON", "LOST") for o in item_outs
+            )
             sub_markets.append({
                 "id": int(item["id"]),
                 "title": " ".join(str(item.get("title") or item.get("question") or f"#{item['id']}").split())[:120],
                 "question": " ".join(str(item.get("question") or item.get("title") or "").split())[:180],
-                "status": str(item.get("status") or ""),
+                "status": item_status,
                 "trading_status": str(item.get("tradingStatus") or ""),
+                "resolved": item_resolved,
+                "yes_price": yes_price,
                 "outcomes": outs,
             })
 
@@ -3665,12 +3692,31 @@ class Board:
             "status": status_u or str(mkt.get("tradingStatus") or ""),
             "trading_status": str(mkt.get("tradingStatus") or ""),
             "resolved": resolved,
-            "volume_total": _plain_float(mkt_stats.get("volumeTotalUsd")) or _plain_float(cat_stats.get("volumeTotalUsd")),
-            "volume_24h": _plain_float(mkt_stats.get("volume24hUsd")) or _plain_float(cat_stats.get("volume24hUsd")),
-            "liquidity": _plain_float(mkt_stats.get("totalLiquidityUsd")) or _plain_float(cat_stats.get("totalLiquidityUsd")),
+            "volume_total": _first_float(mkt_stats.get("volumeTotalUsd"), cat_stats.get("volumeTotalUsd")),
+            "volume_24h": _first_float(mkt_stats.get("volume24hUsd"), cat_stats.get("volume24hUsd")),
+            "liquidity": _first_float(mkt_stats.get("totalLiquidityUsd"), cat_stats.get("totalLiquidityUsd")),
             "outcomes": outcomes,
         }
         return cat_info, mkt_info, ""
+
+    def _reap_abandoned_market_jobs(self, now: float, *, keep_mid: int, same_slug: str = "") -> None:
+        """取消已被用户放弃轮询（> 8 秒无问询）或同事件下旧的子市场任务，防止切换子市场卡死在 busy。"""
+        for k, t in list(self._market_jobs.items()):
+            if k == keep_mid or t.done():
+                continue
+            st = self._market_states.get(k)
+            if st is None:
+                t.cancel()
+                continue
+            stale = now - float(st.get("last_polled_at") or st.get("created_at") or 0.0) > 8.0
+            sibling = bool(same_slug) and str((st.get("market") or {}).get("slug") or "").lower() == same_slug.lower()
+            if stale or sibling:
+                t.cancel()
+                self._market_jobs.pop(k, None)
+                if st.get("state") == "running":
+                    st["state"] = "error"
+                    st["phase"] = "error"
+                    st["error"] = "已切换至其它市场"
 
     async def market_holders(
         self, q: str, market_id: Optional[int] = None, top: int = MARKET_DEFAULT_TOP, refresh: bool = False,
@@ -3689,6 +3735,7 @@ class Board:
             job0 = self._market_jobs.get(int(market_id))
             if st0 is not None and now - st0["created_at"] < MARKET_TTL_SEC and st0["state"] != "error":
                 st0["query"] = q
+                st0["last_polled_at"] = now
                 self._market_states.move_to_end(int(market_id))
                 if job0 is not None and not job0.done():
                     if top > st0["target_top"]:
@@ -3720,6 +3767,7 @@ class Board:
         if st is not None and not refresh and now - st["created_at"] < MARKET_TTL_SEC and st["state"] != "error":
             st["category"] = cat_info
             st["query"] = q
+            st["last_polled_at"] = now
             self._market_states.move_to_end(mid)
             if running:
                 if top > st["target_top"]:
@@ -3735,6 +3783,7 @@ class Board:
                 self._start_market_job(mid, st, skip_matches=True)
                 return self._build_market_response(st, top)
 
+        self._reap_abandoned_market_jobs(now, keep_mid=mid, same_slug=str(mkt_info.get("slug") or ""))
         while self._market_starts and now - self._market_starts[0] > 600.0:
             self._market_starts.popleft()
         live_jobs = sum(1 for k, t in self._market_jobs.items() if k != mid and not t.done())
@@ -3751,7 +3800,7 @@ class Board:
         self._market_starts.append(now)
         st = {
             "mid": mid, "query": q, "state": "running", "phase": "matches", "error": "",
-            "partial_error": "", "created_at": now, "updated_at": now, "fetched_at": 0.0,
+            "partial_error": "", "created_at": now, "updated_at": now, "last_polled_at": now, "fetched_at": 0.0,
             "target_top": top, "refresh": refresh, "category": cat_info, "market": mkt_info,
             "wallets": {}, "last_prices": {}, "live_pos": {}, "verified_wallets": set(),
             "enriched_wallets": set(), "matches_pages": 0, "matches_count": 0,
@@ -3965,8 +4014,9 @@ class Board:
         return total_pnl, pnl_1d, total_pnl is not None
 
     async def _fetch_wallet_market_pos(
-        self, mid: int, wallet: str, addr: str, market_tokens: "set[str]", has_account: bool, force_refresh: bool,
+        self, mid: int, wallet: str, addr: str, market_tokens: "set[str]", force_refresh: bool,
     ) -> Tuple[Optional[Dict[str, Dict[str, Any]]], bool]:
+        """拉单个钱包在该市场的实时持仓；返回 (pos_map_or_none, ok_http)。"""
         key = (mid, wallet)
         now = time.time()
         if not force_refresh:
@@ -3980,7 +4030,6 @@ class Board:
             {"marketId": mid, "first": 100, "includeLost": "true"},
             self.bucket_other,
         )
-        fetched_at = time.time()
         if resp is None or resp.status_code != 200:
             return None, False
         try:
@@ -4006,12 +4055,7 @@ class Board:
                 "avg_buy": _plain_float(item.get("averageBuyPriceUsd")),
                 "mkt_pnl": _plain_float(item.get("pnlUsd")),
             }
-        # 有实际持仓一定可信；空列表且确认有 Predict 账户说明已合并/平仓（确为 0）；
-        # 没有 Predict 账户的地址（如代理签名 EOA）不把成交推算的份额抹零
-        verified = bool(pos_map) or has_account
-        if verified:
-            self._cache_lru(self._pos_cache, key, (fetched_at, pos_map, True), 5000)
-        return (pos_map if verified else None), verified
+        return pos_map, True
 
     @staticmethod
     def _cache_lru(cache: "OrderedDict[Any, Any]", key: Any, value: Any, cap: int) -> None:
@@ -4023,22 +4067,53 @@ class Board:
     async def _enrich_one_holder(self, st: Dict[str, Any], wallet: str, disp: str, market_tokens: "set[str]") -> None:
         force = bool(st["refresh"])
         st["rate_limited"] = time.monotonic() < self.bucket_other.pause_until
-        (_, _, acc7), (_, _, acc1) = await asyncio.gather(
-            self._fetch_wallet_pnl7(wallet, disp, force),
-            self._fetch_wallet_pnl1(wallet, disp, force),
-        )
-        has_account = acc7 or acc1
         if not st["market"]["resolved"]:
-            pos_map, verified = await self._fetch_wallet_market_pos(
-                st["mid"], wallet, disp, market_tokens, has_account, force,
+            (_, _, acc7), (_, _, acc1), (pos_map, pos_ok) = await asyncio.gather(
+                self._fetch_wallet_pnl7(wallet, disp, force),
+                self._fetch_wallet_pnl1(wallet, disp, force),
+                self._fetch_wallet_market_pos(st["mid"], wallet, disp, market_tokens, force),
             )
-            if verified and pos_map is not None:
+            has_account = acc7 or acc1
+            # 有实际持仓一定可信；空列表且确认有 Predict 账户说明已合并/平仓（确为 0）；
+            # 没有 Predict 账户的地址（如代理签名 EOA）不把成交推算的份额抹零
+            if pos_ok and pos_map is not None and (bool(pos_map) or has_account):
+                self._cache_lru(self._pos_cache, (st["mid"], wallet), (time.time(), pos_map, True), 5000)
                 st["live_pos"][wallet] = pos_map
                 st["verified_wallets"].add(wallet)
+        else:
+            await asyncio.gather(
+                self._fetch_wallet_pnl7(wallet, disp, force),
+                self._fetch_wallet_pnl1(wallet, disp, force),
+            )
         st["enriched_wallets"].add(wallet)
         st["rate_limited"] = time.monotonic() < self.bucket_other.pause_until
         st["updated_at"] = time.time()
         self.want_names([disp])
+
+    def _wallet_anomaly_flags(self, wallet: str) -> List[str]:
+        """从近 3 天内存账本查该钱包是否命中看板的异常规则（零额外 API 请求）。"""
+        today = self.today()
+        early_n, early_vol = 0, 0.0
+        vol_sum, wash_vol = 0.0, 0.0
+        for d_off in range(3):
+            day_map = self.days.get(DayClock.shift(today, -d_off))
+            if not day_map:
+                continue
+            r = day_map.get(wallet)
+            if r is None:
+                continue
+            vol_sum += float(r[VOL] or 0.0)
+            if len(r) > EARLY and r[EARLY] is not None:
+                early_n += int(r[EARLY][E_N] or 0)
+                early_vol += float(r[EARLY][E_VOL] or 0.0)
+            if len(r) > WASH and r[WASH] is not None:
+                wash_vol += float(r[WASH][W_VOL] or 0.0)
+        flags: List[str] = []
+        if early_n >= EARLY_MIN_WINDOWS and early_vol >= EARLY_MIN_VOL:
+            flags.append("early")
+        if wash_vol >= WASH_MIN_VOL and vol_sum > 0.0 and (wash_vol / vol_sum) >= WASH_SHARE:
+            flags.append("wash")
+        return flags
 
     async def _enrich_market_holders(self, st: Dict[str, Any]) -> None:
         market_tokens = {o["token"] for o in st["market"]["outcomes"]}
@@ -4157,6 +4232,7 @@ class Board:
                     "pnl_1d": None if p_1d is None else round(p_1d, 2),
                     "pnl_7d": None if p_7d is None else round(p_7d, 2),
                     "pnl_ready": w in enriched_set,
+                    "flags": self._wallet_anomaly_flags(w),
                 }
                 holders_out.append(item)
                 shown_items.append(item)
@@ -4441,22 +4517,41 @@ def _cookie(headers: Dict[str, str], name: str) -> str:
 
 
 # 锁着的页面（没登录时看到的）。没有脚本；密码框按 POST 提交到 /login。
-_LOCKED_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+_LOCKED_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+_LOCKED_LOGO = (
+    "<div class=brand><svg width=34 height=34 viewBox='0 0 36 36' aria-hidden=true>"
+    "<defs><linearGradient id=pfg x1=0 y1=0 x2=1 y2=1>"
+    "<stop offset='0%' stop-color='#6355e8'/><stop offset='100%' stop-color='#3482f6'/>"
+    "</linearGradient></defs>"
+    "<rect width=36 height=36 rx=10 fill='url(#pfg)'/>"
+    "<path d='M11.5 26.5V10.5h7.2c3.5 0 5.8 2 5.8 5.2s-2.3 5.2-5.8 5.2h-3.4v5.6h-3.8z"
+    "m3.8-8.8h3.1c1.4 0 2.3-.7 2.3-2s-.9-2-2.3-2h-3.1v4z' fill='#fff'/>"
+    "<circle cx=26.2 cy=10.2 r=2.6 fill='#5eead4'/></svg>"
+    "<span>Predict 看板</span></div>"
+)
 _LOCKED_HEAD = (
     "<!doctype html><html lang=zh-CN><head><meta charset=utf-8>"
     "<meta name=viewport content='width=device-width, initial-scale=1'>"
     "<meta name=color-scheme content='light dark'><meta name=referrer content=no-referrer>"
-    "<title>Predict 盈亏榜 · 管理员登录</title><style>"
-    ":root{--page:#f9f9f9;--surface:#fff;--ink:#191919;--ink-2:#666;--border:rgba(11,11,11,.14);"
-    "--accent:#257de0;--down:#c62828}"
-    "@media (prefers-color-scheme:dark){:root{--page:#0b0b0b;--surface:#191919;--ink:#efefef;--ink-2:#9c9c9c;"
-    "--border:rgba(255,255,255,.16);--accent:#338ced;--down:#ff6b6b}}"
+    "<title>Predict 看板 · 管理员登录</title>"
+    "<link rel=icon href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E"
+    "%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%236355e8'/%3E"
+    "%3Cstop offset='100%25' stop-color='%233482f6'/%3E%3C/linearGradient%3E%3C/defs%3E"
+    "%3Crect width='36' height='36' rx='10' fill='url(%23g)'/%3E"
+    "%3Cpath d='M11.5 26.5V10.5h7.2c3.5 0 5.8 2 5.8 5.2s-2.3 5.2-5.8 5.2h-3.4v5.6h-3.8z"
+    "m3.8-8.8h3.1c1.4 0 2.3-.7 2.3-2s-.9-2-2.3-2h-3.1v4z' fill='%23fff'/%3E"
+    "%3Ccircle cx='26.2' cy='10.2' r='2.6' fill='%235eead4'/%3E%3C/svg%3E\"><style>"
+    ":root{--page:#fafafa;--surface:#fff;--ink:#1a1d24;--ink-2:#767d8c;--border:rgba(17,24,39,.12);"
+    "--accent:#3482f6;--down:#e53935}"
+    "@media (prefers-color-scheme:dark){:root{--page:#0e1015;--surface:#161921;--ink:#f1f3f7;--ink-2:#8e96a6;"
+    "--border:rgba(255,255,255,.14);--accent:#4c96ff;--down:#f87171}}"
     "*{box-sizing:border-box}"
     "body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px 16px;"
     "background:var(--page);color:var(--ink);"
     "font:15px/1.6 system-ui,-apple-system,'Segoe UI','PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif}"
     "main{width:100%;max-width:360px;background:var(--surface);border:1px solid var(--border);"
     "border-radius:14px;padding:24px 20px}"
+    ".brand{display:flex;align-items:center;gap:10px;margin-bottom:16px;font-size:16px;font-weight:700;letter-spacing:.01em}"
     "h1{font-size:19px;line-height:1.35;margin:0 0 6px}"
     "p{margin:0 0 14px;color:var(--ink-2);font-size:14px}"
     "label{display:block;font-size:13px;color:var(--ink-2);margin-bottom:6px}"
@@ -4479,7 +4574,7 @@ _LOCKED_FORM = (
 
 
 def _locked_page(title: str, body: str, *, form: bool = False, error: str = "", alt: str = "") -> bytes:
-    parts = [_LOCKED_HEAD, f"<h1>{_html(title)}</h1>"]
+    parts = [_LOCKED_HEAD, _LOCKED_LOGO, f"<h1>{_html(title)}</h1>"]
     if body:
         parts.append(f"<p>{_html(body)}</p>")
     if form:

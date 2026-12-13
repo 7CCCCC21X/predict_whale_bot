@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="light dark">
 <meta name="referrer" content="no-referrer">
 <title>Predict 盈亏榜</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23257de0'/%3E%3Cpath d='M7 22l6-7 4 4 8-10' fill='none' stroke='%23fff' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%236355e8'/%3E%3Cstop offset='100%25' stop-color='%233482f6'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='36' height='36' rx='10' fill='url(%23g)'/%3E%3Cpath d='M11.5 26.5V10.5h7.2c3.5 0 5.8 2 5.8 5.2s-2.3 5.2-5.8 5.2h-3.4v5.6h-3.8zm3.8-8.8h3.1c1.4 0 2.3-.7 2.3-2s-.9-2-2.3-2h-3.1v4z' fill='%23fff'/%3E%3Ccircle cx='26.2' cy='10.2' r='2.6' fill='%235eead4'/%3E%3C/svg%3E">
 <style>
 :root {
   color-scheme: light;
@@ -317,8 +317,11 @@ details.table-view tr:hover { background: transparent; }
 .defs dd { margin: 2px 0 0; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
-/* 顶部：标题、主题切换、退出、盈亏榜 / 异常地址 / 市场分析切换 */
+/* 顶部：品牌 Logo、标题、主题切换、退出、盈亏榜 / 异常地址 / 市场分析切换 */
 .top-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.brand { display: inline-flex; align-items: center; gap: 9px; min-width: 0; color: var(--ink); text-decoration: none; cursor: pointer; background: transparent; border: 0; padding: 0; }
+.brand:hover { text-decoration: none; }
+.brand-logo { width: 30px; height: 30px; flex: none; display: block; border-radius: 8px; box-shadow: 0 2px 6px rgba(99, 85, 232, 0.26); }
 .top-actions { display: inline-flex; align-items: center; gap: 10px; }
 .theme-btn {
   display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 10px; border-radius: 14px;
@@ -445,25 +448,43 @@ details.table-view tr:hover { background: transparent; }
 }
 .m-sub-pills button:hover { background: var(--hover); color: var(--ink); }
 .m-sub-pills button[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: var(--surface); font-weight: 600; }
+.m-sub-pills button.settled { opacity: 0.62; }
+.m-sub-p { margin-left: 5px; font-variant-numeric: tabular-nums; opacity: 0.78; font-weight: 600; }
 .m-prog { margin-top: 10px; }
 .m-prog-text { font-size: 12px; color: var(--ink-2); margin-bottom: 4px; }
 .m-prog-track { height: 4px; border-radius: 2px; background: var(--grid); overflow: hidden; }
 .m-prog-fill { height: 100%; background: var(--brand); border-radius: 2px; transition: width 0.25s ease; }
 
 /* 工具栏：内嵌在持有者卡片的官方风格 Tab 栏下方 */
-.m-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.m-ctrl-toggle {
+  display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 11px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--page); color: var(--ink); font-size: 12.5px; font-weight: 550;
+  cursor: pointer; margin-bottom: 0;
+}
+.m-ctrl-toggle .m-ctrl-cnt {
+  display: inline-flex; align-items: center; justify-content: center; min-width: 17px; height: 17px; padding: 0 5px;
+  border-radius: 9px; background: var(--brand); color: #fff; font-size: 11px; font-weight: 650;
+}
+.m-toolbar { display: none; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+.m-pf-controls.open .m-toolbar { display: flex; }
 .m-dir-btn {
-  height: 34px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface);
+  height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface);
   color: var(--ink-2); font-size: 12.5px; cursor: pointer; white-space: nowrap;
 }
 .m-dir-btn:hover { background: var(--hover); color: var(--ink); }
 .m-dir-btn[data-dir="asc"] { border-color: var(--down); color: var(--down); font-weight: 600; }
 .m-search-wrap { position: relative; flex: 1 1 170px; min-width: 150px; max-width: 240px; display: flex; align-items: center; }
 .m-search-wrap input {
-  width: 100%; height: 34px; padding: 0 28px 0 10px; border-radius: 8px; border: 1px solid var(--border);
+  width: 100%; height: 32px; padding: 0 28px 0 10px; border-radius: 8px; border: 1px solid var(--border);
   background: var(--page); color: var(--ink); font: inherit; font-size: 13px;
 }
 .m-search-wrap input:focus { border-color: var(--brand); background: var(--surface); box-shadow: 0 0 0 3px rgba(99, 85, 232, 0.12); outline: none; }
+
+/* 骨架屏：切子市场或刚提交链接时避免白屏闪烁 */
+.m-skel { padding: 16px 18px; }
+.m-skel-line { height: 14px; border-radius: 6px; background: var(--grid); animation: m-pulse 1.2s ease-in-out infinite; }
+.m-skel-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
+.m-skel-box { height: 64px; border-radius: 10px; background: var(--page); border: 1px solid var(--grid); animation: m-pulse 1.2s ease-in-out infinite; }
 
 /* 两边合计盈亏对比卡片（与官方极简白底细线一致） */
 .m-sum-grid { display: grid; grid-template-columns: 1fr; gap: 10px; margin-bottom: 10px; }
@@ -514,9 +535,10 @@ details.table-view tr:hover { background: transparent; }
 .m-sig-foot { display: flex; justify-content: space-between; gap: 8px; margin-top: 5px; font-size: 11px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
 .m-sig-foot b.a { color: var(--side-a); }
 .m-sig-foot b.b { color: var(--side-b); }
+.m-sig-note { margin-top: 4px; font-size: 11px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
 
 /* Predict.fun 官方风格：统一白底「持有者」主面板（紫线 Tab + 左右两列无缝对照 + 圆形渐变头像） */
-.m-holders-shell { overflow: hidden; }
+.m-holders-shell { overflow: clip; }
 .m-pf-bar {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px;
   padding: 0 18px; border-bottom: 1px solid var(--grid);
@@ -550,8 +572,8 @@ details.table-view tr:hover { background: transparent; }
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.06);
 }
 .m-uinfo { min-width: 0; flex: 1; display: flex; flex-direction: column; }
-.m-uname-row { display: flex; align-items: center; gap: 4px; min-width: 0; }
-.m-uname { font-size: 14px; font-weight: 500; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.m-uname-row { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 4px; min-width: 0; }
+.m-uname { font-size: 14px; font-weight: 500; color: var(--ink); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .m-dual {
   flex: none; font-size: 10px; padding: 1px 5px; border-radius: 5px;
   background: var(--chip); color: var(--ink-2); font-weight: 500;
@@ -560,6 +582,11 @@ details.table-view tr:hover { background: transparent; }
   flex: none; font-size: 10px; padding: 1px 5px; border-radius: 5px;
   background: var(--up-bg); color: var(--up); font-weight: 600;
 }
+.m-flag {
+  flex: none; font-size: 10px; padding: 1px 5px; border-radius: 5px;
+  background: var(--down-bg); color: var(--down); font-weight: 600;
+}
+.m-table tbody tr.m-row-linked { background: rgba(99, 85, 232, 0.10); }
 .m-sh-0 { color: var(--side-a); font-weight: 500; }
 .m-sh-1 { color: var(--side-b); font-weight: 500; }
 .m-sh-wrap { display: flex; flex-direction: column; align-items: flex-end; gap: 1px; }
@@ -653,7 +680,16 @@ details.table-view tr:hover { background: transparent; }
 }
 .m-jump:hover { background: var(--accent-wash); border-color: var(--accent); }
 
-/* Toast 轻提示 */
+/* 回到顶部浮钮 & Toast 轻提示 */
+.back-top {
+  position: fixed; right: 18px; bottom: calc(20px + env(safe-area-inset-bottom));
+  height: 36px; padding: 0 12px; border-radius: 18px; border: 1px solid var(--border);
+  background: var(--surface); color: var(--ink); font-size: 12.5px; font-weight: 600;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12); cursor: pointer; z-index: 30;
+  opacity: 0; pointer-events: none; transform: translateY(8px); transition: opacity 0.2s, transform 0.2s;
+}
+.back-top.show { opacity: 1; pointer-events: auto; transform: translateY(0); }
+.back-top:hover { border-color: var(--brand); color: var(--brand); }
 .toast {
   position: fixed; left: 50%; bottom: calc(20px + env(safe-area-inset-bottom)); transform: translate(-50%, 10px);
   background: var(--ink); color: var(--surface); font-size: 13px; font-weight: 500;
@@ -671,12 +707,16 @@ details.table-view tr:hover { background: transparent; }
   .m-hot-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (min-width: 760px) {
+  .m-ctrl-toggle { display: none; }
+  .m-toolbar { display: flex; margin-top: 0; }
   .m-diff-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
   .m-signals { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
   .m-mob-tabs { display: none; }
+  .m-holders-shell .table-wrap { overflow: visible; }
   .m-table thead { position: static; width: auto; height: auto; overflow: visible; clip: auto; white-space: normal; display: table-header-group; }
   .m-table thead th {
-    font-size: 11.5px; font-weight: 500; color: var(--ink-2); text-align: left; padding: 6px 6px 8px;
+    position: sticky; top: 56px; z-index: 2;
+    font-size: 11.5px; font-weight: 500; color: var(--ink-2); text-align: left; padding: 7px 6px 8px;
     border-bottom: 1px solid var(--grid); white-space: nowrap; background: var(--surface);
   }
   .m-table thead th.num { text-align: right; }
@@ -716,8 +756,8 @@ details.table-view tr:hover { background: transparent; }
 }
 @media (prefers-reduced-motion: reduce) {
   body.loading #main { transition: none; }
-  .m-prog-fill, .m-odds-fill-a, .m-odds-fill-b, .m-sig-fill-a, .m-sig-fill-b, .toast { transition: none; }
-  .m-pending { animation: none; }
+  .m-prog-fill, .m-odds-fill-a, .m-odds-fill-b, .m-sig-fill-a, .m-sig-fill-b, .toast, .back-top { transition: none; }
+  .m-pending, .m-skel-line, .m-skel-box { animation: none; }
 }
 </style>
 </head>
@@ -725,7 +765,20 @@ details.table-view tr:hover { background: transparent; }
 <div class="wrap" id="wrap">
   <header class="top">
     <div class="top-row">
-      <h1 id="page-title">Predict 盈亏榜</h1>
+      <button type="button" class="brand" id="brand-home" title="回到顶部">
+        <svg class="brand-logo" viewBox="0 0 36 36" aria-hidden="true">
+          <defs>
+            <linearGradient id="pf-brand-g" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#6355e8"/>
+              <stop offset="100%" stop-color="#3482f6"/>
+            </linearGradient>
+          </defs>
+          <rect width="36" height="36" rx="10" fill="url(#pf-brand-g)"/>
+          <path d="M11.5 26.5V10.5h7.2c3.5 0 5.8 2 5.8 5.2s-2.3 5.2-5.8 5.2h-3.4v5.6h-3.8zm3.8-8.8h3.1c1.4 0 2.3-.7 2.3-2s-.9-2-2.3-2h-3.1v4z" fill="#fff"/>
+          <circle cx="26.2" cy="10.2" r="2.6" fill="#5eead4"/>
+        </svg>
+        <h1 id="page-title">Predict 盈亏榜</h1>
+      </button>
       <div class="top-actions">
         <button type="button" class="theme-btn" id="theme-toggle" aria-label="切换浅色或深色主题">深色</button>
         <a class="logout" href="/logout">退出登录</a>
@@ -747,6 +800,7 @@ details.table-view tr:hover { background: transparent; }
       </div>
       <button type="submit" class="btn primary">分析</button>
       <button type="button" class="btn" id="m-refresh" hidden>刷新</button>
+      <button type="button" class="btn" id="m-hot-toggle" aria-expanded="false" hidden>热门</button>
       <button type="button" class="btn" id="m-hist-toggle" aria-expanded="false" hidden>最近</button>
     </form>
     <label><span class="sr">子市场</span><select id="m-sub" class="m-sub" aria-label="子市场" hidden></select></label>
@@ -872,9 +926,16 @@ details.table-view tr:hover { background: transparent; }
       </div>
       <div class="m-hist" id="m-qhist-list"></div>
     </section>
+    <section class="card m-quick-hist" id="m-quick-hot" hidden>
+      <div class="m-quick-hist-head">
+        <span>今日热门活跃市场（一键切换）</span>
+        <span class="hint">按站内实时成交额</span>
+      </div>
+      <div class="m-hot-grid" id="m-qhot-list"></div>
+    </section>
     <section class="card m-empty-box" id="m-empty-box">
       <h2>输入市场链接，分析两边持有者盈亏</h2>
-      <p>支持直接粘贴 predict.fun 市场页面链接（如 <code>https://predict.fun/zh-cn/market/nba-orl-phi-2026-12-12</code>）、市场 slug 或数字市场 ID。页面会拉取该市场两边的持有者，逐个查出他们的总盈亏、当天盈亏、近 7 天盈亏，并汇总对比两边合计盈亏与聪明钱分布。</p>
+      <p>支持直接粘贴 predict.fun 市场页面链接（含带标题的分享文案）、市场 slug 或数字市场 ID。页面会拉取该市场两边的持有者，逐个查出他们的总盈亏、当天盈亏、近 7 天盈亏，并汇总对比两边合计盈亏与聪明钱分布。</p>
       <div id="m-hist-wrap" hidden>
         <div class="m-sec-head">
           <p class="hint">最近分析过的市场</p>
@@ -888,6 +949,15 @@ details.table-view tr:hover { background: transparent; }
           <span class="hint">按站内实时成交额</span>
         </div>
         <div class="m-hot-grid" id="m-hot"></div>
+      </div>
+    </section>
+    <section class="card m-skel" id="m-skel" hidden aria-hidden="true">
+      <div class="m-skel-line" style="width: 46%"></div>
+      <div class="m-skel-line" style="width: 72%; margin-top: 8px; height: 11px"></div>
+      <div class="m-skel-grid">
+        <div class="m-skel-box"></div>
+        <div class="m-skel-box"></div>
+        <div class="m-skel-box"></div>
       </div>
     </section>
     <div id="m-result" hidden>
@@ -908,7 +978,8 @@ details.table-view tr:hover { background: transparent; }
             <button type="button" data-top="200" aria-pressed="false">前 200</button>
           </div>
         </div>
-        <div class="m-pf-controls">
+        <div class="m-pf-controls" id="m-pf-controls">
+          <button type="button" class="m-ctrl-toggle" id="m-ctrl-toggle" aria-expanded="false">筛选与排序 ▾</button>
           <div class="m-toolbar" id="m-toolbar">
             <div class="seg" id="m-sorts" role="group" aria-label="排序方式">
               <button type="button" data-msort="shares" aria-pressed="true">按份额</button>
@@ -921,6 +992,12 @@ details.table-view tr:hover { background: transparent; }
               <button type="button" data-pf="all" aria-pressed="true">全部</button>
               <button type="button" data-pf="win" aria-pressed="false">仅盈利</button>
               <button type="button" data-pf="loss" aria-pressed="false">仅亏损</button>
+            </div>
+            <div class="seg" id="m-min-usd" role="group" aria-label="最低持仓金额">
+              <button type="button" data-min="0" aria-pressed="true">不限仓位</button>
+              <button type="button" data-min="100" aria-pressed="false">≥$100</button>
+              <button type="button" data-min="500" aria-pressed="false">≥$500</button>
+              <button type="button" data-min="2000" aria-pressed="false">≥$2K</button>
             </div>
             <div class="chips" role="group" aria-label="持仓筛选">
               <button type="button" id="m-nodual" aria-pressed="false">排除双边持仓</button>
@@ -943,8 +1020,8 @@ details.table-view tr:hover { background: transparent; }
         <dd>先拉取该市场的成交记录（最多 12,000 笔）找出所有参与交易的钱包并按份额排序；对未结算市场，排在前面的持有者会再通过 Predict 官方持仓接口核对当前实际持有份额（自动修正链上拆分、合并、平仓），已结算市场保留结算前的成交推算份额。点击任意用户可立刻查看本市场持仓速览及最近 3 天交易详情。</dd>
         <dt>总盈亏 / 当天盈亏 / 近 7 天盈亏</dt>
         <dd>均来自 Predict 官方的钱包累计盈亏曲线（predict.fun 个人主页同源）：总盈亏取最新累计值；当天盈亏取<span id="m-tz-name">北京时间</span>当天 0 点到现在的变动；近 7 天盈亏取最近 7 天的变动。显示 — 表示该地址在 Predict 上无公开盈亏账户。</dd>
-        <dt>聪明钱占比、筛选与「排除双边持仓」</dt>
-        <dd>合计为当前筛选条件下已查到盈亏持有者之和，并同步展示盈利/亏损人数、中位数、持仓估值与「盈利玩家持仓占比」（总盈亏为正的持有者所占该边份额比例）。同时持有两边份额的钱包（常见于做市商或套利）会标「双边」，历史总盈亏 ≥ $10,000 且近 7 天盈利的标「聪明钱」；点表头或「↓ 降序」可切换升序查看亏损最多的地址。</dd>
+        <dt>聪明钱占比、资金加权与异常标签</dt>
+        <dd>合计为当前筛选条件下已查到盈亏持有者之和，并同步提供「盈利玩家持仓占比」与「资金加权均盈亏」（按各自份额加权，防止小仓位巨鲸拉偏直觉），也可通过「≥$100 / ≥$500 / ≥$2K」过滤小额噪音。同时持有两边的标「双边」（悬停可联动高亮对侧同地址），历史总盈亏 ≥ $10,000 且近 7 天盈利的标「聪明钱」，近 3 天命中看板异常规则的标「提前下注 / 对倒」。</dd>
       </dl>
     </footer>
   </main>
@@ -958,6 +1035,7 @@ details.table-view tr:hover { background: transparent; }
   </div>
   <div class="d-body" id="d-body"></div>
 </dialog>
+<button type="button" class="back-top" id="back-top" aria-label="回到顶部">↑ 顶部</button>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <noscript><p style="padding: 16px">这个页面需要开启 JavaScript。</p></noscript>
 
@@ -965,31 +1043,47 @@ details.table-view tr:hover { background: transparent; }
 (function () {
   'use strict';
   var $ = function (id) { return document.getElementById(id); };
-  var params = new URLSearchParams(location.search);
   var SORTS = { pnl: '盈利榜', loss: '亏损榜', winrate: '胜率榜', volume: '成交额榜' };
   var GROUPS = { all: '全部', crypto: '加密', finance: '金融', sports: '体育', esports: '电竞', politics: '政治', other: '其它' };
-  var initView = params.get('view');
+  function readUrlState() {
+    var p = new URLSearchParams(location.search);
+    var v = p.get('view');
+    return {
+      day: /^\d{4}-\d{2}-\d{2}$/.test(p.get('day') || '') ? p.get('day') : '',
+      group: GROUPS[p.get('group')] ? p.get('group') : 'all',
+      sort: SORTS[p.get('sort')] ? p.get('sort') : 'pnl',
+      view: v === 'anomaly' ? 'anomaly' : (v === 'market' ? 'market' : 'board'),
+      adays: ['1', '3', '7'].indexOf(p.get('days')) >= 0 ? +p.get('days') : 1,
+      akind: p.get('kind') === 'wash' ? 'wash' : 'early',
+      mq: (p.get('q') || '').trim(),
+      mmid: /^\d+$/.test(p.get('mid') || '') ? +p.get('mid') : 0,
+      mtop: ['20', '50', '100', '200'].indexOf(p.get('top')) >= 0 ? +p.get('top') : 20,
+      msort: ['shares', 'pnl_all', 'pnl_1d', 'pnl_7d'].indexOf(p.get('msort')) >= 0 ? p.get('msort') : 'shares',
+      mdir: p.get('mdir') === 'asc' ? 'asc' : 'desc',
+      mpf: ['win', 'loss'].indexOf(p.get('pf')) >= 0 ? p.get('pf') : 'all',
+      mmin: ['100', '500', '2000'].indexOf(p.get('min')) >= 0 ? +p.get('min') : 0,
+      mnodual: p.get('nodual') === '1'
+    };
+  }
+  var init = readUrlState();
   var state = {
-    day: /^\d{4}-\d{2}-\d{2}$/.test(params.get('day') || '') ? params.get('day') : '',
-    group: GROUPS[params.get('group')] ? params.get('group') : 'all',
-    sort: SORTS[params.get('sort')] ? params.get('sort') : 'pnl',
+    day: init.day, group: init.group, sort: init.sort,
     limit: 100, data: null, timer: 0, seq: 0, traderSeq: 0, opener: null, trader: null, daysKey: '',
-    view: initView === 'anomaly' ? 'anomaly' : (initView === 'market' ? 'market' : 'board'),
-    adays: ['1', '3', '7'].indexOf(params.get('days')) >= 0 ? +params.get('days') : 1,
-    akind: params.get('kind') === 'wash' ? 'wash' : 'early',
+    view: init.view, adays: init.adays, akind: init.akind,
     adata: null, aseq: 0, aerror: '', pollTimer: 0,
-    mq: (params.get('q') || '').trim(),
-    mmid: /^\d+$/.test(params.get('mid') || '') ? +params.get('mid') : 0,
-    mtop: ['20', '50', '100', '200'].indexOf(params.get('top')) >= 0 ? +params.get('top') : 20,
-    msort: ['shares', 'pnl_all', 'pnl_1d', 'pnl_7d'].indexOf(params.get('msort')) >= 0 ? params.get('msort') : 'shares',
-    mdir: params.get('mdir') === 'asc' ? 'asc' : 'desc',
-    mpf: ['win', 'loss'].indexOf(params.get('pf')) >= 0 ? params.get('pf') : 'all',
-    mnodual: params.get('nodual') === '1',
-    mfilter: '', mhistOpen: false, mhot: null, mhotLoaded: false,
+    mq: init.mq, mmid: init.mmid, mtop: init.mtop, msort: init.msort, mdir: init.mdir,
+    mpf: init.mpf, mmin: init.mmin, mnodual: init.mnodual,
+    mfilter: '', mhistOpen: false, mhotOpen: false, mctrlOpen: false, mloading: false,
+    mhot: null, mhotLoaded: false,
     mmob: 'all', mdata: null, mseq: 0, mtimer: 0, merror: '', msubKey: '',
     inspectCtx: null
   };
   var ADDR_RE = /^0x[0-9a-fA-F]{40}$/;
+  var nameCache = {};
+  function holderName(h) {
+    if (!h) return '';
+    return h.name || nameCache[(h.addr || '').toLowerCase()] || '';
+  }
 
   // ---------- 主题切换（浅色 / 深色，默认跟随系统，手动切换后记住）
   var THEME_KEY = 'pb_theme_v1';
@@ -1146,6 +1240,7 @@ details.table-view tr:hover { background: transparent; }
     if (!nameWatch.timer && !nameWatch.busy) nameWatch.timer = setTimeout(pollNames, 1500);
   }
   function applyName(w, name) {
+    if (w && w.addr && name) nameCache[w.addr.toLowerCase()] = name;
     var n = w.node;
     if (!document.contains(n)) return;
     if (w.mode === 'title' && n.getAttribute('data-name-for') !== w.addr.toLowerCase()) return;
@@ -1209,7 +1304,7 @@ details.table-view tr:hover { background: transparent; }
     nameWatch.until = Math.max(nameWatch.until, Date.now() + 60000);
     nameWatch.timer = setTimeout(pollNames, 300);
   });
-  function syncUrl() {
+  function syncUrl(push) {
     var p = new URLSearchParams();
     if (state.view === 'anomaly') {
       p.set('view', 'anomaly');
@@ -1223,6 +1318,7 @@ details.table-view tr:hover { background: transparent; }
       if (state.msort !== 'shares') p.set('msort', state.msort);
       if (state.mdir === 'asc') p.set('mdir', 'asc');
       if (state.mpf !== 'all') p.set('pf', state.mpf);
+      if (state.mmin > 0) p.set('min', state.mmin);
       if (state.mnodual) p.set('nodual', '1');
     } else {
       if (state.day) p.set('day', state.day);
@@ -1230,7 +1326,39 @@ details.table-view tr:hover { background: transparent; }
       if (state.sort !== 'pnl') p.set('sort', state.sort);
     }
     var s = p.toString();
-    history.replaceState(null, '', location.pathname + (s ? '?' + s : ''));
+    var nextUrl = location.pathname + (s ? '?' + s : '');
+    if (nextUrl === location.pathname + location.search) return;
+    if (push) history.pushState(null, '', nextUrl);
+    else history.replaceState(null, '', nextUrl);
+  }
+  window.addEventListener('popstate', function () {
+    var u = readUrlState();
+    var marketChanged = u.mq !== state.mq || u.mmid !== state.mmid;
+    state.day = u.day; state.group = u.group; state.sort = u.sort;
+    state.adays = u.adays; state.akind = u.akind;
+    state.mq = u.mq; state.mmid = u.mmid; state.mtop = u.mtop;
+    state.msort = u.msort; state.mdir = u.mdir; state.mpf = u.mpf;
+    state.mmin = u.mmin; state.mnodual = u.mnodual;
+    if (marketChanged) {
+      state.mmob = 'all'; state.mfilter = ''; state.mdata = null; state.msubKey = '';
+      if ($('m-input')) $('m-input').value = state.mq;
+    }
+    state.mhistOpen = false; state.mhotOpen = false;
+    setView(u.view);
+    load();
+  });
+  if ($('brand-home')) {
+    $('brand-home').addEventListener('click', function () {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+  }
+  if ($('back-top')) {
+    $('back-top').addEventListener('click', function () {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+    window.addEventListener('scroll', function () {
+      $('back-top').classList.toggle('show', window.scrollY > 480);
+    }, { passive: true });
   }
 
   // ---------- 拉数据
@@ -1522,7 +1650,23 @@ details.table-view tr:hover { background: transparent; }
     Array.prototype.forEach.call(document.querySelectorAll('#m-pnl-filter button'), function (b) {
       b.setAttribute('aria-pressed', b.getAttribute('data-pf') === state.mpf ? 'true' : 'false');
     });
+    Array.prototype.forEach.call(document.querySelectorAll('#m-min-usd button'), function (b) {
+      b.setAttribute('aria-pressed', +b.getAttribute('data-min') === state.mmin ? 'true' : 'false');
+    });
     if ($('m-nodual')) $('m-nodual').setAttribute('aria-pressed', state.mnodual ? 'true' : 'false');
+    if ($('m-pf-controls')) $('m-pf-controls').classList.toggle('open', !!state.mctrlOpen);
+    var ct = $('m-ctrl-toggle');
+    if (ct) {
+      ct.setAttribute('aria-expanded', state.mctrlOpen ? 'true' : 'false');
+      var activeCnt = (state.msort !== 'shares' ? 1 : 0)
+        + (state.mdir === 'asc' ? 1 : 0)
+        + (state.mpf !== 'all' ? 1 : 0)
+        + (state.mmin > 0 ? 1 : 0)
+        + (state.mnodual ? 1 : 0)
+        + (state.mfilter ? 1 : 0);
+      ct.replaceChildren(document.createTextNode(state.mctrlOpen ? '收起筛选 ▴' : '筛选与排序 ▾'));
+      if (activeCnt > 0) ct.append(el('span', 'm-ctrl-cnt', String(activeCnt)));
+    }
   }
 
   // ---------- 市场分析：Predict 官方风格 Holders 视图 + 两边合计盈亏 + 聪明钱信号
@@ -1581,6 +1725,12 @@ details.table-view tr:hover { background: transparent; }
     box.append(svg);
     return box;
   }
+  function flagLabel(fl) {
+    return fl === 'early' ? '提前下注' : (fl === 'wash' ? '对倒' : String(fl || ''));
+  }
+  function flagTitle(fl) {
+    return fl === 'early' ? '近 3 天在看板命中「提前下注」异常规则' : (fl === 'wash' ? '近 3 天在看板命中「对倒成交」异常规则' : String(fl || ''));
+  }
   function readMarketHist() {
     try {
       var raw = JSON.parse(localStorage.getItem(MHIST_KEY) || '[]');
@@ -1604,9 +1754,10 @@ details.table-view tr:hover { background: transparent; }
     state.mdata = null;
     state.msubKey = '';
     state.mhistOpen = false;
+    state.mhotOpen = false;
     $('m-input').value = item.q;
     syncMarketButtons();
-    syncUrl();
+    syncUrl(true);
     loadMarket(false);
   }
   function renderHistChips(box, list) {
@@ -1643,12 +1794,9 @@ details.table-view tr:hover { background: transparent; }
     }
     $('m-quick-hist').hidden = !(state.mq && state.mhistOpen && list.length);
   }
-  function renderHotMarkets() {
-    var wrap = $('m-hot-wrap');
-    var grid = $('m-hot');
-    var list = state.mhot || [];
+  function renderHotCards(grid, list) {
+    if (!grid) return;
     grid.replaceChildren();
-    wrap.hidden = !list.length;
     list.forEach(function (m) {
       var btn = el('button', 'm-hot-card');
       btn.type = 'button';
@@ -1666,12 +1814,25 @@ details.table-view tr:hover { background: transparent; }
       grid.append(btn);
     });
   }
+  function renderHotMarkets() {
+    var list = state.mhot || [];
+    $('m-hot-wrap').hidden = !list.length;
+    renderHotCards($('m-hot'), list);
+    renderHotCards($('m-qhot-list'), list);
+    var toggleBtn = $('m-hot-toggle');
+    if (toggleBtn) {
+      toggleBtn.hidden = !(state.mq && list.length);
+      if (toggleBtn.hidden) state.mhotOpen = false;
+      toggleBtn.setAttribute('aria-expanded', state.mhotOpen ? 'true' : 'false');
+    }
+    if ($('m-quick-hot')) $('m-quick-hot').hidden = !(state.mq && state.mhotOpen && list.length);
+  }
   function loadHotMarkets() {
     if (state.mhotLoaded) { renderHotMarkets(); return; }
     state.mhotLoaded = true;
     api('/api/hot_markets', { limit: 9 }).then(function (d) {
       state.mhot = (d && Array.isArray(d.markets)) ? d.markets : [];
-      if (state.view === 'market' && !state.mq) renderHotMarkets();
+      if (state.view === 'market') renderHotMarkets();
     }).catch(function () {});
   }
   function selectSubMarket(mid) {
@@ -1680,7 +1841,7 @@ details.table-view tr:hover { background: transparent; }
     state.mmob = 'all';
     state.mdata = null;
     state.merror = '';
-    syncUrl();
+    syncUrl(true);
     loadMarket(false);
   }
   function jumpToMarket(q, mid) {
@@ -1694,9 +1855,10 @@ details.table-view tr:hover { background: transparent; }
     state.msubKey = '';
     state.merror = '';
     state.mhistOpen = false;
+    state.mhotOpen = false;
     $('m-input').value = state.mq;
     setView('market');
-    syncUrl();
+    syncUrl(true);
     loadMarket(false);
   }
   function fmtPnlCell(v, ready) {
@@ -1728,7 +1890,7 @@ details.table-view tr:hover { background: transparent; }
     return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
   }
   function isMarketFiltered() {
-    return !!(state.mnodual || state.mpf !== 'all' || state.mfilter);
+    return !!(state.mnodual || state.mpf !== 'all' || state.mmin > 0 || state.mfilter);
   }
   function computeSideView(side) {
     var raw = side.holders || [];
@@ -1737,15 +1899,19 @@ details.table-view tr:hover { background: transparent; }
       if (state.mnodual && h.dual) return false;
       if (state.mpf === 'win' && !(h.pnl_all != null && h.pnl_all > 0.01)) return false;
       if (state.mpf === 'loss' && !(h.pnl_all != null && h.pnl_all < -0.01)) return false;
+      if (state.mmin > 0) {
+        var vuChk = holderValueUsd(h, side);
+        if (vuChk != null ? vuChk < state.mmin : ((+h.shares || 0) < state.mmin * 0.5)) return false;
+      }
       if (kw) {
-        var nm = (h.name || '').toLowerCase();
+        var nm = holderName(h).toLowerCase();
         var ad = (h.addr || '').toLowerCase();
         if (nm.indexOf(kw) < 0 && ad.indexOf(kw) < 0) return false;
       }
       return true;
     });
     var sharesSum = 0, maxShares = 0, valSum = 0, hasValue = false;
-    var smartShares = 0, pnlKnownShares = 0;
+    var smartShares = 0, pnlKnownShares = 0, weightedPnlSum = 0;
     rows.forEach(function (h) {
       var sh = +h.shares || 0;
       sharesSum += sh;
@@ -1754,6 +1920,7 @@ details.table-view tr:hover { background: transparent; }
       if (vu != null) { valSum += vu; hasValue = true; }
       if (h.pnl_all != null) {
         pnlKnownShares += sh;
+        weightedPnlSum += h.pnl_all * sh;
         if (h.pnl_all > 0.01) smartShares += sh;
       }
     });
@@ -1767,7 +1934,8 @@ details.table-view tr:hover { background: transparent; }
       coverage: side.shares_total > 0 ? Math.min(1, sharesSum / side.shares_total) : 0,
       smartShares: smartShares,
       pnlKnownShares: pnlKnownShares,
-      smartShareRatio: pnlKnownShares > 0 ? smartShares / pnlKnownShares : null
+      smartShareRatio: pnlKnownShares > 0 ? smartShares / pnlKnownShares : null,
+      weightedPnlAll: pnlKnownShares > 0 ? weightedPnlSum / pnlKnownShares : null
     };
     ['pnl_all', 'pnl_1d', 'pnl_7d'].forEach(function (k) {
       var vals = [];
@@ -1813,6 +1981,7 @@ details.table-view tr:hover { background: transparent; }
     if (state.mnodual) flags.push('排除双边');
     if (state.mpf === 'win') flags.push('仅盈利');
     if (state.mpf === 'loss') flags.push('仅亏损');
+    if (state.mmin > 0) flags.push('持仓≥$' + state.mmin);
     if (state.mfilter) flags.push('搜索:' + state.mfilter);
     var lines = ['【' + title + '】持有者盈亏分析（' + flags.join(' · ') + '）'];
     sides.forEach(function (s, idx) {
@@ -1823,8 +1992,9 @@ details.table-view tr:hover { background: transparent; }
       lines.push(icon + ' ' + (s.name || ('选项' + (idx + 1))) + priceStr + '｜' + st.count + '人｜' + fmtShares(st.shares).text + ' 份' + valStr);
       var pa = st.pnl_all, p1 = st.pnl_1d, p7 = st.pnl_7d;
       var smart = st.smartShareRatio != null ? '｜盈利玩家占份额 ' + pct(st.smartShareRatio) : '';
+      var wavg = st.weightedPnlAll != null ? '｜资金加权均盈亏 ' + signedCompact(st.weightedPnlAll) : '';
       lines.push('  总盈亏: ' + (pa.sum == null ? '—' : signed(pa.sum)) + (pa.n ? '（' + pa.pos + '盈' + pa.neg + '亏，中位 ' + signedCompact(pa.med) + '）' : ''));
-      lines.push('  当天: ' + (p1.sum == null ? '—' : signed(p1.sum)) + '｜近7天: ' + (p7.sum == null ? '—' : signed(p7.sum)) + smart);
+      lines.push('  当天: ' + (p1.sum == null ? '—' : signed(p1.sum)) + '｜近7天: ' + (p7.sum == null ? '—' : signed(p7.sum)) + smart + wavg);
     });
     if (sides.length >= 2) {
       var s0 = sides[0], s1 = sides[1], v0 = views[0].stats, v1 = views[1].stats;
@@ -1848,16 +2018,18 @@ details.table-view tr:hover { background: transparent; }
     return s;
   }
   function exportMarketCsv(d, sides, views) {
-    var rows = [['选项', '排名', '用户名', '钱包地址', '双边持仓', '份额', '持仓现值USD', '均价', '总盈亏USD', '当天盈亏USD', '近7天盈亏USD', '本市场盈亏USD', '持仓核对']];
+    var rows = [['选项', '排名', '用户名', '钱包地址', '双边持仓', '异常标记', '份额', '持仓现值USD', '均价', '总盈亏USD', '当天盈亏USD', '近7天盈亏USD', '本市场盈亏USD', '持仓核对']];
     sides.forEach(function (s, idx) {
       views[idx].rows.forEach(function (h, rIdx) {
         var vu = holderValueUsd(h, s);
+        var fls = Array.isArray(h.flags) && h.flags.length ? h.flags.map(flagLabel).join('/') : '';
         rows.push([
           s.name || ('选项' + (idx + 1)),
           rIdx + 1,
-          h.name || '',
+          holderName(h),
           h.addr,
           h.dual ? '是' : '否',
+          fls,
           h.shares,
           vu == null ? '' : vu.toFixed(2),
           h.avg_buy == null ? '' : h.avg_buy.toFixed(4),
@@ -1936,7 +2108,9 @@ details.table-view tr:hover { background: transparent; }
       state.msubKey = '';
       return;
     }
-    var key = markets.map(function (m) { return m.id; }).join(',');
+    var key = markets.map(function (m) {
+      return m.id + ':' + (m.resolved ? 'r' : (m.yes_price != null ? Math.round(m.yes_price * 100) : ''));
+    }).join(',');
     if (key !== state.msubKey) {
       state.msubKey = key;
       sel.replaceChildren();
@@ -1945,6 +2119,8 @@ details.table-view tr:hover { background: transparent; }
         if (m.outcomes && m.outcomes.length === 2 && lab.indexOf(m.outcomes[0]) < 0) {
           lab += '（' + m.outcomes[0] + ' / ' + m.outcomes[1] + '）';
         }
+        if (m.resolved) lab += ' · 已结';
+        else if (m.yes_price != null) lab += ' · ' + Math.round(m.yes_price * 100) + '¢';
         var o = el('option', null, lab);
         o.value = String(m.id);
         sel.append(o);
@@ -2017,7 +2193,7 @@ details.table-view tr:hover { background: transparent; }
       }
     }
 
-    // 2–8 个子市场：卡片内嵌一键切换标签条
+    // 2–8 个子市场：卡片内嵌一键切换标签条（附带现价 / 已结状态）
     var subs = cat.markets || [];
     if (subs.length >= 2 && subs.length <= 8) {
       var pillBar = el('div', 'm-sub-pills');
@@ -2025,8 +2201,14 @@ details.table-view tr:hover { background: transparent; }
       pillBar.setAttribute('aria-label', '切换子市场');
       subs.forEach(function (sm) {
         var lab = sm.title || sm.question || ('#' + sm.id);
-        var pb = el('button', null, lab);
+        var pb = el('button', sm.resolved ? 'settled' : null);
         pb.type = 'button';
+        pb.append(document.createTextNode(lab));
+        if (sm.resolved) {
+          pb.append(el('span', 'm-sub-p', '已结'));
+        } else if (sm.yes_price != null) {
+          pb.append(el('span', 'm-sub-p', Math.round(sm.yes_price * 100) + '¢'));
+        }
         pb.setAttribute('aria-pressed', m.id && sm.id === m.id ? 'true' : 'false');
         pb.addEventListener('click', function () { selectSubMarket(sm.id); });
         pillBar.append(pb);
@@ -2151,7 +2333,7 @@ details.table-view tr:hover { background: transparent; }
       });
       diffBox.append(diffGrid);
 
-      // 聪明钱信号条：1) 盈利玩家持仓占比 2) 两方持仓规模对比
+      // 聪明钱信号条：1) 盈利玩家持仓占比 + 资金加权均盈亏 2) 两方持仓规模对比
       var sigs = el('div', 'm-signals');
       var sr0 = v0.smartShareRatio, sr1 = v1.smartShareRatio;
       var sig1 = el('div', 'm-sig');
@@ -2182,6 +2364,18 @@ details.table-view tr:hover { background: transparent; }
       var sf1R = el('span'); sf1R.append(document.createTextNode((sr1 == null ? '—' : pct(sr1)) + ' '), el('b', 'b', s1.name));
       sf1.append(sf1L, sf1R);
       sig1.append(sh1, tr1, sf1);
+      if (v0.weightedPnlAll != null || v1.weightedPnlAll != null) {
+        var wn = el('div', 'm-sig-note');
+        wn.title = '按各自持有份额加权的平均历史总盈亏，防止小仓位巨鲸拉偏直觉';
+        wn.append(
+          document.createTextNode('资金加权均盈亏：'),
+          el('b', 'a', s0.name || '选项 1'),
+          document.createTextNode(' ' + (v0.weightedPnlAll == null ? '—' : signedCompact(v0.weightedPnlAll)) + ' vs '),
+          el('b', 'b', s1.name || '选项 2'),
+          document.createTextNode(' ' + (v1.weightedPnlAll == null ? '—' : signedCompact(v1.weightedPnlAll)))
+        );
+        sig1.append(wn);
+      }
       sigs.append(sig1);
 
       var sig2 = el('div', 'm-sig');
@@ -2262,14 +2456,29 @@ details.table-view tr:hover { background: transparent; }
     var tabCount = totalHolders || catHolders || 0;
     $('m-pf-tab-holders').textContent = (tabCount ? fmtInt.format(tabCount) + ' ' : '') + '持有者';
 
+    var dualSeen = {};
+    var dualCount = 0;
+    sides.forEach(function (s) {
+      (s.holders || []).forEach(function (h) {
+        if (h.dual) {
+          var k = (h.addr || '').toLowerCase();
+          if (k && !dualSeen[k]) { dualSeen[k] = 1; dualCount++; }
+        }
+      });
+    });
+    if ($('m-nodual')) {
+      $('m-nodual').textContent = dualCount > 0 ? ('排除双边 (' + dualCount + ')') : '排除双边持仓';
+    }
+
     if (!sides.length) {
       wrap.append(el('p', 'empty', d.state === 'running' ? '正在拉取该市场的成交和持有者…' : '该市场暂时没有持有者数据。'));
       return;
     }
     var mktTitle = (d.market && (d.market.question || d.market.title)) || (d.category && d.category.title) || '';
     var filtered = isMarketFiltered();
+    var dualRows = {};
     sides.forEach(function (side, idx) {
-      if (state.mmob !== 'all' && state.mmob !== String(idx)) return;
+      if (state.mmob !== 'all' && String(idx) !== state.mmob) return;
       var v = views[idx];
       var rows = v.rows;
       var st = v.stats;
@@ -2302,22 +2511,24 @@ details.table-view tr:hover { background: transparent; }
       var tbody = el('tbody');
       rows.forEach(function (h, rIdx) {
         var tr = el('tr');
+        var addrKey = (h.addr || '').toLowerCase();
+        var dispName = holderName(h);
         var rankTd = el('td', 'm-rank' + (rIdx < 3 ? ' top' : ''), String(rIdx + 1));
         var whoTd = el('td', 'm-who');
         var btn = el('button', 'm-user');
         btn.type = 'button';
-        btn.title = (h.name ? h.name + ' · ' : '') + h.addr;
+        btn.title = (dispName ? dispName + ' · ' : '') + h.addr;
         var ava = el('span', 'm-ava');
         ava.style.background = avatarGradient(h.addr);
         ava.setAttribute('aria-hidden', 'true');
         var uinfo = el('span', 'm-uinfo');
         var urow = el('span', 'm-uname-row');
-        var uname = el('span', 'm-uname', h.name || shortAddr(h.addr));
-        if (!h.name) watchName(h.addr, uname, 'text');
+        var uname = el('span', 'm-uname', dispName || shortAddr(h.addr));
+        if (!dispName) watchName(h.addr, uname, 'text');
         urow.append(uname);
         if (h.dual) {
           var db = el('span', 'm-dual', '双边');
-          db.title = '同时持有另一边 ' + fmt2.format(h.other_shares || 0) + ' 份';
+          db.title = '同时持有另一边 ' + fmt2.format(h.other_shares || 0) + ' 份（悬停可联动高亮对侧）';
           urow.append(db);
         }
         if (isSmartHolder(h)) {
@@ -2325,9 +2536,16 @@ details.table-view tr:hover { background: transparent; }
           sb.title = '历史总盈亏 ' + signed(h.pnl_all) + '，近 7 天 ' + signed(h.pnl_7d);
           urow.append(sb);
         }
+        if (Array.isArray(h.flags) && h.flags.length) {
+          h.flags.forEach(function (fl) {
+            var fb = el('span', 'm-flag', flagLabel(fl));
+            fb.title = flagTitle(fl);
+            urow.append(fb);
+          });
+        }
         uinfo.append(urow);
         btn.append(ava, uinfo);
-        btn.setAttribute('aria-label', (h.name || h.addr) + '，查看持仓与交易详情');
+        btn.setAttribute('aria-label', (dispName || h.addr) + '，查看持仓与交易详情');
         whoTd.append(btn);
 
         var cAll = fmtPnlCell(h.pnl_all, h.pnl_ready);
@@ -2373,6 +2591,15 @@ details.table-view tr:hover { background: transparent; }
 
         var ctx = { holder: h, side: side, sideIdx: idx, marketTitle: mktTitle };
         tr.append(rankTd, whoTd, tdAll, td1d, td7d, mobPnl, shTd);
+        if (h.dual && addrKey) {
+          (dualRows[addrKey] = dualRows[addrKey] || []).push(tr);
+          tr.addEventListener('mouseenter', function () {
+            (dualRows[addrKey] || []).forEach(function (r) { r.classList.add('m-row-linked'); });
+          });
+          tr.addEventListener('mouseleave', function () {
+            (dualRows[addrKey] || []).forEach(function (r) { r.classList.remove('m-row-linked'); });
+          });
+        }
         tr.addEventListener('click', function () { openInspect(h.addr, btn, ctx); });
         btn.addEventListener('click', function (e) { e.stopPropagation(); openInspect(h.addr, btn, ctx); });
         tbody.append(tr);
@@ -2405,21 +2632,30 @@ details.table-view tr:hover { background: transparent; }
     renderMarketNotice(d);
     syncMarketButtons();
     renderMarketHist();
+    loadHotMarkets();
     if (!state.mq) {
       $('m-empty-box').hidden = false;
+      $('m-skel').hidden = true;
       $('m-result').hidden = true;
       $('m-refresh').hidden = true;
       $('m-sub').hidden = true;
-      loadHotMarkets();
       return;
     }
     $('m-empty-box').hidden = true;
     $('m-refresh').hidden = false;
-    if (!d || d.state === 'error') {
+    if (!d) {
+      $('m-skel').hidden = !state.mloading;
       $('m-result').hidden = true;
       $('m-sub').hidden = true;
       return;
     }
+    if (d.state === 'error') {
+      $('m-skel').hidden = true;
+      $('m-result').hidden = true;
+      $('m-sub').hidden = true;
+      return;
+    }
+    $('m-skel').hidden = true;
     $('m-result').hidden = false;
     $('m-tz-name').textContent = tzLabel(d.tz);
     renderMarketSubSelect(d);
@@ -2434,17 +2670,21 @@ details.table-view tr:hover { background: transparent; }
     clearTimeout(state.mtimer);
     var seq = ++state.mseq;
     if (!state.mq) {
+      state.mloading = false;
       state.mdata = null;
       state.merror = '';
       renderMarket(null);
       return;
     }
-    renderMarketStatus(state.mdata);
+    state.mloading = true;
+    if (!state.mdata) renderMarket(null);
+    else renderMarketStatus(state.mdata);
     var query = { q: state.mq, top: state.mtop };
     if (state.mmid) query.market_id = state.mmid;
     if (refresh) query.refresh = '1';
     api('/api/market_holders', query).then(function (d) {
       if (seq !== state.mseq || state.view !== 'market') return;
+      state.mloading = false;
       state.mdata = d;
       state.merror = '';
       if (d.market && d.market.id) {
@@ -2460,6 +2700,7 @@ details.table-view tr:hover { background: transparent; }
       }
     }).catch(function (e) {
       if (seq !== state.mseq || state.view !== 'market') return;
+      state.mloading = false;
       state.merror = e.message;
       renderMarket(state.mdata);
     });
@@ -2484,10 +2725,23 @@ details.table-view tr:hover { background: transparent; }
       state.mfilter = '';
     }
     state.mhistOpen = false;
+    state.mhotOpen = false;
     state.merror = '';
-    syncUrl();
+    syncUrl(changed);
     loadMarket(false);
   });
+  var mInputFocused = false;
+  $('m-input').addEventListener('focus', function () {
+    if (this.value) {
+      this.select();
+      mInputFocused = true;
+    }
+  });
+  $('m-input').addEventListener('mouseup', function (e) {
+    if (mInputFocused) { mInputFocused = false; e.preventDefault(); }
+  });
+  $('m-input').addEventListener('blur', function () { mInputFocused = false; });
+  $('m-input').addEventListener('keydown', function () { mInputFocused = false; });
   $('m-input').addEventListener('input', function () {
     this.setCustomValidity('');
     if ($('m-clear')) $('m-clear').hidden = !this.value;
@@ -2502,9 +2756,21 @@ details.table-view tr:hover { background: transparent; }
     state.merror = '';
     loadMarket(true);
   });
+  $('m-hot-toggle').addEventListener('click', function () {
+    state.mhotOpen = !state.mhotOpen;
+    if (state.mhotOpen) state.mhistOpen = false;
+    renderHotMarkets();
+    renderMarketHist();
+  });
   $('m-hist-toggle').addEventListener('click', function () {
     state.mhistOpen = !state.mhistOpen;
+    if (state.mhistOpen) state.mhotOpen = false;
     renderMarketHist();
+    renderHotMarkets();
+  });
+  $('m-ctrl-toggle').addEventListener('click', function () {
+    state.mctrlOpen = !state.mctrlOpen;
+    syncMarketButtons();
   });
   function clearAllHist() {
     writeMarketHist([]);
@@ -2544,6 +2810,16 @@ details.table-view tr:hover { background: transparent; }
       if (state.mdata) renderMarket(state.mdata);
     });
   });
+  Array.prototype.forEach.call(document.querySelectorAll('#m-min-usd button'), function (b) {
+    b.addEventListener('click', function () {
+      var mn = +b.getAttribute('data-min');
+      if (mn === state.mmin) return;
+      state.mmin = mn;
+      syncMarketButtons();
+      syncUrl();
+      if (state.mdata) renderMarket(state.mdata);
+    });
+  });
   $('m-nodual').addEventListener('click', function () {
     state.mnodual = !state.mnodual;
     syncMarketButtons();
@@ -2553,6 +2829,7 @@ details.table-view tr:hover { background: transparent; }
   $('m-search').addEventListener('input', function () {
     state.mfilter = this.value;
     if ($('m-search-clear')) $('m-search-clear').hidden = !this.value;
+    syncMarketButtons();
     if (state.mdata) renderMarket(state.mdata);
   });
   $('m-search-clear').addEventListener('click', function () {
@@ -2560,6 +2837,7 @@ details.table-view tr:hover { background: transparent; }
     $('m-search').value = '';
     $('m-search-clear').hidden = true;
     $('m-search').focus();
+    syncMarketButtons();
     if (state.mdata) renderMarket(state.mdata);
   });
   document.addEventListener('keydown', function (e) {
@@ -2587,7 +2865,7 @@ details.table-view tr:hover { background: transparent; }
     b.addEventListener('click', function () {
       var v = b.getAttribute('data-view');
       if (v === state.view) return;
-      setView(v); syncUrl(); load();
+      setView(v); syncUrl(true); load();
     });
   });
   Array.prototype.forEach.call(document.querySelectorAll('#periods button'), function (b) {
@@ -2787,10 +3065,18 @@ details.table-view tr:hover { background: transparent; }
     var s = ctx.side || {};
     var box = el('div', 'd-ctx');
     var head = el('div', 'd-ctx-head');
-    head.append(
-      el('span', 'd-ctx-side s' + ((ctx.sideIdx || 0) % 2), '本市场：' + (s.name || '持有者')),
-      el('span', null, h.verified ? '实时持仓' : '成交推算')
-    );
+    var left = el('span', 'd-ctx-side s' + ((ctx.sideIdx || 0) % 2), '本市场：' + (s.name || '持有者'));
+    var right = el('span');
+    if (Array.isArray(h.flags) && h.flags.length) {
+      h.flags.forEach(function (fl) {
+        var fb = el('span', 'm-flag', flagLabel(fl));
+        fb.title = flagTitle(fl);
+        fb.style.marginRight = '6px';
+        right.append(fb);
+      });
+    }
+    right.append(document.createTextNode(h.verified ? '实时持仓' : '成交推算'));
+    head.append(left, right);
     box.append(head);
     var grid = el('div', 'd-ctx-grid');
     [
@@ -2834,7 +3120,7 @@ details.table-view tr:hover { background: transparent; }
     state.opener = opener;
     state.trader = null;
     state.inspectCtx = ctx || null;
-    var initName = (ctx && ctx.holder && ctx.holder.name) || '';
+    var initName = (ctx && ctx.holder && holderName(ctx.holder)) || nameCache[(addr || '').toLowerCase()] || '';
     $('d-title').textContent = initName || shortAddr(addr);
     if (initName) $('d-title').setAttribute('data-name-for', addr.toLowerCase());
     else watchName(addr, $('d-title'), 'title');
@@ -2862,8 +3148,9 @@ details.table-view tr:hover { background: transparent; }
   function renderInspect(r) {
     var body = $('d-body');
     body.replaceChildren();
-    var ctxName = (state.inspectCtx && state.inspectCtx.holder && state.inspectCtx.holder.name) || '';
+    var ctxName = (state.inspectCtx && state.inspectCtx.holder && holderName(state.inspectCtx.holder)) || nameCache[(r.addr || '').toLowerCase()] || '';
     var dispName = r.name || ctxName;
+    if (dispName && r.addr) nameCache[r.addr.toLowerCase()] = dispName;
     $('d-title').textContent = dispName || shortAddr(r.addr);
     if (dispName) $('d-title').setAttribute('data-name-for', r.addr.toLowerCase());
     else watchName(r.addr, $('d-title'), 'title');

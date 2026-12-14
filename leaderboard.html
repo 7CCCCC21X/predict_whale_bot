@@ -1820,9 +1820,20 @@ details.table-view tr:hover { background: transparent; }
           item.append(dot, document.createTextNode(it[1]));
           legend.append(item);
         });
+        if (d.phase_since && d.phase_since > d.day_start + 120 && d.phase_since < d.day_start + 86400) {
+          var pt = timeFmt(d.tz, { hour: '2-digit', minute: '2-digit' }).format(new Date(d.phase_since * 1000));
+          var note = el('span', 'muted', '· ' + pt + ' 起拆分');
+          note.title = '该版本在 ' + pt + ' 上线，上线前的成交暂归入常规；次日起全天完整拆分';
+          legend.append(note);
+        }
         legend.hidden = false;
       } else {
-        legend.hidden = true;
+        var legacyDay = d.archived || d.day !== d.today || (d.phase_since != null && d.phase_since < 0);
+        var msg = legacyDay
+          ? '历史快照未记录盘前/盘中（切「今天」看实时拆分）'
+          : '盘前/盘中等待新成交入账后自动拆分';
+        legend.append(el('span', 'muted', msg));
+        legend.hidden = false;
       }
     }
     groups.forEach(function (g) {

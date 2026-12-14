@@ -193,6 +193,21 @@ def series_window_end(market: Dict[str, Any]) -> Optional[float]:
     return window[1] if window else None
 
 
+def _cat_start_ts(cat_data: Any) -> Optional[float]:
+    """从分类详情里取开赛 / 开盘时刻：优先 startsAt，其次金融盘口的 tradingSession.opensAt。"""
+    if not isinstance(cat_data, dict):
+        return None
+    ts = epoch_of(cat_data.get("startsAt"))
+    if ts is not None and ts > 0:
+        return ts
+    sess = cat_data.get("tradingSession")
+    if isinstance(sess, dict):
+        ts = epoch_of(sess.get("opensAt"))
+        if ts is not None and ts > 0:
+            return ts
+    return None
+
+
 def market_live_from(
     market: Dict[str, Any],
     *,
@@ -205,7 +220,7 @@ def market_live_from(
     优先级：
     1. 涨跌系列（CRYPTO_UP_DOWN / UP_DOWN）：series_window 推出的窗口开盘时刻；
     2. 市场对象自带的 speedBump.liveFrom（Predict 官方切入滚球/盘中延迟的精确时刻）；
-    3. 体育 / 电竞分类的 startsAt（排除开盘即上架、无盘前概念的长期盘口）。"""
+    3. 体育 / 电竞 / 金融分类的 startsAt 或 tradingSession.opensAt（排除开盘即上架、无盘前概念的长期盘口）。"""
     window = series_window(market)
     if window:
         return window[0]
@@ -216,16 +231,16 @@ def market_live_from(
             return lf
     if cat_starts_at is not None and cat_starts_at > 0:
         variant = str(market.get("marketVariant") or "")
-        is_match_cat = group in ("sports", "esports") or variant.startswith(("SPORTS", "ESPORTS"))
+        is_timed_cat = group in ("sports", "esports", "finance") or variant.startswith(("SPORTS", "ESPORTS"))
         c_ts = created if created > 0 else (epoch_of(market.get("createdAt")) or 0.0)
-        if is_match_cat and (c_ts <= 0.0 or cat_starts_at > c_ts + 300.0):
+        if is_timed_cat and (c_ts <= 0.0 or cat_starts_at > c_ts + 300.0):
             return cat_starts_at
     return None
 
 
 def market_live_kind(market: Dict[str, Any], *, group: str = "") -> str:
     """盘前/盘中分界时刻的展示标签类型：'window'（开盘）、'match'（开赛）或 'live'（盘中起点）。"""
-    if series_window(market):
+    if series_window(market) or group == "finance":
         return "window"
     variant = str(market.get("marketVariant") or "")
     if group in ("sports", "esports") or variant.startswith(("SPORTS", "ESPORTS")):
@@ -1619,6 +1634,7 @@ class Board:
         self.live_from = 0.0              # 这次进程从什么时候开始实时入账
         self.prev_live_from = 0.0         # 上次进程的（续跑时用来避开和上次实时入账重叠的回补片）
         self.coverage_from = 0.0          # 从这个时刻起成交是连续记全的
+        self.phase_since = 0.0            # 从这个时刻起开始拆分盘前 / 盘中（0 = 全天均有）
         self.backfill_slices: List[Tuple[int, int]] = []
         self.backfill_total = 0
         self.backfill_running = False
@@ -2238,7 +2254,7 @@ class Board:
                 try:
                     cat_data = (resp.json() or {}).get("data") or {}
                     tags = cat_data.get("tags")
-                    starts_at = epoch_of(cat_data.get("startsAt"))
+                    starts_at = _cat_start_ts(cat_data)
                 except (ValueError, AttributeError):
                     tags = None
                     starts_at = None
@@ -2359,9 +2375,9 @@ class Board:
                 if ts is None or not isinstance(market, dict) or fills is None:
                     self.stats["bad_rows"] += 1
                     continue
-                # 市场对象有 3KB 多，只留记账要用的几个字段
+                # 市场对象有 3KB 多，只留记账要用的几个字段（含 speedBump 以保留官方开赛/滚球时刻）
                 slim = {k: market.get(k) for k in (
-                    "id", "question", "title", "categorySlug", "marketVariant", "seriesSlug", "createdAt")}
+                    "id", "question", "title", "categorySlug", "marketVariant", "seriesSlug", "createdAt", "speedBump")}
                 out.append((ts, {"settlementId": ev.get("settlementId"), "transactionHash": ev.get("transactionHash"),
                                  "taker": {"hash": (ev.get("taker") or {}).get("hash")}, "market": slim}, fills))
             after = body.get("cursor")
@@ -2668,7 +2684,7 @@ class Board:
             if chunk:
                 lines.append(_dumps({"rows": chunk}))
         head = {"v": 2, "day": day, "tz": self.clock.tz_name, "saved_at": time.time(),
-                "coverage_from": self.coverage_from, "subs": list(self.sub_keys)}
+                "coverage_from": self.coverage_from, "phase_since": self.phase_since, "subs": list(self.sub_keys)}
         return [_dumps(head), *lines]
 
     @staticmethod
@@ -2770,7 +2786,8 @@ class Board:
         不整表复制（几十万个临时对象会招来一次卡住事件循环的完整垃圾回收）。"""
         meta: Dict[str, Any] = {
             "t": "meta", "v": 2, "saved_at": time.time(), "tz": self.clock.tz_name,
-            "coverage_from": self.coverage_from, "watermark": self.watermark, "live_from": self.live_from,
+            "coverage_from": self.coverage_from, "phase_since": self.phase_since,
+            "watermark": self.watermark, "live_from": self.live_from,
             "edge": [k for k, ts in self.recent.items() if ts >= self.watermark - EDGE_KEEP_SEC],
             "backfill": [list(sl) for sl in self.backfill_slices],
             "snapshots_done": sorted(self.snapshots_done),
@@ -2923,6 +2940,10 @@ class Board:
         self.snapshots_done = {str(d) for d in meta.get("snapshots_done") or []}
         self.coverage_from = float(meta.get("coverage_from") or 0.0)
         self.watermark = float(meta.get("watermark") or 0.0)
+        self.phase_since = (
+            float(meta["phase_since"]) if "phase_since" in meta and meta["phase_since"] is not None
+            else (self.watermark or 0.0)
+        )
         self.prev_live_from = float(meta.get("live_from") or 0.0)
         # 上次的回补没做完：没补的那几片接着补（已补的片不重拉，片是收齐了才入账的）
         self.backfill_slices = [(int(a), int(b)) for a, b in meta.get("backfill") or []]
@@ -3009,19 +3030,19 @@ class Board:
     async def _day_data(self, day: str) -> "DayData":
         """某天的明细 + 官方盈亏。内存里没有就到线程里读那天的快照文件。"""
         if day in self.days:
-            return DayData(self.days[day], self.off_day.get(day, {}), self.names, self.coverage_from, False)
+            return DayData(self.days[day], self.off_day.get(day, {}), self.names, self.coverage_from, False, self.phase_since)
         hit = self._snapshot_cache.get(day)
         if hit is not None:
             self._snapshot_cache.move_to_end(day)
             return hit
         path = self._day_path(day)
         if not (self.persist_ok and os.path.exists(path)):
-            return DayData(None, {}, self.names, 0.0, False)
+            return DayData(None, {}, self.names, 0.0, False, 0.0)
         try:
             data = await asyncio.to_thread(self._read_day_file, path)
         except Exception as exc:
             self._warn("snapread", "[board] 读 %s 的快照失败：%s", day, type(exc).__name__)
-            return DayData(None, {}, self.names, 0.0, False)
+            return DayData(None, {}, self.names, 0.0, False, 0.0)
         self._snapshot_cache[day] = data
         while len(self._snapshot_cache) > 3:
             self._snapshot_cache.popitem(last=False)
@@ -3067,7 +3088,8 @@ class Board:
                                               lambda x: _load_early(x, sub_map), lambda x: _load_wash(x, sub_map)))
         if head is None:
             raise ValueError("空文件")
-        return DayData(stats, off, names, float(head.get("coverage_from") or 0.0), True)
+        phase_since = float(head["phase_since"]) if ("phase_since" in head and head["phase_since"] is not None) else -1.0
+        return DayData(stats, off, names, float(head.get("coverage_from") or 0.0), True, phase_since)
 
     def _sub_label(self, sub_id: int) -> Tuple[str, str]:
         key = self.sub_keys[sub_id] if 0 <= sub_id < len(self.sub_keys) else "other|"
@@ -3325,6 +3347,7 @@ class Board:
             "day": day, "today": self.today(), "tz": self.clock.tz_name, "group": group, "sort": sort,
             "generated_at": now, "available": data.stats is not None, "archived": data.archived,
             "day_start": self.clock.midnight(day), "coverage_from": data.coverage_from,
+            "phase_since": data.phase_since,
             "wallets": len(items), "volume": round(total_vol, 2),
             "pre_vol": round(total_pre, 2), "live_vol": round(total_live, 2),
             "settled": settled, "official": official,
@@ -3937,7 +3960,7 @@ class Board:
         status_u = str(mkt.get("status") or "").upper()
         resolved = status_u == "RESOLVED" or any(o["status"] in ("WON", "LOST") for o in outcomes)
         m_group, _, _ = classify_market(mkt, (cat or {}).get("tags"))
-        cat_starts_at = epoch_of((cat or {}).get("startsAt"))
+        cat_starts_at = _cat_start_ts(cat)
         live_from = market_live_from(mkt, group=m_group, cat_starts_at=cat_starts_at)
         live_kind = market_live_kind(mkt, group=m_group)
         cat_info = {
@@ -4807,6 +4830,7 @@ class DayData(NamedTuple):
     names: Dict[str, str]
     coverage_from: float
     archived: bool
+    phase_since: float = 0.0
 
 
 def _dumps(obj: Any) -> str:

@@ -35,6 +35,9 @@
   --side-b: #eb5747;
   --side-b-bg: rgba(235, 87, 71, 0.10);
   --side-b-wash: rgba(235, 87, 71, 0.04);
+  --vol-pre: #7c6df0;
+  --vol-live: #2577f5;
+  --vol-other: #9aa3b2;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
@@ -64,6 +67,9 @@
     --side-b: #ff7769;
     --side-b-bg: rgba(255, 119, 105, 0.14);
     --side-b-wash: rgba(255, 119, 105, 0.06);
+    --vol-pre: #9a8eff;
+    --vol-live: #4c96ff;
+    --vol-other: #5d677c;
   }
 }
 :root[data-theme="dark"] {
@@ -93,6 +99,9 @@
   --side-b: #ff7769;
   --side-b-bg: rgba(255, 119, 105, 0.14);
   --side-b-wash: rgba(255, 119, 105, 0.06);
+  --vol-pre: #9a8eff;
+  --vol-live: #4c96ff;
+  --vol-other: #5d677c;
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
@@ -161,25 +170,58 @@ a:hover { text-decoration: underline; }
 .hint { margin: 2px 0 0; font-size: 12px; color: var(--ink-2); }
 .muted { color: var(--ink-2); }
 
-/* 类型分布：排好序的单色条，点一行就按这个类型筛。手机上排在榜单后面，宽屏上是榜单上方的一条 */
+/* 类型分布：排好序的分布条（支持盘前 / 盘中 / 常规堆叠），点一行就按这个类型筛。手机上排在榜单后面，宽屏上是榜单上方的一条 */
 .layout { display: flex; flex-direction: column; }
 .layout > * { min-width: 0; }
-.types-head { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 10px; padding: 12px 14px 0; }
+.types-head { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 10px; row-gap: 4px; padding: 12px 14px 0; }
 .types-head h2 { margin: 0; font-size: 15px; font-weight: 650; }
 .types-head .hint { margin: 0; }
+.types-legend {
+  display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 12px;
+  margin-left: auto; font-size: 12px; color: var(--ink-2);
+}
+.tl-item { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.tl-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+.tl-dot.pre { background: var(--vol-pre); }
+.tl-dot.live { background: var(--vol-live); }
+.tl-dot.other { background: var(--vol-other); }
 .bars { list-style: none; margin: 0; padding: 6px 8px 10px; }
 .bar-row {
-  display: grid; grid-template-columns: 4.5em minmax(0, 1fr) auto; grid-template-areas: "name track fig" "name track sub";
-  align-items: center; column-gap: 10px; width: 100%; border: 0; background: transparent; padding: 6px; border-radius: 8px;
-  cursor: pointer; text-align: left;
+  display: grid; grid-template-columns: 4.2em minmax(0, 1fr) auto;
+  grid-template-areas: "name track fig" "name track sub" "phase phase phase";
+  align-items: center; align-content: start; column-gap: 10px; width: 100%; border: 0; background: transparent;
+  padding: 7px 6px; border-radius: 8px; cursor: pointer; text-align: left;
 }
 .bar-row:hover { background: var(--hover); }
 .bar-row.on { background: var(--accent-wash); }
 .bar-name { grid-area: name; font-weight: 600; }
 .bar-track { grid-area: track; height: 8px; background: var(--grid); border-radius: 0 4px 4px 0; overflow: hidden; }
 .bar-fill { display: block; height: 100%; background: var(--accent); border-radius: 0 4px 4px 0; }
-.bar-fig { grid-area: fig; font-variant-numeric: tabular-nums; font-size: 13px; text-align: right; }
-.bar-sub { grid-area: sub; font-size: 12px; color: var(--ink-2); text-align: right; }
+.bar-fill-stack { display: flex; height: 100%; overflow: hidden; border-radius: 0 4px 4px 0; }
+.bar-seg { display: block; height: 100%; min-width: 1.5px; }
+.bar-seg.pre { background: var(--vol-pre); }
+.bar-seg.live { background: var(--vol-live); }
+.bar-seg.other { background: var(--vol-other); }
+.bar-fig { grid-area: fig; font-variant-numeric: tabular-nums; font-size: 13px; text-align: right; white-space: nowrap; }
+.bar-sub { grid-area: sub; font-size: 12px; color: var(--ink-2); text-align: right; white-space: nowrap; }
+.bar-phase {
+  grid-area: phase; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 7px;
+  margin-top: 4px; font-size: 11px; color: var(--ink-2); font-variant-numeric: tabular-nums; line-height: 1.35;
+}
+.bp-item { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
+.bp-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; }
+.bp-dot.pre { background: var(--vol-pre); }
+.bp-dot.live { background: var(--vol-live); }
+.bp-dot.other { background: var(--vol-other); }
+.bp-val { color: var(--ink); font-weight: 550; }
+.kpi-phase { display: flex; flex-wrap: wrap; gap: 1px 8px; font-variant-numeric: tabular-nums; }
+.kpi-phase span { white-space: nowrap; }
+@media (max-width: 559px) {
+  .kpis .tile { padding: 9px 10px; }
+  .kpis .tile-value { font-size: 18px; }
+  .kpis .tile-sub { font-size: 11px; line-height: 1.3; }
+  .kpi-phase { gap: 1px 6px; }
+}
 
 /* 榜单：手机上一行一张卡片，宽屏是表格 */
 table { width: 100%; border-collapse: collapse; }
@@ -307,7 +349,8 @@ details.table-view tr:hover { background: transparent; }
 .t-name { font-weight: 600; overflow-wrap: anywhere; }
 .t-meta { font-size: 12px; color: var(--ink-2); }
 .t-bar { grid-column: 1 / -1; height: 6px; background: var(--grid); border-radius: 0 3px 3px 0; margin-top: 4px; overflow: hidden; }
-.t-bar span { display: block; height: 100%; background: var(--accent); border-radius: 0 3px 3px 0; }
+.t-bar > span { display: block; height: 100%; background: var(--accent); border-radius: 0 3px 3px 0; }
+.t-bar > .bar-fill-stack { border-radius: 0 3px 3px 0; background: transparent; }
 .t-fig { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .t-fig .t-meta { display: block; }
 
@@ -441,6 +484,14 @@ details.table-view tr:hover { background: transparent; }
 .m-odds-track { display: flex; height: 6px; border-radius: 3px; overflow: hidden; background: var(--grid); gap: 2px; }
 .m-odds-fill-a { background: var(--side-a); height: 100%; border-radius: 3px 0 0 3px; transition: width 0.25s ease; }
 .m-odds-fill-b { background: var(--side-b); height: 100%; border-radius: 0 3px 3px 0; transition: width 0.25s ease; }
+.m-phase-wrap { margin-top: 10px; padding-top: 9px; border-top: 1px dashed var(--grid); }
+.m-phase-labels { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 10px; font-size: 12px; margin-bottom: 5px; font-variant-numeric: tabular-nums; }
+.m-phase-pre { color: var(--vol-pre); font-weight: 600; }
+.m-phase-mid { color: var(--ink-2); font-size: 11.5px; }
+.m-phase-live { color: var(--vol-live); font-weight: 600; text-align: right; }
+.m-phase-track { display: flex; height: 6px; border-radius: 3px; overflow: hidden; background: var(--grid); gap: 1px; }
+.m-phase-fill-pre { background: var(--vol-pre); height: 100%; transition: width 0.25s ease; }
+.m-phase-fill-live { background: var(--vol-live); height: 100%; transition: width 0.25s ease; }
 .m-sub-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 11px; padding-top: 10px; border-top: 1px solid var(--grid); }
 .m-sub-pills button {
   height: 28px; padding: 0 12px; border-radius: 14px; border: 1px solid var(--border); background: var(--page);
@@ -930,6 +981,7 @@ details.table-view tr:hover { background: transparent; }
           <div class="types-head">
             <h2 id="types-h">成交额按市场类型</h2>
             <p class="hint">点一类只看这一类</p>
+            <div class="types-legend" id="types-legend" hidden></div>
           </div>
           <ul class="bars" id="types"></ul>
         </section>
@@ -942,8 +994,8 @@ details.table-view tr:hover { background: transparent; }
         <dd>Predict 官方给每个钱包算的累计盈亏（predict.fun 个人主页上那条曲线），取当天 0 点到现在的变化，日子按<span id="tz-name">北京时间</span>切。带 ≈ 的是还没取到官方数、按成交和结算估算的，排在前面的钱包几分钟内会换成官方数。</dd>
         <dt>胜率</dt>
         <dd>当天结算的市场里，赚钱的市场数 ÷（赚钱 + 亏钱的市场数）。同一个市场里不管买卖几次、买的哪一边，合起来算一个结果；持平的不算。胜率榜只列当天结算过至少 10 个市场、成交额不少于 $1,000 的钱包。</dd>
-        <dt>市场类型</dt>
-        <dd>按这个钱包当天在各类市场的成交额排，显示占比最大的几类。涨跌盘按品种和周期分（如 BTC 5分钟），体育按联赛分。按类型筛选时，盈亏是估算值：官方只给总盈亏，不分类型。</dd>
+        <dt>市场类型与盘前 / 盘中成交额</dt>
+        <dd>按这个钱包当天在各类市场的成交额排，显示占比最大的几类。涨跌盘按品种和周期分（如 BTC 5分钟），体育按联赛分。对有明确开赛或开盘时刻的市场，自动按撮合成交时间拆分为「盘前」与「盘中」：体育 / 电竞取官方开赛或切入滚球时刻（<code>speedBump.liveFrom</code> / 赛事 <code>startsAt</code>），加密 / 金融涨跌系列盘取该档窗口开盘时刻；无固定开赛/开盘时间的长期事件盘（如政治、年度目标价）归为「常规」。按类型筛选时，盈亏是估算值：官方只给总盈亏，不分类型。</dd>
         <dt>估算值为什么会偏</dt>
         <dd>做市商常把 1 USDT 拆成一对 Yes / No 份额再分别卖掉，拆分不经过撮合，看板看不到；看板开始记账之前买的仓位也看不到成本。所以排名以官方数为准，估算值只在官方数到之前顶一下。</dd>
       </dl>
@@ -1106,6 +1158,8 @@ details.table-view tr:hover { background: transparent; }
         <dd>均来自 Predict 官方的钱包累计盈亏曲线（predict.fun 个人主页同源）：总盈亏取最新累计值；当天盈亏取<span id="m-tz-name">北京时间</span>当天 0 点到现在的变动；1–24 小时取小时曲线滚动变动，2–30 天取 30 天日线滚动变动（零额外请求秒出），超过 30 天按需补拉全历史曲线。支持最多同时展示 6 项并自动记住配置，显示 — 表示该地址在 Predict 上无公开盈亏账户。</dd>
         <dt>聪明钱占比、资金加权与异常标签</dt>
         <dd>合计为当前筛选条件下已查到盈亏持有者之和，并同步提供「盈利玩家持仓占比」与「资金加权均盈亏」（按各自份额加权，防止小仓位巨鲸拉偏直觉），也可通过「≥$100 / ≥$500 / ≥$2K」过滤小额噪音。同时持有两边的标「双边」（悬停可联动高亮对侧同地址），历史总盈亏 ≥ $10,000 且近 7 天盈利的标「聪明钱」，近 3 天命中看板异常规则的标「提前下注 / 对倒」。</dd>
+        <dt>盘前 / 盘中成交分布</dt>
+        <dd>对有明确开赛或开盘时刻的市场（体育、电竞、加密 / 金融涨跌盘），自动按每笔撮合时间相对官方开赛/开盘时刻拆分盘前与盘中成交额及笔数；若市场总成交超过 12,000 笔，则基于最近的 12,000 笔成交统计。</dd>
       </dl>
     </footer>
   </main>
@@ -1664,19 +1718,113 @@ details.table-view tr:hover { background: transparent; }
     if (sub) t.append(el('div', 'tile-sub', sub));
     return t;
   }
+  function phaseShareText(part, total) {
+    if (!total || part <= 0) return '0%';
+    if (part / total < 0.005) return '<1%';
+    return pct(part / total);
+  }
+  function splitTwoPcts(a, b) {
+    var s = a + b;
+    if (s <= 0) return ['0%', '0%'];
+    if (a <= 0) return ['0%', '100%'];
+    if (b <= 0) return ['100%', '0%'];
+    var ra = a / s, rb = b / s;
+    if (ra < 0.005) return ['<1%', '>99%'];
+    if (rb < 0.005) return ['>99%', '<1%'];
+    var pa = Math.round(ra * 100);
+    return [pa + '%', (100 - pa) + '%'];
+  }
+  function buildStackedFill(outerWidthPct, vol, pre, live) {
+    var stack = el('span', 'bar-fill-stack');
+    stack.style.width = outerWidthPct + '%';
+    if (vol > 0) {
+      var other = Math.max(0, vol - pre - live);
+      if (pre > 0) {
+        var sPre = el('span', 'bar-seg pre');
+        sPre.style.width = (pre / vol * 100).toFixed(2) + '%';
+        stack.append(sPre);
+      }
+      if (live > 0) {
+        var sLive = el('span', 'bar-seg live');
+        sLive.style.width = (live / vol * 100).toFixed(2) + '%';
+        stack.append(sLive);
+      }
+      if (other > 0.01) {
+        var sOth = el('span', 'bar-seg other');
+        sOth.style.width = (other / vol * 100).toFixed(2) + '%';
+        stack.append(sOth);
+      }
+    }
+    return stack;
+  }
   function renderKpis(d) {
+    var pre = d.pre_vol || 0, live = d.live_vol || 0;
+    var volTile;
+    if (pre + live > 0 && d.volume > 0) {
+      var other = Math.max(0, d.volume - pre - live);
+      volTile = tile('成交额', compactUsd(d.volume), null);
+      var sub = el('div', 'tile-sub kpi-phase');
+      sub.append(
+        el('span', null, '盘前 ' + compactUsd(pre) + ' ' + phaseShareText(pre, d.volume)),
+        el('span', null, '盘中 ' + compactUsd(live) + ' ' + phaseShareText(live, d.volume))
+      );
+      volTile.append(sub);
+      volTile.title = '总成交 ' + usd(d.volume) + '｜盘前 ' + usd(pre) + ' · 盘中 ' + usd(live) + (other >= 1 ? ' · 常规 ' + usd(other) : '');
+    } else {
+      volTile = tile('成交额', compactUsd(d.volume), '全部类型合计');
+    }
     $('kpis').replaceChildren(
       tile('活跃钱包', fmtInt.format(d.wallets), '当天有成交'),
-      tile('成交额', compactUsd(d.volume), '全部类型合计'),
+      volTile,
       tile('已结算仓位', fmtInt.format(d.settled), '钱包×市场')
     );
   }
+  function phaseItemEl(cls, label, valText, pctText) {
+    var sp = el('span', 'bp-item');
+    var dot = el('span', 'bp-dot ' + cls);
+    dot.setAttribute('aria-hidden', 'true');
+    sp.append(dot, document.createTextNode(label));
+    if (valText) sp.append(document.createTextNode(' '), el('span', 'bp-val', valText));
+    if (pctText) sp.append(document.createTextNode(' ' + pctText));
+    return sp;
+  }
   function renderTypes(d) {
     var box = $('types');
+    var legend = $('types-legend');
     box.replaceChildren();
     var groups = (d.groups || []).slice().sort(function (a, b) { return b.vol - a.vol; });
     var total = groups.reduce(function (s, g) { return s + g.vol; }, 0);
-    if (!groups.length) { box.append(el('li', 'muted', '还没有成交')); return; }
+    if (!groups.length) {
+      if (legend) { legend.replaceChildren(); legend.hidden = true; }
+      box.append(el('li', 'muted', '还没有成交'));
+      return;
+    }
+    var hasPhase = groups.some(function (g) { return (g.pre_vol || 0) + (g.live_vol || 0) > 0; });
+    var hasOther = hasPhase && groups.some(function (g) {
+      var oth = Math.max(0, g.vol - (g.pre_vol || 0) - (g.live_vol || 0));
+      return oth >= Math.max(1, g.vol * 0.01);
+    });
+    if (legend) {
+      legend.replaceChildren();
+      if (hasPhase) {
+        var defs = [
+          ['pre', '盘前', '开赛 / 开盘前成交'],
+          ['live', '盘中', '开赛 / 开盘后成交']
+        ];
+        if (hasOther) defs.push(['other', '常规', '无固定开赛 / 开盘时间的长期事件盘']);
+        defs.forEach(function (it) {
+          var item = el('span', 'tl-item');
+          item.title = it[2];
+          var dot = el('span', 'tl-dot ' + it[0]);
+          dot.setAttribute('aria-hidden', 'true');
+          item.append(dot, document.createTextNode(it[1]));
+          legend.append(item);
+        });
+        legend.hidden = false;
+      } else {
+        legend.hidden = true;
+      }
+    }
     groups.forEach(function (g) {
       var li = el('li');
       var on = state.group === g.g;
@@ -1684,14 +1832,46 @@ details.table-view tr:hover { background: transparent; }
       b.type = 'button';
       b.setAttribute('aria-pressed', on ? 'true' : 'false');
       var share = total ? g.vol / total : 0;
+      var pre = g.pre_vol || 0;
+      var live = g.live_vol || 0;
+      var split = pre + live;
+      var other = Math.max(0, g.vol - split);
       var track = el('span', 'bar-track');
-      var fill = el('span', 'bar-fill');
-      fill.style.width = (share > 0 ? Math.max(1, share * 100) : 0) + '%';
-      track.append(fill);
+      if (hasPhase) {
+        track.append(buildStackedFill(share > 0 ? Math.max(2, share * 100) : 0, g.vol, pre, live));
+      } else {
+        var fill = el('span', 'bar-fill');
+        fill.style.width = (share > 0 ? Math.max(1, share * 100) : 0) + '%';
+        track.append(fill);
+      }
       track.setAttribute('aria-hidden', 'true');
       b.append(el('span', 'bar-name', g.name), track,
         el('span', 'bar-fig', compactUsd(g.vol) + ' · ' + (share < 0.01 && share > 0 ? '<1%' : pct(share))),
         el('span', 'bar-sub', fmtInt.format(g.wallets) + ' 个钱包'));
+      if (hasPhase) {
+        var ph = el('span', 'bar-phase');
+        if (split > 0) {
+          var showOther = other >= Math.max(1, g.vol * 0.01);
+          if (showOther) {
+            ph.append(
+              phaseItemEl('pre', '盘前', compactUsd(pre), phaseShareText(pre, g.vol)),
+              phaseItemEl('live', '盘中', compactUsd(live), phaseShareText(live, g.vol)),
+              phaseItemEl('other', '常规', compactUsd(other), phaseShareText(other, g.vol))
+            );
+          } else {
+            var p2 = splitTwoPcts(pre, live);
+            ph.append(
+              phaseItemEl('pre', '盘前', compactUsd(pre), p2[0]),
+              phaseItemEl('live', '盘中', compactUsd(live), p2[1])
+            );
+          }
+          b.title = g.name + ' 总成交 ' + usd(g.vol) + '｜盘前 ' + usd(pre) + ' · 盘中 ' + usd(live) + (other >= 1 ? ' · 常规 ' + usd(other) : '');
+        } else {
+          ph.append(phaseItemEl('other', '常规事件 · 无固定开赛时间', '', ''));
+          b.title = g.name + ' 总成交 ' + usd(g.vol) + '（常规事件盘，无固定开赛 / 开盘时刻）';
+        }
+        b.append(ph);
+      }
       b.addEventListener('click', function () { setGroup(on ? 'all' : g.g); });
       li.append(b);
       box.append(li);
@@ -2289,6 +2469,11 @@ details.table-view tr:hover { background: transparent; }
       });
       if (leads.length) lines.push('⚖️ 对比：' + leads.join('｜'));
     }
+    var vp = m.volume_phase;
+    if (vp && (vp.pre_vol || 0) + (vp.live_vol || 0) > 0) {
+      var p2 = splitTwoPcts(vp.pre_vol || 0, vp.live_vol || 0);
+      lines.push('⏱ 成交分布：盘前 ' + compactUsd(vp.pre_vol || 0) + ' (' + p2[0] + ' · ' + fmtInt.format(vp.pre_trades || 0) + '笔)｜盘中 ' + compactUsd(vp.live_vol || 0) + ' (' + p2[1] + ' · ' + fmtInt.format(vp.live_trades || 0) + '笔)');
+    }
     if (m.url) lines.push(m.url);
     copyText(lines.join('\n'), '已复制分析摘要');
   }
@@ -2475,6 +2660,41 @@ details.table-view tr:hover { background: transparent; }
         odds.append(labs, trk);
         box.append(odds);
       }
+    }
+
+    // 盘前 vs 盘中成交分布条（有明确开赛 / 开盘时刻的市场）
+    var vp = m.volume_phase;
+    if (vp && vp.live_from && ((vp.pre_vol || 0) + (vp.live_vol || 0) > 0)) {
+      var preV = vp.pre_vol || 0;
+      var liveV = vp.live_vol || 0;
+      var totV = preV + liveV;
+      var p2 = splitTwoPcts(preV, liveV);
+      var kindLab = vp.kind === 'window' ? '开盘' : (vp.kind === 'match' ? '开赛' : '盘中起点');
+      var notLiveYet = vp.live_from > Date.now() / 1000 && liveV <= 0;
+      var notLiveTag = vp.kind === 'window' ? '（未开盘）' : '（未开赛）';
+      var whenStr = timeFmt(d.tz, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(vp.live_from * 1000));
+      var midStr = kindLab + ' ' + whenStr + (notLiveYet ? notLiveTag : '') + (d.progress && d.progress.matches_truncated ? ' · 近1.2万笔' : '');
+      var phWrap = el('div', 'm-phase-wrap');
+      phWrap.title = '盘前 ' + usd(preV) + '（' + fmtInt.format(vp.pre_trades || 0) + ' 笔）｜盘中 ' + usd(liveV) + '（' + fmtInt.format(vp.live_trades || 0) + ' 笔）';
+      var phLabs = el('div', 'm-phase-labels');
+      phLabs.append(
+        el('span', 'm-phase-pre', '盘前 ' + compactUsd(preV) + ' (' + p2[0] + (vp.pre_trades ? ' · ' + fmtInt.format(vp.pre_trades) + '笔' : '') + ')'),
+        el('span', 'm-phase-mid', midStr),
+        el('span', 'm-phase-live', '盘中 ' + compactUsd(liveV) + ' (' + p2[1] + (vp.live_trades ? ' · ' + fmtInt.format(vp.live_trades) + '笔' : '') + ')')
+      );
+      var phTrk = el('div', 'm-phase-track');
+      if (preV > 0) {
+        var fp = el('span', 'm-phase-fill-pre');
+        fp.style.width = (preV / totV * 100).toFixed(2) + '%';
+        phTrk.append(fp);
+      }
+      if (liveV > 0) {
+        var fl = el('span', 'm-phase-fill-live');
+        fl.style.width = (liveV / totV * 100).toFixed(2) + '%';
+        phTrk.append(fl);
+      }
+      phWrap.append(phLabs, phTrk);
+      box.append(phWrap);
     }
 
     // 2–8 个子市场：卡片内嵌一键切换标签条（附带现价 / 已结状态）
@@ -3684,11 +3904,15 @@ details.table-view tr:hover { background: transparent; }
       asOf = t.final ? '全天终值' : ('截至 ' + timeFmt(state.data ? state.data.tz : 'UTC', { hour: '2-digit', minute: '2-digit' }).format(new Date(t.as_of * 1000)));
     }
     var settled = t.win + t.loss;
+    var volSub = fmtInt.format(t.n) + ' 笔';
+    if ((t.pre_vol || 0) + (t.live_vol || 0) > 0 && t.vol > 0) {
+      volSub += ' · 盘前' + phaseShareText(t.pre_vol || 0, t.vol) + ' / 盘中' + phaseShareText(t.live_vol || 0, t.vol);
+    }
     body.append(el('div', 'kpis small'));
     body.lastChild.append(
       tile('当日盈亏（官方）', t.pnl == null ? '—' : signed(t.pnl), t.pnl == null ? '还没取到' : asOf, t.pnl == null ? '' : tone(t.pnl)),
       tile('估算盈亏', t.est == null ? '—' : '≈' + signed(t.est), '按成交和结算推算'),
-      tile('成交额', compactUsd(t.vol), fmtInt.format(t.n) + ' 笔'),
+      tile('成交额', compactUsd(t.vol), volSub),
       tile('胜率', settled ? pct(t.win / settled) : '—', t.win + ' 胜 ' + t.loss + ' 负 ' + t.flat + ' 平')
     );
     if (t.curve && t.curve.length >= 2) {
@@ -3707,15 +3931,27 @@ details.table-view tr:hover { background: transparent; }
       t.types.forEach(function (x) {
         var li = el('li');
         var left = el('div');
-        left.append(el('div', 't-name', x.s), el('div', 't-meta', x.gname + ' · ' + fmtInt.format(x.n) + ' 笔 · ' + x.win + '胜' + x.loss + '负'));
+        var xPre = x.pre_vol || 0, xLive = x.live_vol || 0, xSplit = xPre + xLive;
+        var metaText = x.gname + ' · ' + fmtInt.format(x.n) + ' 笔 · ' + x.win + '胜' + x.loss + '负';
+        if (xSplit > 0 && x.vol > 0) {
+          var p2 = splitTwoPcts(xPre, xLive);
+          metaText += ' · 盘前 ' + p2[0] + ' / 盘中 ' + p2[1];
+        }
+        left.append(el('div', 't-name', x.s), el('div', 't-meta', metaText));
         var right = el('div', 't-fig');
         right.append(document.createTextNode(compactUsd(x.vol)));
         var p = el('span', 't-meta ' + tone(x.pnl), '≈' + signedCompact(x.pnl));
         right.append(p);
         var bar = el('div', 't-bar');
-        var fill = el('span');
-        fill.style.width = Math.max(1, x.vol / top * 100) + '%';
-        bar.append(fill);
+        var wPct = Math.max(1, x.vol / top * 100);
+        if (xSplit > 0 && x.vol > 0) {
+          bar.append(buildStackedFill(wPct, x.vol, xPre, xLive));
+          li.title = x.s + '｜盘前 ' + usd(xPre) + ' · 盘中 ' + usd(xLive);
+        } else {
+          var fill = el('span');
+          fill.style.width = wPct + '%';
+          bar.append(fill);
+        }
         bar.setAttribute('aria-hidden', 'true');
         li.append(left, right, bar);
         ul.append(li);

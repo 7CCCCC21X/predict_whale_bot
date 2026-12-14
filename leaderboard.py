@@ -193,6 +193,46 @@ def series_window_end(market: Dict[str, Any]) -> Optional[float]:
     return window[1] if window else None
 
 
+def market_live_from(
+    market: Dict[str, Any],
+    *,
+    group: str = "",
+    created: float = 0.0,
+    cat_starts_at: Optional[float] = None,
+) -> Optional[float]:
+    """返回市场从「盘前」切入「盘中 / 开赛」的分界时刻（epoch 秒）；无固定开赛/开盘时间的市场返回 None。
+
+    优先级：
+    1. 涨跌系列（CRYPTO_UP_DOWN / UP_DOWN）：series_window 推出的窗口开盘时刻；
+    2. 市场对象自带的 speedBump.liveFrom（Predict 官方切入滚球/盘中延迟的精确时刻）；
+    3. 体育 / 电竞分类的 startsAt（排除开盘即上架、无盘前概念的长期盘口）。"""
+    window = series_window(market)
+    if window:
+        return window[0]
+    sb = market.get("speedBump")
+    if isinstance(sb, dict):
+        lf = epoch_of(sb.get("liveFrom"))
+        if lf is not None and lf > 0:
+            return lf
+    if cat_starts_at is not None and cat_starts_at > 0:
+        variant = str(market.get("marketVariant") or "")
+        is_match_cat = group in ("sports", "esports") or variant.startswith(("SPORTS", "ESPORTS"))
+        c_ts = created if created > 0 else (epoch_of(market.get("createdAt")) or 0.0)
+        if is_match_cat and (c_ts <= 0.0 or cat_starts_at > c_ts + 300.0):
+            return cat_starts_at
+    return None
+
+
+def market_live_kind(market: Dict[str, Any], *, group: str = "") -> str:
+    """盘前/盘中分界时刻的展示标签类型：'window'（开盘）、'match'（开赛）或 'live'（盘中起点）。"""
+    if series_window(market):
+        return "window"
+    variant = str(market.get("marketVariant") or "")
+    if group in ("sports", "esports") or variant.startswith(("SPORTS", "ESPORTS")):
+        return "match"
+    return "live"
+
+
 # ---------------------------------------------------------------- 成交拆账
 
 def num(value: Any) -> float:
@@ -927,8 +967,12 @@ def pnl_from_7d(points: Any, fetched_at: float) -> Tuple[Optional[float], Option
     return pnl_from_days_pts(parse_pnl_points(points), 7, fetched_at, window_days=7)
 
 
-def aggregate_market_matches(rows: Iterable[Dict[str, Any]], outcome_tokens: List[str]) -> Dict[str, Any]:
-    """把单个市场的撮合成交聚合成各钱包的净份额、成交额与最新价。
+def aggregate_market_matches(
+    rows: Iterable[Dict[str, Any]],
+    outcome_tokens: List[str],
+    live_from: Optional[float] = None,
+) -> Dict[str, Any]:
+    """把单个市场的撮合成交聚合成各钱包的净份额、成交额、最新价及盘前/盘中成交拆分。
 
     二元市场里若某边份额为负（通常是先链上拆分 1 USDT → 1 Yes + 1 No 再卖出一边），
     按最小拆分额 k = max(0, -min(s0, s1)) 补正到两边 (s0 + k, s1 + k)；双边同时为正时
@@ -941,6 +985,8 @@ def aggregate_market_matches(rows: Iterable[Dict[str, Any]], outcome_tokens: Lis
     last_prices: Dict[str, float] = {}
     seen_keys: "set[str]" = set()
     match_count = 0
+    resolved_live_from: Optional[float] = live_from
+    match_vols: List[Tuple[float, float]] = []
 
     for ev in rows:
         if not isinstance(ev, dict):
@@ -956,6 +1002,14 @@ def aggregate_market_matches(rows: Iterable[Dict[str, Any]], outcome_tokens: Lis
         match_count += 1
         ts = epoch_of(ev.get("executedAt")) or 0.0
         market = ev.get("market") if isinstance(ev.get("market"), dict) else {}
+        if resolved_live_from is None and market:
+            lf = market_live_from(market)
+            if lf is not None:
+                resolved_live_from = lf
+        if ts > 0.0:
+            t_tok = fills[-1][2]
+            match_usd = fills[-1][5] + sum(f[5] for f in fills[:-1] if f[2] != t_tok)
+            match_vols.append((ts, match_usd))
         for o in market.get("outcomes") or []:
             if isinstance(o, dict):
                 t = _token_of(o)
@@ -1011,12 +1065,30 @@ def aggregate_market_matches(rows: Iterable[Dict[str, Any]], outcome_tokens: Lis
         else:
             w["est"] = {t: max(0.0, raw.get(t, 0.0)) for t in tokens}
 
+    pre_vol = 0.0
+    live_vol = 0.0
+    pre_trades = 0
+    live_trades = 0
+    if resolved_live_from is not None:
+        for ts, vol in match_vols:
+            if ts < resolved_live_from:
+                pre_vol += vol
+                pre_trades += 1
+            else:
+                live_vol += vol
+                live_trades += 1
+
     return {
         "wallets": wallets,
         "last_prices": last_prices,
         "match_count": match_count,
         "names": names,
         "tokens": tokens,
+        "live_from": resolved_live_from,
+        "pre_vol": round(pre_vol, 2),
+        "live_vol": round(live_vol, 2),
+        "pre_trades": pre_trades,
+        "live_trades": live_trades,
     }
 
 
@@ -1059,7 +1131,7 @@ class Market:
     __slots__ = (
         "id", "title", "slug", "variant", "series", "created", "group", "sub",
         "need_tags", "window_end", "first_obs", "next_check", "checks",
-        "payouts", "resolved_at", "booked", "wallets", "window_start", "tok0",
+        "payouts", "resolved_at", "booked", "wallets", "window_start", "tok0", "live_from",
     )
 
     def __init__(self, mid: int) -> None:
@@ -1083,12 +1155,15 @@ class Market:
         self.window_start: Optional[float] = None
         # 这个市场里见到的第一个选项 token：算两人之间的敞口时它记正、另一个记负（不存盘，重启后重新取）
         self.tok0: Optional[str] = None
+        # 盘前 → 盘中 / 开赛分界时刻（epoch 秒）；无固定开赛/开盘时间的市场为 None
+        self.live_from: Optional[float] = None
 
     def dump(self) -> List[Any]:
         return [
             self.id, self.title, self.slug, self.variant, self.series, self.created,
             self.group, self.sub, self.need_tags, self.window_end, self.first_obs,
             self.next_check, self.checks, self.payouts, self.resolved_at, self.window_start,
+            self.live_from,
         ]
 
     @classmethod
@@ -1101,6 +1176,10 @@ class Market:
         else:   # 老版本存的状态：从 slug 推
             window = series_window({"seriesSlug": m.series, "categorySlug": m.slug})
             m.window_start = window[0] if window else None
+        if len(raw) > 16:
+            m.live_from = raw[16]
+        else:
+            m.live_from = m.window_start
         return m
 
 
@@ -1122,14 +1201,27 @@ class Pos:
 
 # 钱包一天的统计（list 省内存）：成交额、笔数、估算盈亏、赚 / 亏 / 持平的市场数、分类型、结算结果
 VOL, NUM, PNL, WIN, LOSS, FLAT, SUBS, RES = range(8)
-# SUBS：细分 id → [成交额, 估算盈亏, 赚, 亏, 笔数]
+# SUBS：细分 id → [成交额, 估算盈亏, 赚, 亏, 笔数, 盘前成交额, 盘中成交额]
+SUB_VOL, SUB_PNL, SUB_WIN, SUB_LOSS, SUB_NUM, SUB_PRE, SUB_LIVE = range(7)
 # RES：(结算时刻, 市场 id, 结果, 成交额)，只留结果绝对值最大的 RESULTS_KEEP 个（"今天赚得 / 亏得最多的市场"）。
 # 全留的话做市机器人一天几百个市场，几万个钱包的结果能占上百 MB，存盘也慢
 RESULTS_KEEP = 10
 
 
 def _new_sub() -> List[Any]:
-    return [0.0, 0.0, 0, 0, 0]
+    return [0.0, 0.0, 0, 0, 0, 0.0, 0.0]
+
+
+def _load_sub(raw: List[Any]) -> List[Any]:
+    return [
+        float(raw[0]),
+        float(raw[1]),
+        int(raw[2]),
+        int(raw[3]),
+        int(raw[4]),
+        float(raw[5]) if len(raw) > 5 else 0.0,
+        float(raw[6]) if len(raw) > 6 else 0.0,
+    ]
 
 
 def _new_day_stat() -> List[Any]:
@@ -1517,6 +1609,7 @@ class Board:
         self.names: Dict[str, str] = {}               # 钱包小写 → 原写法（校验和）
         self.titles: "OrderedDict[int, Tuple[str, str, int]]" = OrderedDict()  # 结算过的市场 → (标题, slug, 细分)
         self.cats: Dict[str, Tuple[str, str]] = {}    # 分类 slug → (大类, 细分)
+        self.cat_starts: Dict[str, float] = {}        # 分类 slug → startsAt（开赛时刻缓存）
         self.tag_queue: "OrderedDict[str, None]" = OrderedDict()
         # ---- 去重 / 覆盖范围 ----
         self.recent: "OrderedDict[str, float]" = OrderedDict()   # 去重键 → 成交时间
@@ -1709,11 +1802,23 @@ class Board:
                 self.tag_queue[m.slug] = None
             window = series_window(raw)
             m.window_start, m.window_end = window if window else (None, None)
+            m.live_from = (
+                m.window_start
+                if m.window_start is not None
+                else market_live_from(raw, group=m.group, created=m.created, cat_starts_at=self.cat_starts.get(m.slug))
+            )
+            if m.live_from is None and m.group in ("sports", "esports") and m.slug and m.slug not in self.cat_starts:
+                self.tag_queue[m.slug] = None
             m.first_obs = ts
             # 系列市场到点就查结算；别的市场 10 分钟后第一次查，之后越查越稀
             m.next_check = (m.window_end + 3.0) if m.window_end else ts + 600.0
-        elif ts < m.first_obs:
-            m.first_obs = ts
+        else:
+            if ts < m.first_obs:
+                m.first_obs = ts
+            if m.live_from is None:
+                lf = market_live_from(raw, group=m.group, created=m.created, cat_starts_at=self.cat_starts.get(m.slug))
+                if lf is not None:
+                    m.live_from = lf
         return m
 
     def _apply(self, ts: float, raw_market: Dict[str, Any], fills: List[Fill]) -> None:
@@ -1729,6 +1834,7 @@ class Board:
         lead = 0.0
         if m.window_start and m.window_end and m.window_end - m.window_start <= EARLY_MAX_WINDOW_SEC:
             lead = m.window_start - ts
+        phase_slot = -1 if m.live_from is None else (SUB_PRE if ts < m.live_from else SUB_LIVE)
         taker_at = len(fills) - 1
         for i, (wallet, disp, token, d_shares, d_cash, vol) in enumerate(fills):
             if not wallet:
@@ -1755,8 +1861,12 @@ class Board:
                 sub = row[SUBS].get(sub_id)
                 if sub is None:
                     sub = row[SUBS][sub_id] = _new_sub()
-                sub[0] += vol
-                sub[4] += 1
+                sub[SUB_VOL] += vol
+                sub[SUB_NUM] += 1
+                if phase_slot >= 0:
+                    if len(sub) < 7:
+                        sub.extend([0.0] * (7 - len(sub)))
+                    sub[phase_slot] += vol
             if lead >= EARLY_LEAD_SEC and i == taker_at and d_shares > 0:
                 first_early = pos.early <= 0.0
                 pos.early = max(pos.early, lead)
@@ -2123,22 +2233,37 @@ class Board:
             await self.pace_tags.wait()
             resp = await self._get(f"/v1/categories/{quote(slug, safe='')}", None, self.bucket_other)
             tags = None
+            starts_at: Optional[float] = None
             if resp is not None and resp.status_code == 200:
                 try:
-                    tags = ((resp.json() or {}).get("data") or {}).get("tags")
+                    cat_data = (resp.json() or {}).get("data") or {}
+                    tags = cat_data.get("tags")
+                    starts_at = epoch_of(cat_data.get("startsAt"))
                 except (ValueError, AttributeError):
                     tags = None
+                    starts_at = None
             if resp is None or resp.status_code >= 500 or resp.status_code == 429:
                 await _sleep_or_stop(stop, 30.0)
                 continue
             self.tag_queue.pop(slug, None)
             tagged = classify_tags(tags) if tags is not None else None
+            self.cat_starts[slug] = starts_at if (starts_at is not None and starts_at > 0) else 0.0
+            if len(self.cat_starts) > 20000:
+                self.cat_starts.pop(next(iter(self.cat_starts)))
             for m in self.markets.values():
-                if m.slug == slug and m.need_tags:
-                    group, sub, _ = classify_market(
-                        {"marketVariant": m.variant, "seriesSlug": m.series}, tags if tags is not None else [],
-                    )
-                    m.group, m.sub, m.need_tags = group, sub, False
+                if m.slug == slug:
+                    if m.need_tags:
+                        group, sub, _ = classify_market(
+                            {"marketVariant": m.variant, "seriesSlug": m.series}, tags if tags is not None else [],
+                        )
+                        m.group, m.sub, m.need_tags = group, sub, False
+                    if m.live_from is None and starts_at is not None:
+                        lf = market_live_from(
+                            {"marketVariant": m.variant, "seriesSlug": m.series, "categorySlug": m.slug},
+                            group=m.group, created=m.created, cat_starts_at=starts_at,
+                        )
+                        if lf is not None:
+                            m.live_from = lf
             if tagged:
                 self.cats[slug] = tagged
                 if len(self.cats) > 20000:
@@ -2668,6 +2793,8 @@ class Board:
         await emit("titles", itertools.islice(self.titles.items(), max(0, len(self.titles) - 20000), None),
                    lambda part: [[mid, *v] for mid, v in part])
         lines.append(_dumps({"t": "cats", "rows": {k: list(v) for k, v in list(self.cats.items())}}))
+        if self.cat_starts:
+            lines.append(_dumps({"t": "cat_starts", "rows": dict(self.cat_starts)}))
         await emit("off_mid", self.off_mid.items(), dict)
         for day in list(self.off_day):
             await emit("off_day", self.off_day[day].items(), dict, day=day)
@@ -2710,7 +2837,7 @@ class Board:
         """读状态文件，全部解析成功才返回（调用方再一次性换上），不完整就抛异常。"""
         out: Dict[str, Any] = {
             "meta": None, "markets": {}, "pos": {}, "days": {}, "names": {}, "titles": OrderedDict(),
-            "cats": {}, "off_mid": {}, "off_day": {},
+            "cats": {}, "cat_starts": {}, "off_mid": {}, "off_day": {},
         }
         ended = False
         with gzip.open(path, "rt", encoding="utf-8") as f:
@@ -2738,7 +2865,7 @@ class Board:
                     day = out["days"].setdefault(str(rec["day"]), {})
                     for w, r in rows.items():
                         day[w] = [float(r[0]), int(r[1]), float(r[2]), int(r[3]), int(r[4]), int(r[5]),
-                                  {int(k): list(v) for k, v in r[6].items()}, [tuple(x) for x in r[7]]]
+                                  {int(k): _load_sub(v) for k, v in r[6].items()}, [tuple(x) for x in r[7]]]
                         day[w].extend(_row_tail(r[EARLY] if len(r) > EARLY else None, r[WASH] if len(r) > WASH else None,
                                                 lambda x: _load_early(x, None), lambda x: _load_wash(x, None)))
                 elif kind == "names":
@@ -2748,6 +2875,8 @@ class Board:
                         out["titles"][int(mid)] = (str(title), str(slug), int(sid))
                 elif kind == "cats":
                     out["cats"] = {k: (v[0], v[1]) for k, v in rows.items()}
+                elif kind == "cat_starts":
+                    out["cat_starts"] = {str(k): float(v) for k, v in rows.items()}
                 elif kind == "off_mid":
                     for w, d in rows.items():
                         out["off_mid"][w] = {int(k): float(v) for k, v in d.items()}
@@ -2789,6 +2918,7 @@ class Board:
         self.names = loaded["names"]
         self.titles = loaded["titles"]
         self.cats = loaded["cats"]
+        self.cat_starts = loaded["cat_starts"]
         self.off_mid, self.off_day = loaded["off_mid"], loaded["off_day"]
         self.snapshots_done = {str(d) for d in meta.get("snapshots_done") or []}
         self.coverage_from = float(meta.get("coverage_from") or 0.0)
@@ -2925,7 +3055,7 @@ class Board:
                     for k, v in r[6].items():
                         i = int(k)
                         if 0 <= i < len(sub_map):
-                            subs[sub_map[i]] = v
+                            subs[sub_map[i]] = _load_sub(v)
                     results = []
                     for x in r[7]:
                         sid = int(x[6])
@@ -3112,7 +3242,7 @@ class Board:
         sub_groups = [k.partition("|")[0] for k in list(self.sub_keys)]
         n_subs = len(sub_groups)
         want = None if group == "all" else {i for i, g in enumerate(sub_groups) if g == group}
-        totals = {g: [0.0, 0, 0.0] for g in GROUP_ORDER}   # 成交额、钱包数、估算盈亏
+        totals = {g: [0.0, 0, 0.0, 0.0, 0.0] for g in GROUP_ORDER}   # 成交额、钱包数、估算盈亏、盘前成交额、盘中成交额
         heap: List[Tuple[Any, int, Tuple[Any, ...]]] = []
         seq = 0
         total_vol = 0.0
@@ -3131,8 +3261,11 @@ class Board:
                 for sid, s in subs:
                     g = sub_groups[sid] if sid < n_subs else "other"
                     t = totals.get(g) or totals["other"]
-                    t[0] += s[0]
-                    t[2] += s[1]
+                    t[0] += s[SUB_VOL]
+                    t[2] += s[SUB_PNL]
+                    if len(s) >= 7:
+                        t[3] += s[SUB_PRE]
+                        t[4] += s[SUB_LIVE]
                     if g not in groups_seen:
                         groups_seen.add(g)
                         t[1] += 1
@@ -3186,14 +3319,20 @@ class Board:
                 "winrate": round(wins / (wins + losses), 4) if wins + losses else None,
                 "types": types, "profile": self._profile_url(addr),
             })
+        total_pre = sum(t[3] for t in totals.values())
+        total_live = sum(t[4] for t in totals.values())
         return {
             "day": day, "today": self.today(), "tz": self.clock.tz_name, "group": group, "sort": sort,
             "generated_at": now, "available": data.stats is not None, "archived": data.archived,
             "day_start": self.clock.midnight(day), "coverage_from": data.coverage_from,
-            "wallets": len(items), "volume": round(total_vol, 2), "settled": settled, "official": official,
+            "wallets": len(items), "volume": round(total_vol, 2),
+            "pre_vol": round(total_pre, 2), "live_vol": round(total_live, 2),
+            "settled": settled, "official": official,
             "winrate_min": WINRATE_MIN, "winrate_min_vol": WINRATE_MIN_VOL,
-            "groups": [{"g": g, "name": GROUP_NAMES[g], "vol": round(t[0], 2), "wallets": t[1], "est": round(t[2], 2)}
-                       for g, t in totals.items() if t[0] > 0],
+            "groups": [{
+                "g": g, "name": GROUP_NAMES[g], "vol": round(t[0], 2), "wallets": t[1], "est": round(t[2], 2),
+                "pre_vol": round(t[3], 2), "live_vol": round(t[4], 2),
+            } for g, t in totals.items() if t[0] > 0],
             "rows": out_rows, "status": self.status(), "days": self.available_days(),
         }
 
@@ -3208,11 +3347,20 @@ class Board:
         disp = data.names.get(wallet) or self.names.get(wallet) or addr
         o = data.off.get(wallet)
         types = []
+        trader_pre = 0.0
+        trader_live = 0.0
         if r is not None:
             for sid, s in sorted(r[SUBS].items(), key=lambda kv: -kv[1][0]):
                 g, label = self._sub_label(sid)
-                types.append({"g": g, "gname": GROUP_NAMES.get(g, g), "s": label, "vol": round(s[0], 2),
-                              "pnl": round(s[1], 2), "win": s[2], "loss": s[3], "n": s[4]})
+                p_vol = float(s[SUB_PRE]) if len(s) >= 7 else 0.0
+                l_vol = float(s[SUB_LIVE]) if len(s) >= 7 else 0.0
+                trader_pre += p_vol
+                trader_live += l_vol
+                types.append({
+                    "g": g, "gname": GROUP_NAMES.get(g, g), "s": label, "vol": round(s[0], 2),
+                    "pnl": round(s[1], 2), "win": s[2], "loss": s[3], "n": s[4],
+                    "pre_vol": round(p_vol, 2), "live_vol": round(l_vol, 2),
+                })
         results = []
         for x in sorted(r[RES] if r is not None else [], key=lambda x: -abs(x[2]))[:RESULTS_KEEP]:
             if len(x) >= 7:
@@ -3235,7 +3383,9 @@ class Board:
             "pnl": None if o is None else round(o[0], 2), "final": bool(o and o[2]),
             "as_of": None if o is None else o[1],
             "est": None if r is None else round(r[PNL], 2),
-            "vol": 0 if r is None else round(r[VOL], 2), "n": 0 if r is None else r[NUM],
+            "vol": 0 if r is None else round(r[VOL], 2),
+            "pre_vol": round(trader_pre, 2), "live_vol": round(trader_live, 2),
+            "n": 0 if r is None else r[NUM],
             "win": 0 if r is None else r[WIN], "loss": 0 if r is None else r[LOSS],
             "flat": 0 if r is None else r[FLAT],
             "types": types, "results": results, "curve": curve,
@@ -3786,6 +3936,10 @@ class Board:
 
         status_u = str(mkt.get("status") or "").upper()
         resolved = status_u == "RESOLVED" or any(o["status"] in ("WON", "LOST") for o in outcomes)
+        m_group, _, _ = classify_market(mkt, (cat or {}).get("tags"))
+        cat_starts_at = epoch_of((cat or {}).get("startsAt"))
+        live_from = market_live_from(mkt, group=m_group, cat_starts_at=cat_starts_at)
+        live_kind = market_live_kind(mkt, group=m_group)
         cat_info = {
             "slug": slug,
             "title": " ".join(str((cat or {}).get("title") or mkt.get("question") or mkt.get("title") or f"#{mid}").split())[:160],
@@ -3801,6 +3955,8 @@ class Board:
             "status": status_u or str(mkt.get("tradingStatus") or ""),
             "trading_status": str(mkt.get("tradingStatus") or ""),
             "resolved": resolved,
+            "live_from": live_from,
+            "live_kind": live_kind,
             "volume_total": _first_float(mkt_stats.get("volumeTotalUsd"), cat_stats.get("volumeTotalUsd")),
             "volume_24h": _first_float(mkt_stats.get("volume24hUsd"), cat_stats.get("volume24hUsd")),
             "liquidity": _first_float(mkt_stats.get("totalLiquidityUsd"), cat_stats.get("totalLiquidityUsd")),
@@ -3950,7 +4106,7 @@ class Board:
             "pos_attempted": set(), "enriched_wallets": set(),
             "req_tiers": set(req_tiers), "need_1d_curve": any(m.endswith("h") for m in m_list),
             "req_ver": 0, "enriched_tiers": {"1d": set(), "30d": set(), "all": set()},
-            "matches_pages": 0, "matches_count": 0,
+            "matches_pages": 0, "matches_count": 0, "volume_phase": None,
             "matches_truncated": False, "rate_limited": False,
         }
         self._market_states[mid] = st
@@ -4040,10 +4196,11 @@ class Board:
             return False
 
         outcome_tokens = [o["token"] for o in st["market"]["outcomes"]]
+        mkt_live_from = st["market"].get("live_from")
         agg = (
-            await asyncio.to_thread(aggregate_market_matches, rows, outcome_tokens)
+            await asyncio.to_thread(aggregate_market_matches, rows, outcome_tokens, mkt_live_from)
             if len(rows) > 800
-            else aggregate_market_matches(rows, outcome_tokens)
+            else aggregate_market_matches(rows, outcome_tokens, mkt_live_from)
         )
         # 若市场详情里缺选项列表，用成交里见到的选项补上
         known = {o["token"] for o in st["market"]["outcomes"]}
@@ -4061,6 +4218,18 @@ class Board:
         st["wallets"] = agg["wallets"]
         st["last_prices"] = agg["last_prices"]
         st["matches_count"] = agg["match_count"]
+        if agg["live_from"] is not None:
+            st["market"]["live_from"] = agg["live_from"]
+            st["volume_phase"] = {
+                "live_from": agg["live_from"],
+                "kind": st["market"].get("live_kind") or "live",
+                "pre_vol": agg["pre_vol"],
+                "live_vol": agg["live_vol"],
+                "pre_trades": agg["pre_trades"],
+                "live_trades": agg["live_trades"],
+            }
+        else:
+            st["volume_phase"] = None
         st["matches_truncated"] = truncated
         st["partial_error"] = error
         st["updated_at"] = time.time()
@@ -4525,7 +4694,10 @@ class Board:
             "target_top": st["target_top"],
             "metrics": m_list,
             "category": st["category"],
-            "market": {k: v for k, v in st["market"].items() if k != "outcomes"},
+            "market": {
+                **{k: v for k, v in st["market"].items() if k != "outcomes"},
+                "volume_phase": st.get("volume_phase"),
+            },
             "progress": {
                 "matches_pages": st["matches_pages"],
                 "matches_count": st["matches_count"],

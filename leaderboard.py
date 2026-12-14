@@ -193,6 +193,52 @@ def series_window_end(market: Dict[str, Any]) -> Optional[float]:
     return window[1] if window else None
 
 
+def series_meta(
+    market: Dict[str, Any],
+    slug: str = "",
+    *,
+    now: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """涨跌系列市场 → 上一轮 / 下一轮 / 当前轮与邻近轮次导航信息；非系列市场返回 None。"""
+    cslug = str(slug or market.get("categorySlug") or "").strip()
+    sslug = str(market.get("seriesSlug") or "").strip()
+    stamp = _SLUG_TS_RE.search(cslug)
+    if not sslug and stamp:
+        cand = cslug[:stamp.start()]
+        if _SERIES_RE.match(cand):
+            sslug = cand
+    window = series_window({"seriesSlug": sslug, "categorySlug": cslug})
+    if not window or not stamp:
+        return None
+    w_start, w_end = window
+    step = int(round(w_end - w_start))
+    if step <= 0:
+        return None
+    prefix = cslug[:stamp.start()]
+    now_ts = time.time() if now is None else float(now)
+    cur_start = int(now_ts // step) * step
+    start_i = int(round(w_start))
+    _, sub_label, _ = classify_market({"seriesSlug": sslug, "marketVariant": market.get("marketVariant")})
+    offsets = (-2, -1, 0, 1, 2, 3) if start_i == cur_start else (-2, -1, 0, 1, 2)
+    rounds = [
+        {"slug": f"{prefix}-{start_i + k * step}", "start": float(start_i + k * step), "end": float(start_i + (k + 1) * step)}
+        for k in offsets
+    ]
+    return {
+        "slug": sslug,
+        "prefix": prefix,
+        "label": sub_label or sslug,
+        "step": step,
+        "window_start": float(start_i),
+        "window_end": float(start_i + step),
+        "prev_slug": f"{prefix}-{start_i - step}",
+        "next_slug": f"{prefix}-{start_i + step}",
+        "current_slug": f"{prefix}-{cur_start}",
+        "current_start": float(cur_start),
+        "rounds": rounds,
+    }
+
+
 def _cat_start_ts(cat_data: Any) -> Optional[float]:
     """从分类详情里取开赛 / 开盘时刻：优先 startsAt，其次金融盘口的 tradingSession.opensAt。"""
     if not isinstance(cat_data, dict):
@@ -3887,13 +3933,31 @@ class Board:
 
         if kind == "slug":
             cat, err = await self._fetch_category_data(val, refresh=refresh)
+            if cat is None and err == "404":
+                sm = _SERIES_RE.fullmatch(val)
+                if sm:
+                    # 直接粘贴了系列名（如 btc-updown-5m）→ 自动定位到当前进行中的轮次
+                    _, unit_sec = _SERIES_UNITS[sm["u"]]
+                    step = int(sm["n"]) * unit_sec
+                    cur_ts = int(time.time() // step) * step
+                    for off in (0, -step, step):
+                        cand_cat, cand_err = await self._fetch_category_data(f"{val}-{cur_ts + off}", refresh=refresh)
+                        if cand_cat is not None:
+                            cat, err = cand_cat, ""
+                            break
+                        err = cand_err
             if cat is None:
                 if err == "404" and _MARKET_ID_RE.fullmatch(val):
                     mkt, err2 = await self._fetch_market_detail(int(val), refresh=refresh)
                     if mkt is None:
                         return None, None, err2 or "未找到该市场"
+                elif err == "404":
+                    st_m = _SLUG_TS_RE.search(val)
+                    if (st_m and _SERIES_RE.match(val[:st_m.start()])) or _SERIES_RE.fullmatch(val):
+                        return None, None, "该轮次市场暂未开盘或已下架，可点击「当前轮」或换其它轮次"
+                    return None, None, "未找到该市场，请检查链接是否正确"
                 else:
-                    return None, None, ("未找到该市场，请检查链接是否正确" if err == "404" else err)
+                    return None, None, err
             else:
                 chosen = self._pick_default_market(cat.get("markets") or [], want_mid)
                 if chosen is None:
@@ -3959,10 +4023,15 @@ class Board:
 
         status_u = str(mkt.get("status") or "").upper()
         resolved = status_u == "RESOLVED" or any(o["status"] in ("WON", "LOST") for o in outcomes)
-        m_group, _, _ = classify_market(mkt, (cat or {}).get("tags"))
+        mkt_with_series = {**mkt, "seriesSlug": mkt.get("seriesSlug") or (cat or {}).get("seriesSlug") or ""}
+        m_group, _, _ = classify_market(mkt_with_series, (cat or {}).get("tags"))
         cat_starts_at = _cat_start_ts(cat)
-        live_from = market_live_from(mkt, group=m_group, cat_starts_at=cat_starts_at)
-        live_kind = market_live_kind(mkt, group=m_group)
+        s_meta = series_meta(mkt_with_series, slug)
+        live_from = market_live_from(mkt_with_series, group=m_group, cat_starts_at=cat_starts_at)
+        live_kind = market_live_kind(mkt_with_series, group=m_group)
+        if live_from is None and s_meta is not None:
+            live_from = s_meta["window_start"]
+            live_kind = "window"
         cat_info = {
             "slug": slug,
             "title": " ".join(str((cat or {}).get("title") or mkt.get("question") or mkt.get("title") or f"#{mid}").split())[:160],
@@ -3980,6 +4049,7 @@ class Board:
             "resolved": resolved,
             "live_from": live_from,
             "live_kind": live_kind,
+            "series": s_meta,
             "volume_total": _first_float(mkt_stats.get("volumeTotalUsd"), cat_stats.get("volumeTotalUsd")),
             "volume_24h": _first_float(mkt_stats.get("volume24hUsd"), cat_stats.get("volume24hUsd")),
             "liquidity": _first_float(mkt_stats.get("totalLiquidityUsd"), cat_stats.get("totalLiquidityUsd")),
@@ -3987,8 +4057,10 @@ class Board:
         }
         return cat_info, mkt_info, ""
 
-    def _reap_abandoned_market_jobs(self, now: float, *, keep_mid: int, same_slug: str = "") -> None:
-        """取消已被用户放弃轮询（> 8 秒无问询）或同事件下旧的子市场任务，防止切换子市场卡死在 busy。"""
+    def _reap_abandoned_market_jobs(
+        self, now: float, *, keep_mid: int, same_slug: str = "", same_series: str = "",
+    ) -> None:
+        """取消已被用户放弃轮询（> 8 秒无问询）、同事件旧子市场或同系列旧轮次的任务，防止连点下一轮卡死在 busy。"""
         for k, t in list(self._market_jobs.items()):
             if k == keep_mid or t.done():
                 continue
@@ -3997,8 +4069,11 @@ class Board:
                 t.cancel()
                 continue
             stale = now - float(st.get("last_polled_at") or st.get("created_at") or 0.0) > 8.0
-            sibling = bool(same_slug) and str((st.get("market") or {}).get("slug") or "").lower() == same_slug.lower()
-            if stale or sibling:
+            st_mkt = st.get("market") or {}
+            sibling = bool(same_slug) and str(st_mkt.get("slug") or "").lower() == same_slug.lower()
+            st_series = str((st_mkt.get("series") or {}).get("slug") or "").lower()
+            same_ser = bool(same_series) and st_series == same_series.lower()
+            if stale or sibling or same_ser:
                 t.cancel()
                 self._market_jobs.pop(k, None)
                 if st.get("state") == "running":
@@ -4104,7 +4179,12 @@ class Board:
                 self._start_market_job(mid, st, skip_matches=True)
                 return self._build_market_response(st, top, m_list)
 
-        self._reap_abandoned_market_jobs(now, keep_mid=mid, same_slug=str(mkt_info.get("slug") or ""))
+        self._reap_abandoned_market_jobs(
+            now,
+            keep_mid=mid,
+            same_slug=str(mkt_info.get("slug") or ""),
+            same_series=str((mkt_info.get("series") or {}).get("slug") or ""),
+        )
         while self._market_starts and now - self._market_starts[0] > 600.0:
             self._market_starts.popleft()
         live_jobs = sum(1 for k, t in self._market_jobs.items() if k != mid and not t.done())

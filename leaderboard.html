@@ -217,10 +217,13 @@ a:hover { text-decoration: underline; }
 .kpi-phase { display: flex; flex-wrap: wrap; gap: 1px 8px; font-variant-numeric: tabular-nums; }
 .kpi-phase span { white-space: nowrap; }
 @media (max-width: 559px) {
-  .kpis .tile { padding: 9px 10px; }
+  .kpis .tile { padding: 8px 9px; }
   .kpis .tile-value { font-size: 18px; }
-  .kpis .tile-sub { font-size: 11px; line-height: 1.3; }
-  .kpi-phase { gap: 1px 6px; }
+  .kpis .tile-sub { font-size: 10.5px; line-height: 1.3; }
+  .kpi-phase { gap: 1px 5px; }
+  .m-form { flex-wrap: wrap; }
+  .m-form .m-input-wrap { flex: 1 1 100%; }
+  .m-form .btn.primary { flex: 1; justify-content: center; }
 }
 
 /* 榜单：手机上一行一张卡片，宽屏是表格 */
@@ -476,6 +479,7 @@ details.table-view tr:hover { background: transparent; }
   color: var(--ink-2); font-weight: 600; vertical-align: 2px; margin-left: 8px;
 }
 .m-pill.open { background: var(--accent-wash); color: var(--accent); }
+.m-pill.pre { background: rgba(245, 158, 11, 0.14); color: var(--vol-pre); }
 .m-meta { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 4px; font-size: 12.5px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
 .m-odds-wrap { margin-top: 12px; }
 .m-odds-labels { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 12.5px; font-weight: 650; margin-bottom: 5px; font-variant-numeric: tabular-nums; }
@@ -1122,10 +1126,10 @@ details.table-view tr:hover { background: transparent; }
           <form class="m-mp-custom" id="m-mp-form">
             <span class="hint">自定义周期：近</span>
             <label class="sr" for="m-mp-num">数量</label>
-            <input id="m-mp-num" type="number" min="2" max="365" step="1" placeholder="如 5 / 15 / 60" required>
+            <input id="m-mp-num" type="number" min="1" max="365" step="1" placeholder="如 5 / 15 / 60" required>
             <label class="sr" for="m-mp-unit">单位</label>
             <select id="m-mp-unit" aria-label="自定义周期单位">
-              <option value="d" selected>天（2–365 天）</option>
+              <option value="d" selected>天（1–365 天）</option>
               <option value="h">小时（1–24 小时）</option>
             </select>
             <button type="submit" class="btn sm primary">添加</button>
@@ -1597,6 +1601,7 @@ details.table-view tr:hover { background: transparent; }
       state.mmob = 'all'; state.mfilter = ''; state.mdata = null; state.msubKey = '';
       if ($('m-input')) $('m-input').value = state.mq;
     }
+    state.mprevSnap = null; state.merror = '';
     state.mhistOpen = false; state.mhotOpen = false; state.mmetricOpen = false;
     setView(u.view);
     load();
@@ -1951,8 +1956,10 @@ details.table-view tr:hover { background: transparent; }
     btn.type = 'button';
     var nm = el('span', 'who-name', r.name || shortAddr(r.addr));
     btn.append(nm);
-    if (r.name) btn.append(el('span', 'who-addr', shortAddr(r.addr)));
-    else watchName(r.addr, nm, 'row');
+    if (r.name) {
+      if (r.addr) nameCache[r.addr.toLowerCase()] = r.name;
+      btn.append(el('span', 'who-addr', shortAddr(r.addr)));
+    } else watchName(r.addr, nm, 'row');
     btn.setAttribute('aria-label', (r.name || r.addr) + '，查看详情');
     who.append(btn);
     var pnl = el('td', 'num pnl ' + tone(r.pnl));
@@ -2126,9 +2133,8 @@ details.table-view tr:hover { background: transparent; }
   }
   function syncMarketButtons() {
     var inp = $('m-input');
-    if (inp) {
-      if (state.mq && !inp.value) inp.value = state.mq;
-      if ($('m-clear')) $('m-clear').hidden = !inp.value;
+    if (inp && $('m-clear')) {
+      $('m-clear').hidden = !inp.value;
     }
     if ($('m-search')) {
       if ($('m-search').value !== state.mfilter) $('m-search').value = state.mfilter;
@@ -2247,6 +2253,8 @@ details.table-view tr:hover { background: transparent; }
     state.mmob = 'all';
     state.mfilter = '';
     state.mdata = null;
+    state.mprevSnap = null;
+    state.merror = '';
     state.msubKey = '';
     state.mhistOpen = false;
     state.mhotOpen = false;
@@ -2344,8 +2352,9 @@ details.table-view tr:hover { background: transparent; }
     if (!slug) return;
     var curSlug = state.mdata && state.mdata.market && state.mdata.market.slug;
     if (curSlug && slug === curSlug) return;
-    state.mprevSnap = (state.mdata && state.mdata.state !== 'error')
-      ? { mq: state.mq, mmid: state.mmid, mdata: state.mdata, msubKey: state.msubKey, label: label || slug }
+    var hasPrev = !!(state.mdata && state.mdata.state !== 'error');
+    state.mprevSnap = hasPrev
+      ? { mq: state.mq, mmid: state.mmid, mdata: state.mdata, msubKey: state.msubKey, label: label || slug, pushHistory: true }
       : null;
     state.mq = slug;
     state.mmid = 0;
@@ -2356,7 +2365,7 @@ details.table-view tr:hover { background: transparent; }
     state.mhistOpen = false;
     state.mhotOpen = false;
     if ($('m-input')) $('m-input').value = slug;
-    syncUrl(true);
+    if (!hasPrev) syncUrl(true);
     loadMarket(false);
   }
   function fmtCountdown(sec) {
@@ -2366,6 +2375,29 @@ details.table-view tr:hover { background: transparent; }
     var r = s % 60;
     var pad = function (n) { return (n < 10 ? '0' : '') + n; };
     return h > 0 ? (pad(h) + ':' + pad(m) + ':' + pad(r)) : (pad(m) + ':' + pad(r));
+  }
+  function marketHeadStatus(m, nowSec) {
+    if (m && m.resolved) return { cls: 'm-pill', text: '已结算' };
+    var ser = m && m.series;
+    if (ser && ser.step > 0) {
+      if (nowSec >= ser.window_end) return { cls: 'm-pill', text: '待结算' };
+      if (nowSec < ser.window_start) return { cls: 'm-pill pre', text: '盘前' };
+    }
+    return { cls: 'm-pill open', text: '进行中' };
+  }
+  function applySeriesPillPhase(pb, phase, active) {
+    pb.setAttribute('data-phase', phase);
+    pb.classList.toggle('past', phase === 'past' && !active);
+    var lab = pb.getAttribute('data-lab') || '';
+    pb.replaceChildren();
+    if (phase === 'live') {
+      var dot = el('span', 'm-sr-dot');
+      dot.setAttribute('aria-hidden', 'true');
+      pb.append(dot);
+    }
+    pb.append(document.createTextNode(lab));
+    if (phase === 'pre') pb.append(el('span', 'm-sr-tag pre', '盘前'));
+    else if (phase === 'past') pb.append(el('span', 'm-sr-tag', '已结'));
   }
   var seriesCdTimer = 0;
   function stopSeriesTimer() {
@@ -2392,6 +2424,23 @@ details.table-view tr:hover { background: transparent; }
     } else {
       cd.textContent = '本轮已结束';
     }
+    var headPill = $('m-head-pill');
+    if (headPill) {
+      var stInfo = marketHeadStatus(d.market, now);
+      headPill.className = stInfo.cls;
+      headPill.textContent = stInfo.text;
+    }
+    var pillsBox = $('m-series-pills');
+    if (pillsBox) {
+      Array.prototype.forEach.call(pillsBox.querySelectorAll('button[data-start]'), function (pb) {
+        var rStart = +pb.getAttribute('data-start');
+        var rEnd = +pb.getAttribute('data-end');
+        var phase = now >= rEnd ? 'past' : (now >= rStart ? 'live' : 'pre');
+        if (pb.getAttribute('data-phase') !== phase) {
+          applySeriesPillPhase(pb, phase, pb.getAttribute('aria-pressed') === 'true');
+        }
+      });
+    }
     var nextBtn = $('m-series-next');
     if (nextBtn) nextBtn.classList.toggle('next-ready', ended);
     var curBtn = $('m-series-cur');
@@ -2412,6 +2461,7 @@ details.table-view tr:hover { background: transparent; }
     state.mmob = 'all';
     state.mfilter = '';
     state.mdata = null;
+    state.mprevSnap = null;
     state.msubKey = '';
     state.merror = '';
     state.mhistOpen = false;
@@ -2620,6 +2670,10 @@ details.table-view tr:hover { background: transparent; }
         rows.push(row);
       });
     });
+    if (rows.length <= 1) {
+      toast('当前筛选下没有可导出的持有者数据');
+      return;
+    }
     var csv = '\uFEFF' + rows.map(function (r) { return r.map(csvCell).join(','); }).join('\r\n');
     var blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
     var url = URL.createObjectURL(blob);
@@ -2721,7 +2775,10 @@ details.table-view tr:hover { background: transparent; }
     var h = el('h2', 'm-head-title');
     var titleText = m.question || m.title || cat.title || ('#' + m.id);
     h.append(m.url ? link(m.url, titleText + ' ↗') : el('span', null, titleText));
-    h.append(el('span', 'm-pill' + (m.resolved ? '' : ' open'), m.resolved ? '已结算' : '进行中'));
+    var stInit = marketHeadStatus(m, Date.now() / 1000);
+    var headPill = el('span', stInit.cls, stInit.text);
+    headPill.id = 'm-head-pill';
+    h.append(headPill);
     info.append(h);
     var meta = el('div', 'm-meta');
     if (cat.title && cat.title !== titleText) meta.append(el('span', null, cat.title));
@@ -2830,24 +2887,19 @@ details.table-view tr:hover { background: transparent; }
       sBar.append(bPrev);
 
       var pills = el('div', 'm-series-pills');
+      pills.id = 'm-series-pills';
       (ser.rounds || []).forEach(function (r) {
         var active = r.slug === m.slug || Math.abs(r.start - ser.window_start) < 1;
-        var isPast = nowSec >= r.end;
-        var isLive = !isPast && nowSec >= r.start;
-        var isPre = nowSec < r.start;
-        var pb = el('button', isPast && !active ? 'past' : null);
+        var phase = nowSec >= r.end ? 'past' : (nowSec >= r.start ? 'live' : 'pre');
+        var labStr = roundFmt.format(new Date(r.start * 1000));
+        var pb = el('button');
         pb.type = 'button';
         pb.setAttribute('aria-pressed', active ? 'true' : 'false');
+        pb.setAttribute('data-start', String(r.start));
+        pb.setAttribute('data-end', String(r.end));
+        pb.setAttribute('data-lab', labStr);
         pb.title = fullFmt.format(new Date(r.start * 1000)) + ' – ' + roundFmt.format(new Date(r.end * 1000));
-        if (isLive) {
-          var dot = el('span', 'm-sr-dot');
-          dot.setAttribute('aria-hidden', 'true');
-          pb.append(dot);
-        }
-        var labStr = roundFmt.format(new Date(r.start * 1000));
-        pb.append(document.createTextNode(labStr));
-        if (isPre) pb.append(el('span', 'm-sr-tag pre', '盘前'));
-        else if (isPast) pb.append(el('span', 'm-sr-tag', '已结'));
+        applySeriesPillPhase(pb, phase, active);
         pb.addEventListener('click', function () {
           switchSeriesRound(r.slug, labStr + ' 轮次');
         });
@@ -2935,8 +2987,9 @@ details.table-view tr:hover { background: transparent; }
       box.append(prog);
     }
   }
-  function renderMarketSummary(sides, views) {
+  function renderMarketSummary(d, sides, views) {
     renderMetricBar();
+    var isRunning = !!(d && (d.state === 'running' || d.state === 'busy'));
     var grid = $('m-sum-grid');
     grid.replaceChildren();
     var mList = state.mmetrics.map(metricInfo);
@@ -2970,7 +3023,7 @@ details.table-view tr:hover { background: transparent; }
         var valEl = el('div', 'm-kpi-v ' + fv.cls, fv.text);
         if (fv.title) valEl.title = fv.title;
         cell.append(valEl);
-        var sub = ms.n ? (ms.pos + '盈 ' + ms.neg + '亏' + (ms.med != null ? ' · 中位 ' + signedCompact(ms.med) : '')) : '等待数据';
+        var sub = ms.n ? (ms.pos + '盈 ' + ms.neg + '亏' + (ms.med != null ? ' · 中位 ' + signedCompact(ms.med) : '')) : (isRunning ? '等待数据' : '暂无数据');
         var subEl = el('div', 'm-kpi-s', sub);
         if (ms.n) subEl.title = '已查到 ' + ms.n + ' 位持有者的盈亏（' + ms.pos + ' 盈 / ' + ms.neg + ' 亏）';
         cell.append(subEl);
@@ -3042,7 +3095,7 @@ details.table-view tr:hover { background: transparent; }
         }
       } else {
         sb1.classList.add('muted');
-        sb1.textContent = '统计中';
+        sb1.textContent = isRunning ? '统计中' : '暂无数据';
       }
       sh1.append(sb1);
       var tr1 = el('div', 'm-sig-track');
@@ -3358,9 +3411,24 @@ details.table-view tr:hover { background: transparent; }
     var sides = d.sides || [];
     var views = sides.map(computeSideView);
     renderMarketHead(d, sides, views);
-    renderMarketSummary(sides, views);
+    renderMarketSummary(d, sides, views);
     renderMarketMobTabs(sides, views);
     renderMarketSides(d, sides, views);
+  }
+  function restoreMarketSnap(errText) {
+    var snap = state.mprevSnap;
+    if (!snap) return false;
+    state.mprevSnap = null;
+    state.mq = snap.mq;
+    state.mmid = snap.mmid;
+    state.mdata = snap.mdata;
+    state.msubKey = snap.msubKey;
+    state.merror = '';
+    if ($('m-input')) $('m-input').value = snap.mq;
+    syncUrl(false);
+    renderMarket(state.mdata);
+    toast((snap.label ? snap.label + '：' : '') + (errText || '该轮次暂未开盘'));
+    return true;
   }
   function loadMarket(refresh) {
     clearTimeout(state.mtimer);
@@ -3382,30 +3450,21 @@ details.table-view tr:hover { background: transparent; }
     api('/api/market_holders', query).then(function (d) {
       if (seq !== state.mseq || state.view !== 'market') return;
       state.mloading = false;
-      if (d.state === 'error' && state.mprevSnap) {
-        var snap = state.mprevSnap;
+      if (d.state === 'error' && restoreMarketSnap(d.error)) return;
+      var shouldPush = false;
+      if (d.state !== 'busy') {
+        shouldPush = !!(state.mprevSnap && state.mprevSnap.pushHistory);
         state.mprevSnap = null;
-        state.mq = snap.mq;
-        state.mmid = snap.mmid;
-        state.mdata = snap.mdata;
-        state.msubKey = snap.msubKey;
-        state.merror = '';
-        if ($('m-input')) $('m-input').value = snap.mq;
-        syncUrl(false);
-        renderMarket(state.mdata);
-        toast((snap.label ? snap.label + '：' : '') + (d.error || '该轮次暂未开盘'));
-        return;
       }
-      state.mprevSnap = null;
       state.mdata = d;
       state.merror = '';
       if (d.market && d.market.id) {
         state.mmid = d.market.id;
-        if (d.market.series && d.market.slug && d.market.slug !== state.mq && !/^https?:\/\//i.test(state.mq)) {
+        if (d.market.series && d.market.slug && state.mq.toLowerCase().indexOf(d.market.slug.toLowerCase()) < 0) {
           state.mq = d.market.slug;
           if ($('m-input')) $('m-input').value = d.market.slug;
         }
-        syncUrl();
+        syncUrl(shouldPush);
         saveMarketHist(state.mq, d.market.id, d.market.title || d.market.question || (d.category && d.category.title));
       }
       renderMarket(d);
@@ -3417,6 +3476,8 @@ details.table-view tr:hover { background: transparent; }
     }).catch(function (e) {
       if (seq !== state.mseq || state.view !== 'market') return;
       state.mloading = false;
+      if (e.message && e.message.indexOf('登录') < 0 && restoreMarketSnap(e.message)) return;
+      state.mprevSnap = null;
       state.merror = e.message;
       renderMarket(state.mdata);
     });
@@ -3432,9 +3493,10 @@ details.table-view tr:hover { background: transparent; }
     }
     $('m-input').setCustomValidity('');
     var changed = q !== state.mq;
+    var fresh = changed || !state.mdata || state.mdata.state === 'error';
     state.mq = q;
     state.mprevSnap = null;
-    if (changed) {
+    if (fresh) {
       state.mmid = 0;
       state.mdata = null;
       state.msubKey = '';
@@ -3506,7 +3568,7 @@ details.table-view tr:hover { background: transparent; }
     if (this.value === 'h') {
       num.min = '1'; num.max = '24'; num.placeholder = '如 1 / 4 / 12';
     } else {
-      num.min = '2'; num.max = '365'; num.placeholder = '如 5 / 15 / 60';
+      num.min = '1'; num.max = '365'; num.placeholder = '如 5 / 15 / 60';
     }
     num.setCustomValidity('');
   });
@@ -3516,8 +3578,8 @@ details.table-view tr:hover { background: transparent; }
     var num = $('m-mp-num');
     var unit = $('m-mp-unit').value;
     var n = parseInt(num.value, 10);
-    if (!isFinite(n) || (unit === 'h' ? (n < 1 || n > 24) : (n < 1 || n > 3650))) {
-      num.setCustomValidity(unit === 'h' ? '请输入 1 到 24 小时' : '请输入 2 到 365 天');
+    if (!isFinite(n) || (unit === 'h' ? (n < 1 || n > 24) : (n < 1 || n > 365))) {
+      num.setCustomValidity(unit === 'h' ? '请输入 1 到 24 小时' : '请输入 1 到 365 天');
       num.reportValidity();
       return;
     }
@@ -4029,7 +4091,7 @@ details.table-view tr:hover { background: transparent; }
           var jb = el('button', 'm-jump', '分析');
           jb.type = 'button';
           jb.title = '在市场分析中查看两边持有者盈亏';
-          jb.addEventListener('click', function () { jumpToMarket(String(w.mid), w.mid); });
+          jb.addEventListener('click', function () { jumpToMarket(w.slug || String(w.mid), w.mid); });
           left.append(jb);
         }
         var meta = el('div', 't-meta');
@@ -4084,8 +4146,10 @@ details.table-view tr:hover { background: transparent; }
     var seq = ++state.traderSeq;
     state.opener = opener;
     state.inspectCtx = null;
-    $('d-title').textContent = shortAddr(addr);
-    watchName(addr, $('d-title'), 'title');
+    var initName = nameCache[(addr || '').toLowerCase()] || '';
+    $('d-title').textContent = initName || shortAddr(addr);
+    if (initName) $('d-title').setAttribute('data-name-for', addr.toLowerCase());
+    else watchName(addr, $('d-title'), 'title');
     $('d-sub').textContent = addr;
     $('d-body').replaceChildren(el('p', 'muted', '加载中…'));
     if (!dlg.open) dlg.showModal();
@@ -4309,6 +4373,7 @@ details.table-view tr:hover { background: transparent; }
     }, 150);
   });
 
+  if ($('m-input') && state.mq) $('m-input').value = state.mq;
   setView(state.view);
   syncUrl();
   load();

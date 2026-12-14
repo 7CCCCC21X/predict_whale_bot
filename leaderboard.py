@@ -3784,7 +3784,7 @@ class Board:
         else:
             prof = await asyncio.to_thread(profile_matches, wallet, rows)
             for w in prof["windows"]:
-                w["url"] = self._market_url(w.pop("slug"))
+                w["url"] = self._market_url(w.get("slug") or "")
             cp = prof.get("counterparty")
             if cp:
                 cp["name"] = self.name_of(cp["addr"])
@@ -5298,53 +5298,58 @@ class BoardServer:
             return await self._send(writer, 200, "text/html; charset=utf-8", body, head_only=head_only,
                                     encoding=enc, extra={"Content-Security-Policy": self.csp, **renew},
                                     cache="no-cache")
-        if path == "/api/board":
-            data = await self.board.board(
-                params.get("day") or None, params.get("group", "all"), params.get("sort", "pnl"),
-                _int_param(params.get("limit"), 100),
-            )
-            return await self._json(writer, data, gz_ok, head_only, extra=renew)
-        if path == "/api/trader":
-            day = params.get("day") or None
-            if day is not None and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
-                day = None
-            data = await self.board.trader_live(params.get("addr", ""), day)
-            if data is None:
-                return await self._json(writer, {"error": "bad address"}, gz_ok, head_only, status=400)
-            return await self._json(writer, data, gz_ok, head_only, extra=renew)
-        if path == "/api/anomalies":
-            data = await self.board.anomalies(_int_param(params.get("days"), 1), _int_param(params.get("limit"), 100))
-            return await self._json(writer, data, gz_ok, head_only, extra=renew)
-        if path == "/api/wash":
-            data = await self.board.wash(_int_param(params.get("days"), 1), _int_param(params.get("limit"), 30))
-            return await self._json(writer, data, gz_ok, head_only, extra=renew)
-        if path == "/api/inspect":
-            data = self.board.inspect(params.get("addr", "").strip(), refresh=params.get("refresh") == "1")
-            if data is None:
-                return await self._json(writer, {"error": "bad address"}, gz_ok, head_only, status=400)
-            return await self._json(writer, data, gz_ok, head_only, extra=renew)
-        if path == "/api/market_holders":
-            raw_mid = params.get("market_id") or params.get("mid") or ""
-            mid = _int_param(raw_mid, 0) if raw_mid else 0
-            data = await self.board.market_holders(
-                params.get("q", "").strip(),
-                market_id=mid if mid > 0 else None,
-                top=_int_param(params.get("top"), MARKET_DEFAULT_TOP),
-                refresh=params.get("refresh") == "1",
-                metrics=params.get("metrics") or None,
-            )
-            if data is None:
-                return await self._json(writer, {"error": "请输入 predict.fun 市场链接、slug 或市场 ID"},
-                                        gz_ok, head_only, status=400)
-            return await self._json(writer, data, gz_ok, head_only, extra=renew)
-        if path == "/api/hot_markets":
-            data = self.board.hot_markets(_int_param(params.get("limit"), 10))
-            return await self._json(writer, data, gz_ok, head_only, extra=renew)
-        if path == "/api/names":
-            # 网页上还显示短地址的那些：有名字了就回给它，没有的登记去查，网页过一两秒再来问
-            want = dict.fromkeys(a.strip().lower() for a in params.get("a", "").split(","))
-            addrs = [a for a in want if _ADDR_RE.fullmatch(a)][:NAMES_API_MAX]
-            return await self._json(writer, self.board.names_for(addrs), gz_ok, head_only, extra=renew)
+        if path.startswith("/api/"):
+            try:
+                if path == "/api/board":
+                    data = await self.board.board(
+                        params.get("day") or None, params.get("group", "all"), params.get("sort", "pnl"),
+                        _int_param(params.get("limit"), 100),
+                    )
+                    return await self._json(writer, data, gz_ok, head_only, extra=renew)
+                if path == "/api/trader":
+                    day = params.get("day") or None
+                    if day is not None and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+                        day = None
+                    data = await self.board.trader_live(params.get("addr", ""), day)
+                    if data is None:
+                        return await self._json(writer, {"error": "bad address"}, gz_ok, head_only, status=400)
+                    return await self._json(writer, data, gz_ok, head_only, extra=renew)
+                if path == "/api/anomalies":
+                    data = await self.board.anomalies(_int_param(params.get("days"), 1), _int_param(params.get("limit"), 100))
+                    return await self._json(writer, data, gz_ok, head_only, extra=renew)
+                if path == "/api/wash":
+                    data = await self.board.wash(_int_param(params.get("days"), 1), _int_param(params.get("limit"), 30))
+                    return await self._json(writer, data, gz_ok, head_only, extra=renew)
+                if path == "/api/inspect":
+                    data = self.board.inspect(params.get("addr", "").strip(), refresh=params.get("refresh") == "1")
+                    if data is None:
+                        return await self._json(writer, {"error": "bad address"}, gz_ok, head_only, status=400)
+                    return await self._json(writer, data, gz_ok, head_only, extra=renew)
+                if path == "/api/market_holders":
+                    raw_mid = params.get("market_id") or params.get("mid") or ""
+                    mid = _int_param(raw_mid, 0) if raw_mid else 0
+                    data = await self.board.market_holders(
+                        params.get("q", "").strip(),
+                        market_id=mid if mid > 0 else None,
+                        top=_int_param(params.get("top"), MARKET_DEFAULT_TOP),
+                        refresh=params.get("refresh") == "1",
+                        metrics=params.get("metrics") or None,
+                    )
+                    if data is None:
+                        return await self._json(writer, {"error": "请输入 predict.fun 市场链接、slug 或市场 ID"},
+                                                gz_ok, head_only, status=400)
+                    return await self._json(writer, data, gz_ok, head_only, extra=renew)
+                if path == "/api/hot_markets":
+                    data = self.board.hot_markets(_int_param(params.get("limit"), 10))
+                    return await self._json(writer, data, gz_ok, head_only, extra=renew)
+                if path == "/api/names":
+                    # 网页上还显示短地址的那些：有名字了就回给它，没有的登记去查，网页过一两秒再来问
+                    want = dict.fromkeys(a.strip().lower() for a in params.get("a", "").split(","))
+                    addrs = [a for a in want if _ADDR_RE.fullmatch(a)][:NAMES_API_MAX]
+                    return await self._json(writer, self.board.names_for(addrs), gz_ok, head_only, extra=renew)
+            except Exception:
+                LOG.warning("[board] 接口 %s 处理出错", path, exc_info=True)
+                return await self._json(writer, {"error": "服务器内部错误"}, gz_ok, head_only, status=500)
         return await self._send(writer, 404, "text/plain; charset=utf-8", b"not found", head_only=head_only)
 
     # ------------------------------------------------------------ 登录

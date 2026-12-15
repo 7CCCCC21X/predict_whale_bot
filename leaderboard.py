@@ -1016,6 +1016,9 @@ def _clean_sub_title(title: str, group_key: str) -> str:
     return s[:120] or title[:120]
 
 
+_SIGNED_NUM_RE = re.compile(r"[+-]\s*\d+(?:\.\d+)?")
+
+
 def _format_spread_outcomes(mkt: Dict[str, Any], outcomes: List[Dict[str, Any]]) -> None:
     """让分盘接口的选项名常只有队名缩写（如 FIO / BOL），补上 -1.5 / +1.5 方便一眼分辨哪边让球。"""
     mt = str(mkt.get("marketType") or "").upper()
@@ -1028,9 +1031,9 @@ def _format_spread_outcomes(mkt: Dict[str, Any], outcomes: List[Dict[str, Any]])
     b_tag = f"{-line:+g}"
     n0 = outcomes[0]["name"]
     n1 = outcomes[1]["name"]
-    if a_tag not in n0 and f"{abs(line):g}" not in n0:
+    if not _SIGNED_NUM_RE.search(n0):
         outcomes[0]["name"] = f"{n0} {a_tag}"[:80]
-    if b_tag not in n1 and f"{abs(line):g}" not in n1:
+    if not _SIGNED_NUM_RE.search(n1):
         outcomes[1]["name"] = f"{n1} {b_tag}"[:80]
 
 
@@ -4208,9 +4211,7 @@ class Board:
                         err = cand_err
             if cat is None:
                 if err == "404" and _MARKET_ID_RE.fullmatch(val):
-                    mkt, err2 = await self._fetch_market_detail(int(val), refresh=refresh)
-                    if mkt is None:
-                        return None, None, err2 or "未找到该市场"
+                    kind = "id"
                 elif err == "404":
                     st_m = _SLUG_TS_RE.search(val)
                     if (st_m and _SERIES_RE.match(val[:st_m.start()])) or _SERIES_RE.fullmatch(val):
@@ -4237,7 +4238,7 @@ class Board:
                     return None, None, "该页面下没有可分析的子市场"
                 detail, _ = await self._fetch_market_detail(int(chosen["id"]), refresh=refresh)
                 mkt = detail if detail is not None else chosen
-        else:
+        if kind != "slug":
             mkt, err = await self._fetch_market_detail(int(val), refresh=refresh)
             if mkt is None:
                 return None, None, err or "未找到该市场"
@@ -4357,6 +4358,8 @@ class Board:
             "holders_count": int(cat_stats["holdersCount"]) if isinstance(cat_stats.get("holdersCount"), (int, float)) else None,
             "markets": sub_markets,
         }
+        # 多子盘口赛事不要拿主分类（胜负盘）的成交额/流动性去兜底某个 0 成交的子盘口
+        use_cat_stats = len(sub_markets) <= 1
         mkt_info = {
             "id": mid,
             "title": " ".join(str(mkt.get("title") or mkt.get("question") or f"#{mid}").split())[:160],
@@ -4369,9 +4372,9 @@ class Board:
             "live_from": live_from,
             "live_kind": live_kind,
             "series": s_meta,
-            "volume_total": _first_float(mkt_stats.get("volumeTotalUsd"), cat_stats.get("volumeTotalUsd")),
-            "volume_24h": _first_float(mkt_stats.get("volume24hUsd"), cat_stats.get("volume24hUsd")),
-            "liquidity": _first_float(mkt_stats.get("totalLiquidityUsd"), cat_stats.get("totalLiquidityUsd")),
+            "volume_total": _first_float(mkt_stats.get("volumeTotalUsd"), cat_stats.get("volumeTotalUsd") if use_cat_stats else None),
+            "volume_24h": _first_float(mkt_stats.get("volume24hUsd"), cat_stats.get("volume24hUsd") if use_cat_stats else None),
+            "liquidity": _first_float(mkt_stats.get("totalLiquidityUsd"), cat_stats.get("totalLiquidityUsd") if use_cat_stats else None),
             "outcomes": outcomes,
         }
         return cat_info, mkt_info, ""

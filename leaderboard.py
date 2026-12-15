@@ -873,6 +873,204 @@ def _first_float(*values: Any) -> Optional[float]:
     return None
 
 
+# Predict.fun 体育赛事把让分盘/大小球/半场/角球/精确比分等拆成带 parentSlug 的子分类，
+# 命名遵循 {parent_slug}-{suffix}；解析任意主分类或子分类时自动合并展示。
+_SPORTS_CHILD_SUFFIXES: Tuple[str, ...] = (
+    "-more-markets",
+    "-halftime-result",
+    "-second-half-result",
+    "-first-to-score",
+    "-total-corners",
+    "-exact-score",
+    "-player-props",
+)
+
+# MarketType -> (分组 key, 中文分组名, 排序权重)
+_MARKET_TYPE_GROUPS: Dict[str, Tuple[str, str, int]] = {
+    "SPORTS_MONEYLINE": ("moneyline", "胜负盘", 10),
+    "SPORTS_SPREADS": ("spreads", "让分盘", 20),
+    "SPORTS_SPREAD": ("spreads", "让分盘", 20),
+    "SPORTS_MAP_HANDICAP": ("spreads", "地图让分", 20),
+    "SPORTS_ROUND_HANDICAP": ("spreads", "回合让分", 20),
+    "SPORTS_CHILD_MONEYLINE": ("games", "单局胜负", 25),
+    "SPORTS_TOTALS": ("totals", "总进球 / 总分", 30),
+    "SPORTS_ROUND_TOTALS": ("totals", "总回合数", 30),
+    "SPORTS_TEAM_TOTALS": ("team_totals", "球队总分", 35),
+    "SPORTS_BOTH_TEAMS_TO_SCORE": ("btts", "双方均进球", 40),
+    "SPORTS_HALFTIME_RESULT": ("halftime", "半场结果", 50),
+    "SPORTS_HALF": ("halftime", "半场结果", 50),
+    "SPORTS_FIRST_HALF_TOTALS": ("halftime", "半场盘口", 50),
+    "SPORTS_FIRST_HALF_TEAM_TOTALS": ("halftime", "半场盘口", 50),
+    "SPORTS_BOTH_TEAMS_TO_SCORE_FIRST_HALF": ("halftime", "半场盘口", 50),
+    "SPORTS_SECOND_HALF_RESULT": ("second_half", "下半场", 55),
+    "SPORTS_SECOND_HALF_TOTALS": ("second_half", "下半场", 55),
+    "SPORTS_SECOND_HALF_TEAM_TOTALS": ("second_half", "下半场", 55),
+    "SPORTS_BOTH_TEAMS_TO_SCORE_SECOND_HALF": ("second_half", "下半场", 55),
+    "SPORTS_FIRST_TO_SCORE": ("first_score", "首先进球", 60),
+    "SPORTS_FIRST_BLOOD_GAME": ("props", "单局事件", 65),
+    "SPORTS_KILL_OVER_UNDER_GAME": ("props", "击杀大小", 66),
+    "SPORTS_TOTAL_CORNERS": ("corners", "角球", 70),
+    "SPORTS_TEAM_TOTAL_CORNERS": ("corners", "角球", 70),
+    "SPORTS_CORNERS_ODD_EVEN": ("corners", "角球", 70),
+    "SPORTS_FIRST_HALF_TOTAL_CORNERS": ("corners", "角球", 70),
+    "SPORTS_SECOND_HALF_TOTAL_CORNERS": ("corners", "角球", 70),
+    "SPORTS_FIRST_CORNER": ("corners", "角球", 70),
+    "SPORTS_TEAM_TO_ADVANCE": ("special", "晋级 / 加时", 75),
+    "SPORTS_EXTRA_TIME": ("special", "晋级 / 加时", 75),
+    "SPORTS_PENALTY_SHOOTOUT": ("special", "晋级 / 加时", 75),
+    "SPORTS_RACE_TO_POINTS": ("special", "赛程特殊", 76),
+    "SPORTS_ODD_EVEN": ("special", "单双", 77),
+    "SPORTS_EXACT_SCORE": ("exact_score", "精确比分", 80),
+    "SPORTS_PLAYER_GOALS": ("players", "球员数据", 85),
+    "SPORTS_PLAYER_ASSISTS": ("players", "球员数据", 85),
+    "SPORTS_PLAYER_GOALS_PLUS_ASSISTS": ("players", "球员数据", 85),
+    "SPORTS_PLAYER_SHOTS": ("players", "球员数据", 85),
+    "SPORTS_PLAYER_SHOTS_ON_TARGET": ("players", "球员数据", 85),
+    "SPORTS_PLAYER_GOALKEEPER_SAVES": ("players", "球员数据", 85),
+    "SPORTS_ANYTIME_TOUCHDOWNS": ("players", "球员数据", 85),
+}
+
+_VARIANT_GROUPS: Dict[str, Tuple[str, str, int]] = {
+    "SPORTS_HALFTIME_RESULT": ("halftime", "半场结果", 50),
+    "SPORTS_SECOND_HALF_RESULT": ("second_half", "下半场", 55),
+    "SPORTS_FIRST_TO_SCORE": ("first_score", "首先进球", 60),
+    "SPORTS_TOTAL_CORNERS": ("corners", "角球", 70),
+    "SPORTS_EXACT_SCORE": ("exact_score", "精确比分", 80),
+    "SPORTS_PROPS": ("props", "更多盘口", 90),
+}
+
+_SUFFIX_GROUPS: Dict[str, Tuple[str, str, int]] = {
+    "-halftime-result": ("halftime", "半场结果", 50),
+    "-second-half-result": ("second_half", "下半场", 55),
+    "-first-to-score": ("first_score", "首先进球", 60),
+    "-total-corners": ("corners", "角球", 70),
+    "-exact-score": ("exact_score", "精确比分", 80),
+    "-player-props": ("players", "球员数据", 85),
+    "-more-markets": ("props", "更多盘口", 90),
+}
+
+_SPREAD_TYPES = frozenset(("SPORTS_SPREADS", "SPORTS_SPREAD", "SPORTS_MAP_HANDICAP", "SPORTS_ROUND_HANDICAP"))
+
+
+def _is_sports_fixture_cat(cat: Optional[Dict[str, Any]]) -> bool:
+    """判断分类是否为体育/电竞单场赛事（可能挂载让分、大小球、角球等关联子分类）。"""
+    if not isinstance(cat, dict):
+        return False
+    if str(cat.get("parentSlug") or "").strip():
+        return True
+    var = str(cat.get("marketVariant") or "").upper()
+    if var.startswith(("SPORTS_", "ESPORTS_")):
+        return True
+    vd = cat.get("variantDetails")
+    if isinstance(vd, dict) and isinstance(vd.get("sports"), dict):
+        return True
+    if isinstance(cat.get("teams"), list) and cat["teams"]:
+        return True
+    slug = str(cat.get("slug") or "").strip().lower()
+    return any(slug.endswith(suf) for suf in _SPORTS_CHILD_SUFFIXES)
+
+
+def _parent_slug_of_cat(cat: Dict[str, Any]) -> str:
+    """提取赛事主分类 slug：优先 parentSlug，否则剥离已知子分类后缀。"""
+    ps = str(cat.get("parentSlug") or "").strip()
+    if ps:
+        return ps
+    slug = str(cat.get("slug") or "").strip()
+    low = slug.lower()
+    for suf in _SPORTS_CHILD_SUFFIXES:
+        if low.endswith(suf) and len(slug) > len(suf):
+            return slug[:-len(suf)]
+    return slug
+
+
+def _sports_line(item: Dict[str, Any]) -> Optional[float]:
+    vd = item.get("variantDetails")
+    if isinstance(vd, dict) and isinstance(vd.get("sports"), dict):
+        return _plain_float(vd["sports"].get("line"))
+    return None
+
+
+def _sub_market_group(item: Dict[str, Any], cat_variant: str = "", cat_slug: str = "") -> Tuple[str, str, int]:
+    """返回子市场所属盘口分组 (key, 中文标签, 排序权重)；非体育盘口返回 ('', '', 100)。"""
+    mt = str(item.get("marketType") or "").upper()
+    if mt in _MARKET_TYPE_GROUPS:
+        return _MARKET_TYPE_GROUPS[mt]
+    cv = str(cat_variant or item.get("marketVariant") or "").upper()
+    if cv in _VARIANT_GROUPS:
+        return _VARIANT_GROUPS[cv]
+    low_slug = str(cat_slug or item.get("categorySlug") or "").lower()
+    for suf, info in _SUFFIX_GROUPS.items():
+        if low_slug.endswith(suf):
+            return info
+    if cv.startswith(("SPORTS_", "ESPORTS_")):
+        return ("moneyline", "胜负盘", 10)
+    return ("", "", 100)
+
+
+def _clean_sub_title(title: str, group_key: str) -> str:
+    s = " ".join(title.split())
+    if group_key == "corners":
+        s = re.sub(r"^Total\s+Corners\s*:\s*", "", s, flags=re.I)
+    elif group_key == "spreads":
+        s = re.sub(r"^Spread\s*:\s*", "", s, flags=re.I)
+    return s[:120] or title[:120]
+
+
+def _format_spread_outcomes(mkt: Dict[str, Any], outcomes: List[Dict[str, Any]]) -> None:
+    """让分盘接口的选项名常只有队名缩写（如 FIO / BOL），补上 -1.5 / +1.5 方便一眼分辨哪边让球。"""
+    mt = str(mkt.get("marketType") or "").upper()
+    if mt not in _SPREAD_TYPES or len(outcomes) != 2:
+        return
+    line = _sports_line(mkt)
+    if line is None or line == 0:
+        return
+    a_tag = f"{line:+g}"
+    b_tag = f"{-line:+g}"
+    n0 = outcomes[0]["name"]
+    n1 = outcomes[1]["name"]
+    if a_tag not in n0 and f"{abs(line):g}" not in n0:
+        outcomes[0]["name"] = f"{n0} {a_tag}"[:80]
+    if b_tag not in n1 and f"{abs(line):g}" not in n1:
+        outcomes[1]["name"] = f"{n1} {b_tag}"[:80]
+
+
+def _sort_sub_markets(sub_markets: List[Dict[str, Any]], team_groups: List[List[str]]) -> List[Dict[str, Any]]:
+    """按官方盘口顺序整理子市场：大组顺序 -> 让分按主队(深到浅)+客队(浅到深) -> 大小球/角球按盘口升序。"""
+    team_rank: Dict[str, int] = {}
+    for idx, aliases in enumerate(team_groups):
+        for a in aliases:
+            k = a.strip().lower()
+            if k and k not in team_rank:
+                team_rank[k] = idx
+
+    def _key(pair: Tuple[int, Dict[str, Any]]) -> Tuple[Any, ...]:
+        orig_idx, sm = pair
+        g_ord = int(sm.get("group_order") or 100)
+        gk = sm.get("group") or ""
+        line = sm.get("line")
+        if gk == "spreads" and isinstance(line, (int, float)):
+            outs = sm.get("outcomes") or []
+            t0 = str(outs[0] if outs else "").strip().lower()
+            t_idx = team_rank.get(t0)
+            if t_idx is None:
+                # 退化按标题匹配队名顺序
+                low_t = str(sm.get("title") or "").lower()
+                for tk, ti in team_rank.items():
+                    if tk and tk in low_t:
+                        t_idx = ti
+                        break
+            if t_idx is None:
+                t_idx = 0 if orig_idx % 2 == 0 else 1
+            # 主队从 -5.5 到 -1.5（line 升序），客队从 -1.5 到 -5.5（-line 升序），与官方横向条一致
+            line_key = float(line) if t_idx == 0 else -float(line)
+            return (g_ord, t_idx, line_key, orig_idx)
+        if gk in ("totals", "corners", "team_totals") and isinstance(line, (int, float)):
+            return (g_ord, 0, float(line), orig_idx)
+        return (g_ord, 0, 0.0, orig_idx)
+
+    return [sm for _, sm in sorted(enumerate(sub_markets), key=_key)]
+
+
 MARKET_DEFAULT_METRICS: Tuple[str, ...] = ("all", "1d", "7d")
 MARKET_MAX_METRICS = 6
 _METRIC_H_RE = re.compile(r"^(\d+)h$")
@@ -1713,6 +1911,7 @@ class Board:
         self._inspect_starts: Deque[float] = deque()
         # 市场持有者分析缓存与任务
         self._market_cat_cache: "OrderedDict[str, Tuple[float, Dict[str, Any]]]" = OrderedDict()
+        self._market_siblings_cache: "OrderedDict[str, Tuple[float, Dict[str, Any], List[Dict[str, Any]]]]" = OrderedDict()
         self._market_detail_cache: "OrderedDict[int, Tuple[float, Dict[str, Any]]]" = OrderedDict()
         self._market_states: "OrderedDict[int, Dict[str, Any]]" = OrderedDict()
         self._market_jobs: Dict[int, "asyncio.Task[None]"] = {}
@@ -3889,9 +4088,68 @@ class Board:
             return None, "未找到该市场"
         self._market_cat_cache[key] = (time.time(), data)
         self._market_cat_cache.move_to_end(key)
-        while len(self._market_cat_cache) > 64:
+        while len(self._market_cat_cache) > 128:
             self._market_cat_cache.popitem(last=False)
         return data, ""
+
+    async def _fetch_sports_siblings(
+        self, cat: Dict[str, Any], refresh: bool = False,
+    ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        """对体育/电竞单场赛事自动探测主分类及全部关联子分类（让分、大小球、半场、角球、精确比分等），并做 5 分钟缓存。"""
+        if not _is_sports_fixture_cat(cat):
+            return cat, [cat]
+        cur_slug = str(cat.get("slug") or "").strip()
+        parent_slug = _parent_slug_of_cat(cat)
+        if not parent_slug:
+            return cat, [cat]
+        cache_key = parent_slug.lower()
+        now = time.time()
+        if not refresh:
+            hit = self._market_siblings_cache.get(cache_key)
+            if hit is not None and now - hit[0] < MARKET_TTL_SEC:
+                self._market_siblings_cache.move_to_end(cache_key)
+                return hit[1], hit[2]
+
+        probe_slugs: List[str] = []
+        if cur_slug.lower() != cache_key:
+            probe_slugs.append(parent_slug)
+        for suf in _SPORTS_CHILD_SUFFIXES:
+            cand = f"{parent_slug}{suf}"
+            if cand.lower() != cur_slug.lower():
+                probe_slugs.append(cand)
+
+        results = await asyncio.gather(
+            *(self._fetch_category_data(s, refresh=refresh) for s in probe_slugs),
+            return_exceptions=True,
+        )
+        found: Dict[str, Dict[str, Any]] = {}
+        if cur_slug:
+            found[cur_slug.lower()] = cat
+        had_transient_err = False
+        for s, res in zip(probe_slugs, results):
+            if isinstance(res, BaseException):
+                had_transient_err = True
+                continue
+            cdata, cerr = res
+            if cdata is not None:
+                cslug = str(cdata.get("slug") or s).strip().lower()
+                found[cslug] = cdata
+            elif cerr and cerr != "404":
+                had_transient_err = True
+
+        parent_cat = found.get(cache_key) or cat
+        ordered: List[Dict[str, Any]] = []
+        seen_slugs: "set[str]" = set()
+        for s in (parent_slug, *(f"{parent_slug}{suf}" for suf in _SPORTS_CHILD_SUFFIXES), cur_slug):
+            sk = s.lower()
+            if sk and sk not in seen_slugs and sk in found:
+                seen_slugs.add(sk)
+                ordered.append(found[sk])
+        if not ordered:
+            ordered = [parent_cat]
+        if not had_transient_err:
+            self._cache_lru(self._market_siblings_cache, cache_key, (time.time(), parent_cat, ordered), 64)
+        return parent_cat, ordered
 
     async def _fetch_market_detail(self, market_id: int, refresh: bool = False) -> Tuple[Optional[Dict[str, Any]], str]:
         mid = int(market_id)
@@ -3929,6 +4187,8 @@ class Board:
         kind, val, opt_mid = parsed
         want_mid = market_id if market_id is not None and market_id > 0 else opt_mid
         cat: Optional[Dict[str, Any]] = None
+        parent_cat: Optional[Dict[str, Any]] = None
+        all_cats: List[Dict[str, Any]] = []
         mkt: Optional[Dict[str, Any]] = None
 
         if kind == "slug":
@@ -3959,7 +4219,20 @@ class Board:
                 else:
                     return None, None, err
             else:
-                chosen = self._pick_default_market(cat.get("markets") or [], want_mid)
+                parent_cat, all_cats = await self._fetch_sports_siblings(cat, refresh=refresh)
+                merged_mkts: List[Dict[str, Any]] = []
+                seen_mids: "set[int]" = set()
+                for c_obj in all_cats:
+                    for item in (c_obj.get("markets") or []):
+                        if isinstance(item, dict) and item.get("id") is not None:
+                            imid = int(item["id"])
+                            if imid not in seen_mids:
+                                seen_mids.add(imid)
+                                merged_mkts.append(item)
+                if want_mid is not None:
+                    chosen = self._pick_default_market(merged_mkts, want_mid)
+                else:
+                    chosen = self._pick_default_market(cat.get("markets") or merged_mkts, None)
                 if chosen is None:
                     return None, None, "该页面下没有可分析的子市场"
                 detail, _ = await self._fetch_market_detail(int(chosen["id"]), refresh=refresh)
@@ -3971,23 +4244,59 @@ class Board:
             cslug = str(mkt.get("categorySlug") or "").strip()
             if cslug:
                 cat, _ = await self._fetch_category_data(cslug, refresh=refresh)
-                if cat is not None and want_mid is not None and int(mkt["id"]) != want_mid:
-                    chosen = self._pick_default_market(cat.get("markets") or [], want_mid)
-                    if chosen is not None:
-                        detail, _ = await self._fetch_market_detail(int(chosen["id"]), refresh=refresh)
-                        mkt = detail if detail is not None else chosen
+                if cat is not None:
+                    parent_cat, all_cats = await self._fetch_sports_siblings(cat, refresh=refresh)
+                    if want_mid is not None and int(mkt["id"]) != want_mid:
+                        merged_mkts = []
+                        seen_mids = set()
+                        for c_obj in all_cats:
+                            for item in (c_obj.get("markets") or []):
+                                if isinstance(item, dict) and item.get("id") is not None:
+                                    imid = int(item["id"])
+                                    if imid not in seen_mids:
+                                        seen_mids.add(imid)
+                                        merged_mkts.append(item)
+                        chosen = self._pick_default_market(merged_mkts, want_mid)
+                        if chosen is not None:
+                            detail, _ = await self._fetch_market_detail(int(chosen["id"]), refresh=refresh)
+                            mkt = detail if detail is not None else chosen
 
         assert mkt is not None
         mid = int(mkt["id"])
-        slug = str((cat or {}).get("slug") or mkt.get("categorySlug") or "").strip()
-        cat_stats = (cat or {}).get("stats") if isinstance((cat or {}).get("stats"), dict) else {}
+        base_cat = parent_cat or cat
+        slug = str((base_cat or {}).get("slug") or mkt.get("categorySlug") or "").strip()
+        cat_stats = (base_cat or {}).get("stats") if isinstance((base_cat or {}).get("stats"), dict) else {}
         mkt_stats = mkt.get("stats") if isinstance(mkt.get("stats"), dict) else {}
 
-        sub_markets = []
-        raw_list = (cat.get("markets") if isinstance(cat, dict) else None) or [mkt]
-        for item in raw_list:
-            if not isinstance(item, dict) or item.get("id") is None:
-                continue
+        # 提取主客队顺序，供让分盘按主队/客队分组排序
+        team_groups: List[List[str]] = []
+        if isinstance(base_cat, dict):
+            raw_teams = ((base_cat.get("variantDetails") or {}).get("sports") or {}).get("teams") or base_cat.get("teams") or []
+            if isinstance(raw_teams, list):
+                for tm in raw_teams:
+                    if isinstance(tm, dict):
+                        aliases = [str(tm.get(tk) or "").strip() for tk in ("abbreviation", "alias", "name")]
+                        aliases = [a for a in aliases if a]
+                        if aliases:
+                            team_groups.append(aliases)
+
+        raw_entries: List[Tuple[Dict[str, Any], str, str]] = []
+        seen_sub: "set[int]" = set()
+        if all_cats:
+            for c_obj in all_cats:
+                cv = str(c_obj.get("marketVariant") or "")
+                cs = str(c_obj.get("slug") or "")
+                for item in (c_obj.get("markets") or []):
+                    if isinstance(item, dict) and item.get("id") is not None:
+                        imid = int(item["id"])
+                        if imid not in seen_sub:
+                            seen_sub.add(imid)
+                            raw_entries.append((item, cv, cs))
+        if mid not in seen_sub:
+            raw_entries.append((mkt, str((cat or {}).get("marketVariant") or mkt.get("marketVariant") or ""), str(mkt.get("categorySlug") or slug)))
+
+        sub_markets: List[Dict[str, Any]] = []
+        for item, cv, cs in raw_entries:
             item_outs = [o for o in (item.get("outcomes") or []) if isinstance(o, dict)]
             outs = [str(o.get("name") or "") for o in item_outs]
             yes_price = self._outcome_price(item_outs[0]) if item_outs else None
@@ -3995,16 +4304,25 @@ class Board:
             item_resolved = item_status == "RESOLVED" or any(
                 str(o.get("status") or "").upper() in ("WON", "LOST") for o in item_outs
             )
+            gk, glab, gord = _sub_market_group(item, cv, cs)
+            raw_title = " ".join(str(item.get("title") or item.get("question") or f"#{item['id']}").split())[:120]
             sub_markets.append({
                 "id": int(item["id"]),
-                "title": " ".join(str(item.get("title") or item.get("question") or f"#{item['id']}").split())[:120],
+                "title": _clean_sub_title(raw_title, gk) if gk else raw_title,
                 "question": " ".join(str(item.get("question") or item.get("title") or "").split())[:180],
                 "status": item_status,
                 "trading_status": str(item.get("tradingStatus") or ""),
                 "resolved": item_resolved,
                 "yes_price": yes_price,
                 "outcomes": outs,
+                "market_type": str(item.get("marketType") or ""),
+                "group": gk,
+                "group_label": glab,
+                "group_order": gord,
+                "line": _sports_line(item),
             })
+        if len(sub_markets) > 1 and any(sm["group"] for sm in sub_markets):
+            sub_markets = _sort_sub_markets(sub_markets, team_groups)
 
         outcomes = []
         for idx, o in enumerate(mkt.get("outcomes") or []):
@@ -4020,12 +4338,13 @@ class Board:
                 "status": str(o["status"]).upper() if o.get("status") else None,
                 "price": self._outcome_price(o),
             })
+        _format_spread_outcomes(mkt, outcomes)
 
         status_u = str(mkt.get("status") or "").upper()
         resolved = status_u == "RESOLVED" or any(o["status"] in ("WON", "LOST") for o in outcomes)
-        mkt_with_series = {**mkt, "seriesSlug": mkt.get("seriesSlug") or (cat or {}).get("seriesSlug") or ""}
-        m_group, _, _ = classify_market(mkt_with_series, (cat or {}).get("tags"))
-        cat_starts_at = _cat_start_ts(cat)
+        mkt_with_series = {**mkt, "seriesSlug": mkt.get("seriesSlug") or (base_cat or {}).get("seriesSlug") or ""}
+        m_group, _, _ = classify_market(mkt_with_series, (base_cat or {}).get("tags"))
+        cat_starts_at = _cat_start_ts(base_cat)
         s_meta = series_meta(mkt_with_series, slug)
         live_from = market_live_from(mkt_with_series, group=m_group, cat_starts_at=cat_starts_at)
         live_kind = market_live_kind(mkt_with_series, group=m_group)
@@ -4034,7 +4353,7 @@ class Board:
             live_kind = "window"
         cat_info = {
             "slug": slug,
-            "title": " ".join(str((cat or {}).get("title") or mkt.get("question") or mkt.get("title") or f"#{mid}").split())[:160],
+            "title": " ".join(str((base_cat or {}).get("title") or mkt.get("question") or mkt.get("title") or f"#{mid}").split())[:160],
             "holders_count": int(cat_stats["holdersCount"]) if isinstance(cat_stats.get("holdersCount"), (int, float)) else None,
             "markets": sub_markets,
         }

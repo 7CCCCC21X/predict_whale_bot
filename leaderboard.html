@@ -505,6 +505,28 @@ details.table-view tr:hover { background: transparent; }
 .m-sub-pills button[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: var(--surface); font-weight: 600; }
 .m-sub-pills button.settled { opacity: 0.62; }
 .m-sub-p { margin-left: 5px; font-variant-numeric: tabular-nums; opacity: 0.78; font-weight: 600; }
+.m-sub-wrap { margin-top: 11px; padding-top: 10px; border-top: 1px solid var(--grid); }
+.m-sub-tabs {
+  display: flex; flex-wrap: nowrap; overflow-x: auto; gap: 2px 14px;
+  border-bottom: 1px solid var(--grid); margin-bottom: 9px; scrollbar-width: none;
+}
+.m-sub-tabs::-webkit-scrollbar { display: none; }
+.m-sub-tab {
+  position: relative; display: inline-flex; align-items: center; gap: 5px; flex: none;
+  padding: 2px 2px 8px; border: 0; background: transparent; color: var(--ink-2);
+  font-size: 13px; font-weight: 550; cursor: pointer; white-space: nowrap;
+  transition: color 0.15s;
+}
+.m-sub-tab:hover { color: var(--ink); }
+.m-sub-tab[aria-selected="true"] { color: var(--ink); font-weight: 700; }
+.m-sub-tab[aria-selected="true"]::after {
+  content: ''; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px;
+  background: var(--ink); border-radius: 2px;
+}
+.m-sub-cnt { font-size: 11px; font-weight: 500; color: var(--ink-2); opacity: 0.82; font-variant-numeric: tabular-nums; }
+.m-sub-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex: none; }
+.m-sub-wrap .m-sub-pills { margin-top: 0; padding-top: 0; border-top: 0; }
+.m-sub-pills.many { max-height: 124px; overflow-y: auto; padding-right: 4px; align-content: flex-start; }
 .m-series-bar {
   display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
   margin-top: 11px; padding-top: 10px; border-top: 1px solid var(--grid);
@@ -1331,7 +1353,7 @@ details.table-view tr:hover { background: transparent; }
     mpf: init.mpf, mmin: init.mmin, mnodual: init.mnodual,
     mfilter: '', mhistOpen: false, mhotOpen: false, mctrlOpen: false, mmetricOpen: false, mloading: false,
     mhot: null, mhotLoaded: false,
-    mmob: 'all', mdata: null, mseq: 0, mtimer: 0, merror: '', msubKey: '',
+    mmob: 'all', mdata: null, mseq: 0, mtimer: 0, merror: '', msubKey: '', msubGrp: '',
     inspectCtx: null
   };
   var ADDR_RE = /^0x[0-9a-fA-F]{40}$/;
@@ -1598,7 +1620,7 @@ details.table-view tr:hover { background: transparent; }
     state.msort = u.msort; state.mdir = u.mdir; state.mpf = u.mpf;
     state.mmin = u.mmin; state.mnodual = u.mnodual;
     if (marketChanged) {
-      state.mmob = 'all'; state.mfilter = ''; state.mdata = null; state.msubKey = '';
+      state.mmob = 'all'; state.mfilter = ''; state.mdata = null; state.msubKey = ''; state.msubGrp = '';
       if ($('m-input')) $('m-input').value = state.mq;
     }
     state.mprevSnap = null; state.merror = '';
@@ -2256,6 +2278,7 @@ details.table-view tr:hover { background: transparent; }
     state.mprevSnap = null;
     state.merror = '';
     state.msubKey = '';
+    state.msubGrp = '';
     state.mhistOpen = false;
     state.mhotOpen = false;
     $('m-input').value = item.q;
@@ -2344,6 +2367,7 @@ details.table-view tr:hover { background: transparent; }
     state.mmob = 'all';
     state.mdata = null;
     state.mprevSnap = null;
+    state.msubGrp = '';
     state.merror = '';
     syncUrl(true);
     loadMarket(false);
@@ -2361,6 +2385,7 @@ details.table-view tr:hover { background: transparent; }
     state.mmob = 'all';
     state.mdata = null;
     state.msubKey = '';
+    state.msubGrp = '';
     state.merror = '';
     state.mhistOpen = false;
     state.mhotOpen = false;
@@ -2463,6 +2488,7 @@ details.table-view tr:hover { background: transparent; }
     state.mdata = null;
     state.mprevSnap = null;
     state.msubKey = '';
+    state.msubGrp = '';
     state.merror = '';
     state.mhistOpen = false;
     state.mhotOpen = false;
@@ -2733,10 +2759,31 @@ details.table-view tr:hover { background: transparent; }
     msgs.forEach(function (m) { box.append(el('p', m[1], m[0])); });
     box.hidden = !msgs.length;
   }
+  function groupSubMarkets(subs) {
+    if (!subs || subs.length < 2) return null;
+    var hasAny = subs.some(function (sm) { return !!sm.group; });
+    if (!hasAny) return null;
+    var map = {};
+    var list = [];
+    subs.forEach(function (sm) {
+      var gk = sm.group || 'other';
+      if (!map[gk]) {
+        map[gk] = { key: gk, label: sm.group_label || '其它盘口', order: sm.group_order != null ? sm.group_order : 99, items: [] };
+        list.push(map[gk]);
+      }
+      map[gk].items.push(sm);
+    });
+    if (list.length < 2) return null;
+    var hasMulti = list.some(function (g) { return g.items.length >= 2; });
+    if (!hasMulti && subs.length <= 6) return null;
+    list.sort(function (a, b) { return a.order - b.order; });
+    return list;
+  }
   function renderMarketSubSelect(d) {
     var sel = $('m-sub');
     var markets = (d && d.category && d.category.markets) || [];
-    if (markets.length <= 1) {
+    var grouped = groupSubMarkets(markets);
+    if (markets.length <= 1 || grouped) {
       sel.hidden = true;
       state.msubKey = '';
       return;
@@ -2760,7 +2807,7 @@ details.table-view tr:hover { background: transparent; }
       });
     }
     if (d.market && d.market.id) sel.value = String(d.market.id);
-    // 2–8 个子市场直接在卡片里用快捷标签切换，> 8 个用顶部下拉框
+    // 2–8 个子市场直接在卡片里用快捷标签切换，> 8 个无分组子市场用顶部下拉框
     sel.hidden = markets.length <= 8;
   }
   function renderMarketHead(d, sides, views) {
@@ -2939,26 +2986,78 @@ details.table-view tr:hover { background: transparent; }
       stopSeriesTimer();
     }
 
-    // 2–8 个子市场：卡片内嵌一键切换标签条（附带现价 / 已结状态）
+    // 子市场切换：体育多盘口（胜负/让分/总进球/半场/角球/精确比分等）采用仿官方分组标签条；普通 2–8 个子市场直接内嵌标签条
     var subs = cat.markets || [];
-    if (subs.length >= 2 && subs.length <= 8) {
+    var subGroups = groupSubMarkets(subs);
+    function buildSubPill(sm, activeId) {
+      var lab = sm.title || sm.question || ('#' + sm.id);
+      var pb = el('button', sm.resolved ? 'settled' : null);
+      pb.type = 'button';
+      pb.append(document.createTextNode(lab));
+      if (sm.resolved) {
+        pb.append(el('span', 'm-sub-p', '已结'));
+      } else if (sm.yes_price != null) {
+        pb.append(el('span', 'm-sub-p', Math.round(sm.yes_price * 100) + '¢'));
+      }
+      pb.title = sm.question || lab;
+      pb.setAttribute('aria-pressed', activeId && sm.id === activeId ? 'true' : 'false');
+      pb.addEventListener('click', function () { selectSubMarket(sm.id); });
+      return pb;
+    }
+    if (subGroups) {
+      var subWrap = el('div', 'm-sub-wrap');
+      var activeGrpKey = '';
+      subGroups.forEach(function (g) {
+        if (m.id && g.items.some(function (x) { return x.id === m.id; })) activeGrpKey = g.key;
+      });
+      var selGrpKey = (state.msubGrp && subGroups.some(function (g) { return g.key === state.msubGrp; }))
+        ? state.msubGrp
+        : (activeGrpKey || subGroups[0].key);
+      var renderSubGroupBody = function (grpKey) {
+        subWrap.replaceChildren();
+        var tabBar = el('div', 'm-sub-tabs');
+        tabBar.setAttribute('role', 'tablist');
+        tabBar.setAttribute('aria-label', '盘口分类');
+        var curGrp = subGroups[0];
+        subGroups.forEach(function (g) {
+          var isSel = g.key === grpKey;
+          if (isSel) curGrp = g;
+          var hasActive = g.key === activeGrpKey;
+          var tb = el('button', 'm-sub-tab');
+          tb.type = 'button';
+          tb.setAttribute('role', 'tab');
+          tb.setAttribute('aria-selected', isSel ? 'true' : 'false');
+          tb.setAttribute('data-sub-grp', g.key);
+          if (hasActive && !isSel) {
+            var dot = el('span', 'm-sub-dot');
+            dot.setAttribute('aria-hidden', 'true');
+            tb.append(dot);
+          }
+          tb.append(document.createTextNode(g.label));
+          if (g.items.length > 1) tb.append(el('span', 'm-sub-cnt', String(g.items.length)));
+          tb.addEventListener('click', function () {
+            state.msubGrp = g.key;
+            if (g.items.length === 1 && g.items[0].id !== state.mmid) {
+              selectSubMarket(g.items[0].id);
+              return;
+            }
+            renderSubGroupBody(g.key);
+          });
+          tabBar.append(tb);
+        });
+        var pillBar = el('div', 'm-sub-pills' + (curGrp.items.length > 12 ? ' many' : ''));
+        pillBar.setAttribute('role', 'group');
+        pillBar.setAttribute('aria-label', curGrp.label + ' 盘口选项');
+        curGrp.items.forEach(function (sm) { pillBar.append(buildSubPill(sm, m.id)); });
+        subWrap.append(tabBar, pillBar);
+      };
+      renderSubGroupBody(selGrpKey);
+      box.append(subWrap);
+    } else if (subs.length >= 2 && subs.length <= 8) {
       var pillBar = el('div', 'm-sub-pills');
       pillBar.setAttribute('role', 'group');
       pillBar.setAttribute('aria-label', '切换子市场');
-      subs.forEach(function (sm) {
-        var lab = sm.title || sm.question || ('#' + sm.id);
-        var pb = el('button', sm.resolved ? 'settled' : null);
-        pb.type = 'button';
-        pb.append(document.createTextNode(lab));
-        if (sm.resolved) {
-          pb.append(el('span', 'm-sub-p', '已结'));
-        } else if (sm.yes_price != null) {
-          pb.append(el('span', 'm-sub-p', Math.round(sm.yes_price * 100) + '¢'));
-        }
-        pb.setAttribute('aria-pressed', m.id && sm.id === m.id ? 'true' : 'false');
-        pb.addEventListener('click', function () { selectSubMarket(sm.id); });
-        pillBar.append(pb);
-      });
+      subs.forEach(function (sm) { pillBar.append(buildSubPill(sm, m.id)); });
       box.append(pillBar);
     }
 
@@ -3500,6 +3599,7 @@ details.table-view tr:hover { background: transparent; }
       state.mmid = 0;
       state.mdata = null;
       state.msubKey = '';
+      state.msubGrp = '';
       state.mmob = 'all';
       state.mfilter = '';
     }

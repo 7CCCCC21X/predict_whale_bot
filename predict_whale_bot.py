@@ -6792,7 +6792,7 @@ async def main() -> None:
         board_client = httpx.AsyncClient(
             timeout=httpx.Timeout(20.0),
             http2=False,
-            limits=httpx.Limits(max_keepalive_connections=8, max_connections=12, keepalive_expiry=60),
+            limits=httpx.Limits(max_keepalive_connections=20, max_connections=28, keepalive_expiry=60),
             headers=headers,
         )
     elif cfg.board_enabled:

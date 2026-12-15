@@ -1691,21 +1691,36 @@ class _Bucket:
 
 
 class _Pace:
-    """一个看板任务自己的节奏：每分钟最多 rpm 次，所在的限速档暂停时一起等。"""
+    """一个看板任务自己的节奏：每分钟最多 rpm 次，所在的限速档暂停时一起等。
+    当限速桶余量充裕（> 50%）且设置了 burst > 1 时，允许小规模突发并发，避免并发探测被人为串行化。"""
 
-    def __init__(self, bucket: _Bucket, rpm: float) -> None:
+    def __init__(self, bucket: _Bucket, rpm: float, burst: int = 1) -> None:
         self.bucket = bucket
         self.interval = 60.0 / max(1.0, rpm)
+        self.burst = max(1, int(burst))
         self.next_at = 0.0
+
+    def _effective_burst(self) -> int:
+        if self.burst <= 1 or self.interval <= 0.0:
+            return 1
+        lim, rem = self.bucket.limit, self.bucket.remaining
+        if lim and rem is not None and rem <= lim * max(self.bucket.floor_share + 0.15, 0.50):
+            return 1
+        return self.burst
 
     async def wait(self) -> None:
         while True:
             now = time.monotonic()
-            due = max(self.next_at, self.bucket.pause_until)
-            if now >= due:
-                self.next_at = max(now, self.next_at) + self.interval
+            if now < self.bucket.pause_until:
+                await asyncio.sleep(min(self.bucket.pause_until - now, 5.0))
+                continue
+            b = self._effective_burst()
+            max_credit = (b - 1) * self.interval
+            floor_t = now - max_credit
+            if self.next_at <= now:
+                self.next_at = max(floor_t, self.next_at) + self.interval
                 return
-            await asyncio.sleep(min(due - now, 5.0))
+            await asyncio.sleep(min(self.next_at - now, 5.0))
 
 
 # ---------------------------------------------------------------- 配置
@@ -1807,7 +1822,7 @@ MARKET_TTL_SEC = 300.0        # 市场分析结果缓存 5 分钟
 MARKET_PNL_TTL_SEC = 300.0    # 钱包总盈亏 / 近 7 天盈亏缓存 5 分钟
 MARKET_JOB_MAX = 2            # 最多同时跑 2 个市场分析任务
 MARKET_STARTS_PER_10MIN = 30  # 10 分钟内最多发起 30 次新市场分析
-MARKET_ENRICH_CONCURRENCY = 5 # 并发查持仓与官方盈亏
+MARKET_ENRICH_CONCURRENCY = 8 # 并发查持仓与官方盈亏
 MARKET_DUST_SHARES = 0.01     # 少于 0.01 份不计为持有者
 
 
@@ -1849,8 +1864,8 @@ class Board:
         # 查地址：管理员在网页上点开或搜一个地址时现拉它最近 3 天的成交，几秒内拉完
         self.pace_inspect = _Pace(self.bucket_matches, 300)
         # 市场分析：按需拉单个市场的成交、持仓与持有者盈亏，复用同一套限速保护不挤占告警
-        self.pace_market_matches = _Pace(self.bucket_matches, 360)
-        self.pace_market_other = _Pace(self.bucket_other, 180)
+        self.pace_market_matches = _Pace(self.bucket_matches, 480, burst=4)
+        self.pace_market_other = _Pace(self.bucket_other, 240, burst=6)
 
         # ---- 账 ----
         self.markets: Dict[int, Market] = {}
@@ -1914,15 +1929,18 @@ class Board:
         self._inspect_starts: Deque[float] = deque()
         # 市场持有者分析缓存与任务
         self._market_cat_cache: "OrderedDict[str, Tuple[float, Dict[str, Any]]]" = OrderedDict()
+        self._market_cat_404_cache: "OrderedDict[str, float]" = OrderedDict()
         self._market_siblings_cache: "OrderedDict[str, Tuple[float, Dict[str, Any], List[Dict[str, Any]]]]" = OrderedDict()
         self._market_detail_cache: "OrderedDict[int, Tuple[float, Dict[str, Any]]]" = OrderedDict()
         self._market_stats_cache: "OrderedDict[int, Tuple[float, Dict[str, Any]]]" = OrderedDict()
+        self._sub_stats_ver = 0
         self._market_states: "OrderedDict[int, Dict[str, Any]]" = OrderedDict()
         self._market_jobs: Dict[int, "asyncio.Task[None]"] = {}
         self._market_starts: Deque[float] = deque()
         self._pnl1_cache: "OrderedDict[str, Tuple[float, Optional[float], Optional[float], List[Tuple[int, float]]]]" = OrderedDict()
         self._pnl30_cache: "OrderedDict[str, Tuple[float, Optional[float], List[Tuple[int, float]], int]]" = OrderedDict()
         self._pnl_all_cache: "OrderedDict[str, Tuple[float, Optional[float], List[Tuple[int, float]]]]" = OrderedDict()
+        self._pnl_404_cache: "OrderedDict[str, float]" = OrderedDict()
         self._pos_cache: "OrderedDict[Tuple[int, str], Tuple[float, Dict[str, Dict[str, Any]], bool]]" = OrderedDict()
         # 存盘时账本冻结：新成交先排队，结算和回补入账先等一等，存下来的账和"记到哪儿了"才对得上
         self._frozen = False
@@ -4036,9 +4054,19 @@ class Board:
 
     async def _wait_market_other(self) -> None:
         if self.pace_market_other.interval > 0.0 and self.bucket_other.limit:
-            rpm = min(600.0, max(240.0, self.bucket_other.limit * 0.65))
+            lim, rem = self.bucket_other.limit, self.bucket_other.remaining
+            share = 0.75 if (rem is None or rem > lim * 0.55) else 0.55
+            rpm = min(720.0, max(240.0, lim * share))
             self.pace_market_other.interval = 60.0 / rpm
         await self.pace_market_other.wait()
+
+    async def _wait_market_matches(self) -> None:
+        if self.pace_market_matches.interval > 0.0 and self.bucket_matches.limit:
+            lim, rem = self.bucket_matches.limit, self.bucket_matches.remaining
+            share = 0.75 if (rem is None or rem > lim * 0.55) else 0.50
+            rpm = min(900.0, max(360.0, lim * share))
+            self.pace_market_matches.interval = 60.0 / rpm
+        await self.pace_market_matches.wait()
 
     @staticmethod
     def _outcome_price(o: Dict[str, Any]) -> Optional[float]:
@@ -4074,11 +4102,21 @@ class Board:
             if hit is not None and now - hit[0] < MARKET_TTL_SEC:
                 self._market_cat_cache.move_to_end(key)
                 return hit[1], ""
+            hit404 = self._market_cat_404_cache.get(key)
+            if hit404 is not None:
+                ttl404 = 15.0 if _SLUG_TS_RE.search(key) else MARKET_TTL_SEC
+                if now - hit404 < ttl404:
+                    self._market_cat_404_cache.move_to_end(key)
+                    return None, "404"
+                self._market_cat_404_cache.pop(key, None)
+        else:
+            self._market_cat_404_cache.pop(key, None)
         await self._wait_market_other()
         resp = await self._get(f"/v1/categories/{quote(slug, safe='')}", {"includeStats": "true"}, self.bucket_other)
         if resp is None:
             return None, "Predict 接口没有应答，稍后再试"
         if resp.status_code == 404:
+            self._cache_lru(self._market_cat_404_cache, key, time.time(), 256)
             return None, "404"
         if resp.status_code in (401, 403):
             return None, f"接口拒绝访问（HTTP {resp.status_code}），检查 PREDICT_API_KEY"
@@ -4090,6 +4128,7 @@ class Board:
             return None, "接口返回的不是合法 JSON"
         if not isinstance(data, dict):
             return None, "未找到该市场"
+        self._market_cat_404_cache.pop(key, None)
         self._market_cat_cache[key] = (time.time(), data)
         self._market_cat_cache.move_to_end(key)
         while len(self._market_cat_cache) > 128:
@@ -4290,6 +4329,7 @@ class Board:
         if not isinstance(data, dict):
             return None
         self._cache_lru(self._market_stats_cache, mid, (time.time(), data), 512)
+        self._sub_stats_ver += 1
         return data
 
     async def market_sub_stats(self, mids: List[int], refresh: bool = False) -> Dict[str, Any]:
@@ -4307,7 +4347,7 @@ class Board:
                 if len(uniq) >= 50:
                     break
         if uniq:
-            sem = asyncio.Semaphore(4)
+            sem = asyncio.Semaphore(6)
 
             async def _one(mid: int) -> None:
                 async with sem:
@@ -4356,7 +4396,22 @@ class Board:
                 else:
                     return None, None, err
             else:
-                parent_cat, all_cats = await self._fetch_sports_siblings(cat, refresh=refresh)
+                cat_mkts = cat.get("markets") or []
+                pre_mid: Optional[int] = None
+                if want_mid is not None:
+                    pre_mid = want_mid
+                else:
+                    pre_pick = self._pick_default_market(cat_mkts, None)
+                    if pre_pick is not None:
+                        pre_mid = int(pre_pick["id"])
+                pre_detail: Optional[Dict[str, Any]] = None
+                if pre_mid is not None:
+                    (parent_cat, all_cats), (pre_detail, _) = await asyncio.gather(
+                        self._fetch_sports_siblings(cat, refresh=refresh),
+                        self._fetch_market_detail(pre_mid, refresh=refresh),
+                    )
+                else:
+                    parent_cat, all_cats = await self._fetch_sports_siblings(cat, refresh=refresh)
                 merged_mkts: List[Dict[str, Any]] = []
                 seen_mids: "set[int]" = set()
                 for c_obj in all_cats:
@@ -4369,11 +4424,15 @@ class Board:
                 if want_mid is not None:
                     chosen = self._pick_default_market(merged_mkts, want_mid)
                 else:
-                    chosen = self._pick_default_market(cat.get("markets") or merged_mkts, None)
+                    chosen = self._pick_default_market(cat_mkts or merged_mkts, None)
                 if chosen is None:
                     return None, None, "该页面下没有可分析的子市场"
-                detail, _ = await self._fetch_market_detail(int(chosen["id"]), refresh=refresh)
-                mkt = detail if detail is not None else chosen
+                chosen_id = int(chosen["id"])
+                if pre_detail is not None and int(pre_detail.get("id") or 0) == chosen_id:
+                    mkt = pre_detail
+                else:
+                    detail, _ = await self._fetch_market_detail(chosen_id, refresh=refresh)
+                    mkt = detail if detail is not None else chosen
         if kind != "slug":
             mkt, err = await self._fetch_market_detail(int(val), refresh=refresh)
             if mkt is None:
@@ -4382,8 +4441,11 @@ class Board:
             if cslug:
                 cat, _ = await self._fetch_category_data(cslug, refresh=refresh)
                 if cat is not None:
-                    parent_cat, all_cats = await self._fetch_sports_siblings(cat, refresh=refresh)
                     if want_mid is not None and int(mkt["id"]) != want_mid:
+                        (parent_cat, all_cats), (pre_detail2, _) = await asyncio.gather(
+                            self._fetch_sports_siblings(cat, refresh=refresh),
+                            self._fetch_market_detail(want_mid, refresh=refresh),
+                        )
                         merged_mkts = []
                         seen_mids = set()
                         for c_obj in all_cats:
@@ -4395,8 +4457,14 @@ class Board:
                                         merged_mkts.append(item)
                         chosen = self._pick_default_market(merged_mkts, want_mid)
                         if chosen is not None:
-                            detail, _ = await self._fetch_market_detail(int(chosen["id"]), refresh=refresh)
-                            mkt = detail if detail is not None else chosen
+                            chosen_id = int(chosen["id"])
+                            if pre_detail2 is not None and int(pre_detail2.get("id") or 0) == chosen_id:
+                                mkt = pre_detail2
+                            else:
+                                detail, _ = await self._fetch_market_detail(chosen_id, refresh=refresh)
+                                mkt = detail if detail is not None else chosen
+                    else:
+                        parent_cat, all_cats = await self._fetch_sports_siblings(cat, refresh=refresh)
 
         assert mkt is not None
         mid = int(mkt["id"])
@@ -4739,7 +4807,7 @@ class Board:
                 truncated = True
                 break
             st["rate_limited"] = time.monotonic() < self.bucket_matches.pause_until
-            await self.pace_market_matches.wait()
+            await self._wait_market_matches()
             st["rate_limited"] = False
             params: Dict[str, Any] = {"marketId": mid, "first": MATCHES_PAGE_MAX}
             if after:
@@ -4844,12 +4912,24 @@ class Board:
             out.append(items)
         return out
 
+    def _is_pnl_404(self, wallet: str, now: float) -> bool:
+        hit = self._pnl_404_cache.get(wallet)
+        if hit is None:
+            return False
+        if now - hit < MARKET_PNL_TTL_SEC:
+            self._pnl_404_cache.move_to_end(wallet)
+            return True
+        self._pnl_404_cache.pop(wallet, None)
+        return False
+
     async def _fetch_wallet_pnl30(
         self, wallet: str, addr: str, force_refresh: bool,
     ) -> Tuple[Optional[float], bool]:
         """拉官方 30d 日线 PnL 曲线并缓存（覆盖 2d..30d 全部周期；若接口不支持 30d 则降级 7d）。"""
         now = time.time()
         if not force_refresh:
+            if self._is_pnl_404(wallet, now):
+                return None, False
             hit = self._pnl30_cache.get(wallet)
             if hit is not None and now - hit[0] < MARKET_PNL_TTL_SEC:
                 self._pnl30_cache.move_to_end(wallet)
@@ -4865,8 +4945,10 @@ class Board:
         if resp is None or resp.status_code not in (200, 404):
             return None, False
         if resp.status_code == 404:
+            self._cache_lru(self._pnl_404_cache, wallet, fetched_at, 5000)
             self._cache_lru(self._pnl30_cache, wallet, (fetched_at, None, [], win_days), 5000)
             return None, False
+        self._pnl_404_cache.pop(wallet, None)
         try:
             points = ((resp.json() or {}).get("data") or {}).get("points") or []
         except (ValueError, AttributeError):
@@ -4882,6 +4964,8 @@ class Board:
         """按需拉官方全历史 PnL 曲线（用户自定义 > 30 天周期时才触发）。"""
         now = time.time()
         if not force_refresh:
+            if self._is_pnl_404(wallet, now):
+                return None, False
             hit = self._pnl_all_cache.get(wallet)
             if hit is not None and now - hit[0] < MARKET_PNL_TTL_SEC:
                 self._pnl_all_cache.move_to_end(wallet)
@@ -4892,8 +4976,10 @@ class Board:
         if resp is None or resp.status_code not in (200, 404):
             return None, False
         if resp.status_code == 404:
+            self._cache_lru(self._pnl_404_cache, wallet, fetched_at, 5000)
             self._cache_lru(self._pnl_all_cache, wallet, (fetched_at, None, []), 5000)
             return None, False
+        self._pnl_404_cache.pop(wallet, None)
         try:
             points = ((resp.json() or {}).get("data") or {}).get("points") or []
         except (ValueError, AttributeError):
@@ -4909,6 +4995,8 @@ class Board:
         now = time.time()
         today = self.today()
         if not force_refresh:
+            if self._is_pnl_404(wallet, now):
+                return None, None, False
             hit = self._pnl1_cache.get(wallet)
             if hit is not None and now - hit[0] < MARKET_PNL_TTL_SEC and self.clock.day(hit[0]) == today:
                 if not need_curve or hit[3] or hit[1] is None:
@@ -4926,8 +5014,10 @@ class Board:
         if resp is None or resp.status_code not in (200, 404):
             return None, None, False
         if resp.status_code == 404:
+            self._cache_lru(self._pnl_404_cache, wallet, fetched_at, 5000)
             self._cache_lru(self._pnl1_cache, wallet, (fetched_at, None, None, []), 5000)
             return None, None, False
+        self._pnl_404_cache.pop(wallet, None)
         try:
             points = ((resp.json() or {}).get("data") or {}).get("points") or []
         except (ValueError, AttributeError):
@@ -4993,26 +5083,51 @@ class Board:
         while len(cache) > cap:
             cache.popitem(last=False)
 
+    def _wallet_has_cached_account(self, wallet: str) -> bool:
+        p1 = self._pnl1_cache.get(wallet)
+        p30 = self._pnl30_cache.get(wallet)
+        pa = self._pnl_all_cache.get(wallet)
+        if (p1 is not None and p1[1] is not None) or (p30 is not None and p30[1] is not None) or (pa is not None and pa[1] is not None):
+            return True
+        return wallet in self.off_day.get(self.today(), {})
+
     async def _enrich_one_holder(self, st: Dict[str, Any], wallet: str, disp: str, market_tokens: "set[str]") -> None:
         force = bool(st["refresh"])
         st["rate_limited"] = time.monotonic() < self.bucket_other.pause_until
         req_tiers = set(st["req_tiers"])
         need_curve = bool(st.get("need_1d_curve"))
-        tasks: List[Tuple[str, Any]] = []
-        if "1d" in req_tiers and wallet not in st["enriched_tiers"]["1d"]:
-            tasks.append(("1d", self._fetch_wallet_pnl1(wallet, disp, force, need_curve=need_curve)))
-        if "30d" in req_tiers and wallet not in st["enriched_tiers"]["30d"]:
-            tasks.append(("30d", self._fetch_wallet_pnl30(wallet, disp, force)))
-        if "all" in req_tiers and wallet not in st["enriched_tiers"]["all"]:
-            tasks.append(("all", self._fetch_wallet_pnl_all(wallet, disp, force)))
         need_pos = not st["market"]["resolved"] and wallet not in st["pos_attempted"]
-        if need_pos:
-            tasks.append(("pos", self._fetch_wallet_market_pos(st["mid"], wallet, disp, market_tokens, force)))
+        missing_tiers = [t for t in ("1d", "30d", "all") if t in req_tiers and wallet not in st["enriched_tiers"][t]]
 
-        results = await asyncio.gather(*(coro for _, coro in tasks)) if tasks else []
-        has_account = False
+        def _tier_coro(tier: str) -> Any:
+            if tier == "1d":
+                return self._fetch_wallet_pnl1(wallet, disp, force, need_curve=need_curve)
+            if tier == "30d":
+                return self._fetch_wallet_pnl30(wallet, disp, force)
+            return self._fetch_wallet_pnl_all(wallet, disp, force)
+
+        has_account = False if force else self._wallet_has_cached_account(wallet)
         pos_res: Optional[Tuple[Optional[Dict[str, Dict[str, Any]]], bool]] = None
-        for (kind, _), res in zip(tasks, results):
+        phase1_tasks: List[Tuple[str, Any]] = []
+        rest_tiers: List[str] = []
+
+        if need_pos:
+            # 阶段 1：先并行核对实时持仓 + 首个所需 PnL 档位；
+            # 若确认为已平仓（0 份）或无 Predict 账户（404），直接剪枝跳过 30d / all，省掉 30%–45% 无效请求
+            phase1_tasks.append(("pos", self._fetch_wallet_market_pos(st["mid"], wallet, disp, market_tokens, force)))
+            if missing_tiers:
+                phase1_tasks.append((missing_tiers[0], _tier_coro(missing_tiers[0])))
+                rest_tiers = missing_tiers[1:]
+        elif missing_tiers:
+            if has_account or len(missing_tiers) == 1:
+                for t in missing_tiers:
+                    phase1_tasks.append((t, _tier_coro(t)))
+            else:
+                phase1_tasks.append((missing_tiers[0], _tier_coro(missing_tiers[0])))
+                rest_tiers = missing_tiers[1:]
+
+        results1 = await asyncio.gather(*(coro for _, coro in phase1_tasks)) if phase1_tasks else []
+        for (kind, _), res in zip(phase1_tasks, results1):
             if kind == "1d":
                 st["enriched_tiers"]["1d"].add(wallet)
                 if res[2]:
@@ -5029,32 +5144,41 @@ class Board:
                 st["pos_attempted"].add(wallet)
                 pos_res = res
 
+        closed_zero = False
         if pos_res is not None:
             pos_map, pos_ok = pos_res
             if not has_account:
-                # 此前档位已有缓存也可证明该地址有 Predict 账户
-                p1 = self._pnl1_cache.get(wallet)
-                p30 = self._pnl30_cache.get(wallet)
-                pa = self._pnl_all_cache.get(wallet)
-                has_account = bool(
-                    (p1 is not None and p1[1] is not None)
-                    or (p30 is not None and p30[1] is not None)
-                    or (pa is not None and pa[1] is not None)
-                )
+                has_account = self._wallet_has_cached_account(wallet)
             # 有实际持仓一定可信；空列表且确认有 Predict 账户说明已合并/平仓（确为 0）；
             # 没有 Predict 账户的地址（如代理签名 EOA）不把成交推算的份额抹零
             if pos_ok and pos_map is not None and (bool(pos_map) or has_account):
                 self._cache_lru(self._pos_cache, (st["mid"], wallet), (time.time(), pos_map, True), 5000)
                 st["live_pos"][wallet] = pos_map
                 st["verified_wallets"].add(wallet)
+                if not pos_map:
+                    closed_zero = True
 
-        if all(wallet in st["enriched_tiers"][t] for t in st["req_tiers"]) and (
+        # 阶段 2：仅对仍持有仓位且存在 Predict 账户的钱包补拉剩余 30d / all 曲线
+        if rest_tiers:
+            if closed_zero:
+                pass
+            elif not has_account and self._is_pnl_404(wallet, time.time()):
+                for t in rest_tiers:
+                    st["enriched_tiers"][t].add(wallet)
+            else:
+                phase2_tasks = [(t, _tier_coro(t)) for t in rest_tiers]
+                results2 = await asyncio.gather(*(coro for _, coro in phase2_tasks))
+                for (kind, _), res in zip(phase2_tasks, results2):
+                    st["enriched_tiers"][kind].add(wallet)
+
+        if not closed_zero and all(wallet in st["enriched_tiers"][t] for t in st["req_tiers"]) and (
             st["market"]["resolved"] or wallet in st["pos_attempted"]
         ):
             st["enriched_wallets"].add(wallet)
         st["rate_limited"] = time.monotonic() < self.bucket_other.pause_until
         st["updated_at"] = time.time()
-        self.want_names([disp])
+        if not closed_zero:
+            self.want_names([disp])
 
     def _wallet_anomaly_flags(self, wallet: str) -> List[str]:
         """从近 3 天内存账本查该钱包是否命中看板的异常规则（零额外 API 请求）。"""
@@ -5088,56 +5212,65 @@ class Board:
         seen_ver = int(st.get("req_ver") or 0)
         attempted: "set[str]" = set(st["enriched_wallets"])
         scanned_per_side: List[int] = [0] * len(st["market"]["outcomes"])
+        in_flight: Dict["asyncio.Task[None]", str] = {}
+        in_flight_wallets: "set[str]" = set()
 
-        while True:
+        def _fill_slots() -> None:
+            nonlocal seen_ver, attempted, scanned_per_side
             cur_ver = int(st.get("req_ver") or 0)
             if cur_ver != seen_ver:
                 seen_ver = cur_ver
-                attempted = set(st["enriched_wallets"])
+                attempted = set(st["enriched_wallets"]) | in_flight_wallets
                 scanned_per_side = [0] * len(st["market"]["outcomes"])
+            if len(in_flight) >= MARKET_ENRICH_CONCURRENCY:
+                return
             target = st["target_top"]
             max_scan = max(target * 2 + 20, 60)
             sides = self._rank_market_sides(st)
-            # 找出还没凑够 target 个已核查活跃持有者的各边，按份额从大到小交替取候选
+            # 只要当前各边 Top target 里仍有未校验/未补齐的钱包（含因实仓小于推算而浮入 Top 的钱包），
+            # 按份额降序交替填满滑动窗口，确保展示的 Top target 全部完成校验
             queues: List[List[Tuple[str, str]]] = []
             for s_idx, ranked in enumerate(sides):
-                active_done = sum(1 for w, _, _ in ranked if w in st["enriched_wallets"])
-                if active_done >= target or scanned_per_side[s_idx] >= max_scan:
+                if scanned_per_side[s_idx] >= max_scan:
                     queues.append([])
                     continue
-                need = max(1, target - active_done)
-                cand: List[Tuple[str, str]] = []
-                for w, disp, _ in ranked:
-                    if w in attempted:
-                        continue
-                    cand.append((w, disp))
-                    if len(cand) >= need:
-                        break
+                cand = [(w, disp) for w, disp, _ in ranked[:target] if w not in attempted]
                 queues.append(cand)
 
-            batch: List[Tuple[str, str]] = []
-            picked: "set[str]" = set()
             pos_idx = 0
-            while len(batch) < MARKET_ENRICH_CONCURRENCY:
+            while len(in_flight) < MARKET_ENRICH_CONCURRENCY:
                 progressed = False
                 for s_idx, q_list in enumerate(queues):
                     if pos_idx < len(q_list):
                         w, disp = q_list[pos_idx]
                         progressed = True
-                        if w not in picked and w not in attempted:
-                            picked.add(w)
+                        if w not in attempted:
                             attempted.add(w)
                             scanned_per_side[s_idx] += 1
-                            batch.append((w, disp))
-                            if len(batch) >= MARKET_ENRICH_CONCURRENCY:
+                            in_flight_wallets.add(w)
+                            t = asyncio.create_task(self._enrich_one_holder(st, w, disp, market_tokens))
+                            in_flight[t] = w
+                            if len(in_flight) >= MARKET_ENRICH_CONCURRENCY:
                                 break
                 if not progressed:
                     break
                 pos_idx += 1
 
-            if not batch:
-                break
-            await asyncio.gather(*(self._enrich_one_holder(st, w, disp, market_tokens) for w, disp in batch))
+        try:
+            _fill_slots()
+            while in_flight:
+                done_tasks, _ = await asyncio.wait(in_flight.keys(), return_when=asyncio.FIRST_COMPLETED)
+                for t in done_tasks:
+                    w = in_flight.pop(t)
+                    in_flight_wallets.discard(w)
+                    # 传播意外异常（不含正常完成）
+                    t.result()
+                _fill_slots()
+        finally:
+            if in_flight:
+                for t in list(in_flight):
+                    t.cancel()
+                await asyncio.gather(*in_flight.keys(), return_exceptions=True)
 
     def _wallet_pnl_values(
         self, wallet: str, metrics: List[str],
@@ -5195,6 +5328,15 @@ class Board:
         self, st: Dict[str, Any], top: int, metrics: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         m_list = list(metrics) if metrics else list(MARKET_DEFAULT_METRICS)
+        cache_key = (
+            st["state"], st["phase"], st["updated_at"], st["matches_count"],
+            st["rate_limited"], top, tuple(m_list), self._sub_stats_ver,
+        )
+        if st["state"] == "running":
+            cached = st.get("_resp_cache")
+            if cached is not None and cached[0] == cache_key:
+                return cached[1]
+
         ranked_sides = self._rank_market_sides(st)
         outcomes = st["market"]["outcomes"]
         wallets = st["wallets"]
@@ -5276,7 +5418,7 @@ class Board:
             cat_out = {**cat_out, "markets": refreshed_subs}
 
         enriched_shown = sum(1 for w in shown_wallets if w in enriched_set)
-        return {
+        resp = {
             "state": st["state"],
             "phase": st["phase"],
             "error": st["error"],
@@ -5303,6 +5445,11 @@ class Board:
             "sides": sides_out,
             "status": self.status(),
         }
+        if st["state"] == "running":
+            st["_resp_cache"] = (cache_key, resp)
+        else:
+            st.pop("_resp_cache", None)
+        return resp
 
     def hot_markets(self, limit: int = 10) -> Dict[str, Any]:
         """从内存账本挑出成交最活跃的未结算市场，供「市场分析」快捷一键点开（零额外 API 请求）。"""
@@ -5701,6 +5848,7 @@ class BoardServer:
             "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
         )
         self.page_gz = gzip.compress(self.page, 9)
+        self.page_etag = '"' + hashlib.sha256(self.page).hexdigest()[:16] + '"'
 
     async def run(self, stop: asyncio.Event) -> None:
         server = await asyncio.start_server(self._handle, host=self.host, port=self.port, limit=16384)
@@ -5784,10 +5932,16 @@ class BoardServer:
             if path == "/login":   # 已经登录了还点 /login（比如浏览器的后退）：回首页
                 return await self._send(writer, 303, "text/plain; charset=utf-8", b"", head_only=head_only,
                                         extra={"Location": "/", **renew})
+            inm = headers.get("if-none-match", "")
+            if inm and any(tok.strip().lstrip("W/") == self.page_etag for tok in inm.split(",")):
+                return await self._send(writer, 304, "text/html; charset=utf-8", b"", head_only=True,
+                                        extra={"ETag": self.page_etag, "Content-Security-Policy": self.csp, **renew},
+                                        cache="private, no-cache")
             body, enc = (self.page_gz, "gzip") if gz_ok else (self.page, None)
             return await self._send(writer, 200, "text/html; charset=utf-8", body, head_only=head_only,
-                                    encoding=enc, extra={"Content-Security-Policy": self.csp, **renew},
-                                    cache="no-cache")
+                                    encoding=enc,
+                                    extra={"ETag": self.page_etag, "Content-Security-Policy": self.csp, **renew},
+                                    cache="private, no-cache")
         if path.startswith("/api/"):
             try:
                 if path == "/api/board":
@@ -5945,7 +6099,7 @@ class BoardServer:
         body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
         enc = None
         if gz_ok and len(body) > 1024:
-            body, enc = gzip.compress(body, 5), "gzip"
+            body, enc = gzip.compress(body, 1), "gzip"
         await self._send(writer, status, "application/json; charset=utf-8", body, head_only=head_only,
                          encoding=enc, extra=extra)
 
@@ -5954,26 +6108,27 @@ class BoardServer:
         head_only: bool = False, encoding: Optional[str] = None, extra: Optional[Dict[str, str]] = None,
         cache: str = "no-store",
     ) -> None:
-        reason = {200: "OK", 303: "See Other", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found",
-                  405: "Method Not Allowed", 411: "Length Required", 413: "Content Too Large",
+        reason = {200: "OK", 303: "See Other", 304: "Not Modified", 400: "Bad Request", 401: "Unauthorized",
+                  404: "Not Found", 405: "Method Not Allowed", 411: "Length Required", 413: "Content Too Large",
                   429: "Too Many Requests", 431: "Request Header Fields Too Large"}.get(status, "OK")
-        lines = [
-            f"HTTP/1.1 {status} {reason}",
-            f"Content-Type: {ctype}",
-            f"Content-Length: {len(body)}",
+        lines = [f"HTTP/1.1 {status} {reason}"]
+        if status != 304:
+            lines.append(f"Content-Type: {ctype}")
+            lines.append(f"Content-Length: {len(body)}")
+        lines.extend([
             f"Cache-Control: {cache}",
             "Connection: close",
             "X-Content-Type-Options: nosniff",
             "Referrer-Policy: no-referrer",
             "X-Frame-Options: DENY",
-        ]
-        if encoding:
+        ])
+        if encoding and status != 304:
             lines.append(f"Content-Encoding: {encoding}")
             lines.append("Vary: Accept-Encoding")
         for k, v in (extra or {}).items():
             lines.append(f"{k}: {v}")
         writer.write(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
-        if not head_only:
+        if not head_only and status != 304:
             writer.write(body)
         await writer.drain()
 

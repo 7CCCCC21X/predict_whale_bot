@@ -3644,7 +3644,7 @@ details.table-view tr:hover { background: transparent; }
     if (lb !== la) return lb - la;
     return (idxMap[a.id] || 0) - (idxMap[b.id] || 0);
   }
-  function ensureSubStats(subs, onUpdate) {
+  function ensureSubStats(subs, onUpdate, maxBatch) {
     var missing = [];
     (subs || []).forEach(function (sm) {
       if (!sm || !sm.id) return;
@@ -3654,7 +3654,8 @@ details.table-view tr:hover { background: transparent; }
       if (m.vol == null) missing.push(sm.id);
     });
     if (!missing.length) return;
-    var batch = missing.slice(0, 50);
+    var cap = Math.max(1, Math.min(50, maxBatch || 50));
+    var batch = missing.slice(0, cap);
     var seq = ++state.msubStatsSeq;
     state.msubStatsLoading = true;
     if (onUpdate) onUpdate();
@@ -3946,9 +3947,9 @@ details.table-view tr:hover { background: transparent; }
       }
       fillSubList(true);
       pop.append(listBox);
-      if (state.mpfPopSort === 'vol' || state.mpfPopActiveOnly) {
-        ensureSubStats(meta.subs, function () { if (state.mpfPopOpen && listBox.isConnected) fillSubList(false); });
-      }
+      // 排序/筛选模式全量补齐（最多 50），默认展开也轻度预热前 20 个有成交分组子盘口，点排序秒出
+      var preCap = (state.mpfPopSort === 'vol' || state.mpfPopActiveOnly) ? 50 : 20;
+      ensureSubStats(meta.subs, function () { if (state.mpfPopOpen && listBox.isConnected) fillSubList(false); }, preCap);
     } else if (tab === 'sub' && meta.ser && meta.serRounds.length) {
       var nowSec = Date.now() / 1000;
       var stepSec = meta.ser.step;
@@ -4389,6 +4390,20 @@ details.table-view tr:hover { background: transparent; }
     }
     return mTitle || mQ || cTitle || ('#' + (m.id || ''));
   }
+  function marketPollSig(d) {
+    if (!d) return '';
+    var pr = d.progress || {};
+    var sides = Array.isArray(d.sides) ? d.sides : [];
+    var sPart = sides.map(function (s) {
+      return (s.holders_total || 0) + ':' + (s.shares_total || 0) + ':' + ((s.holders && s.holders.length) || 0);
+    }).join(',');
+    return [
+      d.state, d.phase, d.fetched_at || 0, d.top || 0, (d.metrics || []).join(','),
+      (d.market && d.market.id) || 0, d.partial_error || '',
+      pr.matches_pages || 0, pr.matches_count || 0, pr.enriched || 0, pr.target || 0, pr.rate_limited ? 1 : 0,
+      sPart
+    ].join('|');
+  }
   function loadMarket(refresh) {
     clearTimeout(state.mtimer);
     var seq = ++state.mseq;
@@ -4413,6 +4428,9 @@ details.table-view tr:hover { background: transparent; }
     if (refresh) query.refresh = '1';
     api('/api/market_holders', query).then(function (d) {
       if (seq !== state.mseq || state.view !== 'market') return;
+      var prevData = state.mdata;
+      var wasPending = !!state.mpfPending;
+      var hadErr = !!state.merror;
       state.mloading = false;
       state.mpfPending = '';
       if (d.state === 'error' && restoreMarketSnap(d.error)) return;
@@ -4422,6 +4440,8 @@ details.table-view tr:hover { background: transparent; }
         shouldPush = !!(state.mprevSnap && state.mprevSnap.pushHistory);
         state.mprevSnap = null;
       }
+      var sameRunning = !wasPending && !hadErr && prevData && prevData.state === 'running'
+        && d.state === 'running' && !$('m-result').hidden && marketPollSig(prevData) === marketPollSig(d);
       state.mdata = d;
       state.merror = '';
       if (d.market && d.market.id) {
@@ -4431,17 +4451,21 @@ details.table-view tr:hover { background: transparent; }
           if ($('m-input')) $('m-input').value = d.market.slug;
         }
         syncUrl(shouldPush);
-        saveMarketHist(state.mq, d.market.id, marketHistLabel(d));
+        if (!sameRunning) saveMarketHist(state.mq, d.market.id, marketHistLabel(d));
       }
-      renderMarket(d);
+      if (!sameRunning) renderMarket(d);
       if (d.state === 'done' && state.mpfToastOnDone) {
         state.mpfToastOnDone = false;
         toast('持有者数据已刷新');
       }
       if (d.state === 'running' || d.state === 'busy') {
+        var pr = d.progress || {};
+        var delay = d.state === 'busy'
+          ? 2500
+          : ((d.phase === 'matches' || (pr.enriched || 0) < 6) ? 850 : 1200);
         state.mtimer = setTimeout(function () {
           if (seq === state.mseq && state.view === 'market' && !document.hidden) loadMarket(false);
-        }, d.state === 'busy' ? 3000 : 1500);
+        }, delay);
       }
     }).catch(function (e) {
       if (seq !== state.mseq || state.view !== 'market') return;

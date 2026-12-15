@@ -272,7 +272,7 @@ body.loading #main { opacity: 0.6; transition: opacity 0.2s; }
   .bars { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 16px; }
 }
 @media (min-width: 760px) {
-  .wrap { padding: 0 20px 32px; }
+  .wrap { padding: 0 20px 68px; }
   .top h1 { font-size: 22px; }
   .filters { position: sticky; top: 0; z-index: 5; background: var(--page); }
   .kpis { gap: 12px; }
@@ -713,6 +713,7 @@ details.table-view tr:hover { background: transparent; }
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px;
   padding: 8px 18px 8px 14px; border-bottom: 1px solid var(--grid); background: var(--surface);
 }
+.m-pf-mkt-bar.pop-open { z-index: 38; }
 .m-pf-mkt-picker { position: relative; min-width: 0; max-width: 100%; flex: 0 1 auto; }
 .m-pf-mkt-btn {
   display: inline-flex; align-items: center; gap: 10px; max-width: 100%; min-width: 0;
@@ -748,6 +749,7 @@ details.table-view tr:hover { background: transparent; }
   background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
   box-shadow: 0 12px 32px rgba(15, 23, 42, 0.16); overflow: hidden;
 }
+.m-pf-mkt-pop.drop-up { top: auto; bottom: calc(100% + 4px); }
 [data-theme="dark"] .m-pf-mkt-pop { box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55); }
 .m-pf-pop-top {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -2431,7 +2433,18 @@ details.table-view tr:hover { background: transparent; }
   function readMarketHist() {
     try {
       var raw = JSON.parse(localStorage.getItem(MHIST_KEY) || '[]');
-      return Array.isArray(raw) ? raw.filter(function (x) { return x && typeof x.q === 'string' && x.q; }).slice(0, 8) : [];
+      if (!Array.isArray(raw)) return [];
+      var out = [], seenMid = {}, seenKey = {};
+      raw.forEach(function (x) {
+        if (!x || typeof x.q !== 'string' || !x.q) return;
+        var mId = Number(x.mid) || 0;
+        var key = x.q + '|' + mId;
+        if ((mId && seenMid[mId]) || seenKey[key]) return;
+        if (mId) seenMid[mId] = true;
+        seenKey[key] = true;
+        out.push({ q: x.q, mid: mId, title: String(x.title || x.q).slice(0, 60) });
+      });
+      return out.slice(0, 8);
     } catch (e) { return []; }
   }
   function writeMarketHist(list) {
@@ -2439,8 +2452,14 @@ details.table-view tr:hover { background: transparent; }
   }
   function saveMarketHist(q, mid, title) {
     if (!q) return;
-    var list = readMarketHist().filter(function (x) { return !(x.q === q && (x.mid || 0) === (mid || 0)); });
-    list.unshift({ q: q, mid: mid || 0, title: (title || q).slice(0, 60) });
+    var mId = Number(mid) || 0;
+    var cleanTitle = (title || q).slice(0, 60);
+    var list = readMarketHist().filter(function (x) {
+      if (mId && (x.mid || 0) === mId) return false;
+      if (x.q === q && ((x.mid || 0) === mId || !x.mid)) return false;
+      return true;
+    });
+    list.unshift({ q: q, mid: mId, title: cleanTitle });
     writeMarketHist(list);
   }
   function openHistoryItem(item, keepInPlace) {
@@ -2551,12 +2570,37 @@ details.table-view tr:hover { background: transparent; }
       }
     }).catch(function () {});
   }
+  function positionPfPop() {
+    var pop = $('m-pf-mkt-pop');
+    var bar = $('m-pf-mkt-bar');
+    if (!pop || !bar || pop.hidden) return;
+    var listBox = pop.querySelector('.m-pf-pop-list');
+    pop.classList.remove('drop-up');
+    if (listBox) listBox.style.maxHeight = '';
+    var barRect = bar.getBoundingClientRect();
+    var pad = 16;
+    var spaceBelow = Math.max(0, window.innerHeight - barRect.bottom - pad);
+    var spaceAbove = Math.max(0, barRect.top - pad);
+    var flipUp = spaceBelow < 320 && spaceAbove > spaceBelow + 40;
+    if (flipUp) pop.classList.add('drop-up');
+    var avail = flipUp ? spaceAbove : spaceBelow;
+    if (listBox) {
+      var chrome = Math.max(0, pop.offsetHeight - listBox.offsetHeight);
+      var maxList = Math.max(120, Math.min(296, Math.floor(avail - chrome)));
+      listBox.style.maxHeight = maxList + 'px';
+    }
+  }
   function closePfPop() {
     if (!state.mpfPopOpen) return;
     state.mpfPopOpen = false;
     var pop = $('m-pf-mkt-pop');
+    var bar = $('m-pf-mkt-bar');
     var btn = $('m-pf-mkt-btn');
-    if (pop) pop.hidden = true;
+    if (pop) {
+      pop.hidden = true;
+      pop.classList.remove('drop-up');
+    }
+    if (bar) bar.classList.remove('pop-open');
     if (btn) btn.setAttribute('aria-expanded', 'false');
   }
   function refreshMarketHolders() {
@@ -3684,6 +3728,8 @@ details.table-view tr:hover { background: transparent; }
     if (!pop) return;
     if (!state.mpfPopOpen || !d) {
       pop.hidden = true;
+      var bar0 = $('m-pf-mkt-bar');
+      if (bar0) bar0.classList.remove('pop-open');
       return;
     }
     var meta = pfPickerMeta(d);
@@ -3986,7 +4032,7 @@ details.table-view tr:hover { background: transparent; }
       if (meta.histList.length) {
         listBox.append(el('div', 'm-pf-pop-sec', '最近分析过的市场'));
         meta.histList.forEach(function (item) {
-          var isAct = item.q === state.mq && (!item.mid || item.mid === meta.m.id);
+          var isAct = (item.mid && meta.m.id && item.mid === meta.m.id) || (item.q === state.mq && (!item.mid || item.mid === meta.m.id));
           var btn = el('button', 'm-pf-pop-opt');
           btn.type = 'button';
           btn.setAttribute('role', 'option');
@@ -4026,7 +4072,10 @@ details.table-view tr:hover { background: transparent; }
       }
       pop.append(listBox);
     }
+    var bar = $('m-pf-mkt-bar');
+    if (bar) bar.classList.add('pop-open');
     pop.hidden = false;
+    positionPfPop();
   }
   function renderHoldersBar(d) {
     var btn = $('m-pf-mkt-btn');
@@ -4565,6 +4614,9 @@ details.table-view tr:hover { background: transparent; }
       closePfPop();
       if ($('m-pf-mkt-btn')) $('m-pf-mkt-btn').focus();
     }
+  });
+  window.addEventListener('resize', function () {
+    if (state.mpfPopOpen) positionPfPop();
   });
   $('m-hot-toggle').addEventListener('click', function () {
     state.mhotOpen = !state.mhotOpen;

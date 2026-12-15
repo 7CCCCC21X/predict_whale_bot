@@ -1916,6 +1916,7 @@ class Board:
         self._market_cat_cache: "OrderedDict[str, Tuple[float, Dict[str, Any]]]" = OrderedDict()
         self._market_siblings_cache: "OrderedDict[str, Tuple[float, Dict[str, Any], List[Dict[str, Any]]]]" = OrderedDict()
         self._market_detail_cache: "OrderedDict[int, Tuple[float, Dict[str, Any]]]" = OrderedDict()
+        self._market_stats_cache: "OrderedDict[int, Tuple[float, Dict[str, Any]]]" = OrderedDict()
         self._market_states: "OrderedDict[int, Dict[str, Any]]" = OrderedDict()
         self._market_jobs: Dict[int, "asyncio.Task[None]"] = {}
         self._market_starts: Deque[float] = deque()
@@ -4181,6 +4182,141 @@ class Board:
         self._cache_lru(self._market_detail_cache, mid, (time.time(), data), 128)
         return data, ""
 
+    def _sub_market_metrics(
+        self,
+        mid: int,
+        item: Optional[Dict[str, Any]] = None,
+        cat_stats: Optional[Dict[str, Any]] = None,
+        cat_count: int = 0,
+    ) -> Dict[str, Any]:
+        """汇总单个子盘口已知的成交额、流动性、本地账本成交与已分析持仓份额（零额外请求）。"""
+        now = time.time()
+        stats_src: Dict[str, Any] = {}
+        if isinstance(item, dict) and isinstance(item.get("stats"), dict):
+            stats_src = item["stats"]
+        if not stats_src:
+            hit_s = self._market_stats_cache.get(mid)
+            if hit_s is not None and now - hit_s[0] < MARKET_TTL_SEC:
+                stats_src = hit_s[1]
+        if not stats_src:
+            hit_d = self._market_detail_cache.get(mid)
+            if hit_d is not None and now - hit_d[0] < MARKET_TTL_SEC and isinstance(hit_d[1].get("stats"), dict):
+                stats_src = hit_d[1]["stats"]
+
+        vol_total = _first_float(stats_src.get("volumeTotalUsd"))
+        vol_24h = _first_float(stats_src.get("volume24hUsd"))
+        liq = _first_float(stats_src.get("totalLiquidityUsd"))
+
+        # 本地实时内存账本（WS/轮询记账）
+        local_vol = 0.0
+        local_shares = 0.0
+        lm = self.markets.get(mid)
+        if lm is not None and lm.wallets:
+            for w in lm.wallets:
+                p = self.pos.get((w, mid))
+                if p is None:
+                    continue
+                if p.vol > 0.0:
+                    local_vol += p.vol
+                for sh in p.shares.values():
+                    if sh > MARKET_DUST_SHARES:
+                        local_shares += sh
+
+        # 已分析过的子市场缓存：直接复用精确两方总份额与持有人数
+        shares_total: Optional[float] = None
+        holders_total: Optional[int] = None
+        st = self._market_states.get(mid)
+        if st is not None and now - st["created_at"] < MARKET_TTL_SEC and st["state"] != "error":
+            if st["state"] == "done" or st.get("matches_count", 0) > 0:
+                if st.get("shares_total") is not None:
+                    shares_total = round(float(st["shares_total"]), 2)
+                if st.get("holders_total") is not None:
+                    holders_total = int(st["holders_total"])
+            st_mkt = st.get("market") or {}
+            if vol_total is None and st_mkt.get("volume_total") is not None:
+                vol_total = _first_float(st_mkt.get("volume_total"))
+            if vol_24h is None and st_mkt.get("volume_24h") is not None:
+                vol_24h = _first_float(st_mkt.get("volume_24h"))
+            if liq is None and st_mkt.get("liquidity") is not None:
+                liq = _first_float(st_mkt.get("liquidity"))
+
+        if shares_total is None and local_shares > 0.0:
+            shares_total = round(local_shares, 2)
+
+        cat_vol = _first_float(cat_stats.get("volumeTotalUsd")) if isinstance(cat_stats, dict) else None
+        if vol_total is None and isinstance(cat_stats, dict):
+            if cat_count == 1 and cat_vol is not None:
+                vol_total = cat_vol
+                if vol_24h is None:
+                    vol_24h = _first_float(cat_stats.get("volume24hUsd"))
+                if liq is None:
+                    liq = _first_float(cat_stats.get("totalLiquidityUsd"))
+            elif cat_vol is not None and cat_vol <= 0.0 and local_vol <= 0.0 and not (shares_total and shares_total > 0.0):
+                # 整组分类成交为 0 时直接标 0，排序时自动跳过这些空分组，省掉大量无效接口请求
+                vol_total = 0.0
+                if vol_24h is None:
+                    vol_24h = 0.0
+
+        return {
+            "volume_total": round(vol_total, 2) if vol_total is not None else None,
+            "volume_24h": round(vol_24h, 2) if vol_24h is not None else None,
+            "liquidity": round(liq, 2) if liq is not None else None,
+            "shares_total": shares_total,
+            "holders_total": holders_total,
+            "local_vol": round(local_vol, 2) if local_vol > 0.0 else None,
+            "cat_volume": round(cat_vol, 2) if cat_vol is not None else None,
+        }
+
+    async def _fetch_market_stats(self, mid: int, refresh: bool = False) -> Optional[Dict[str, Any]]:
+        now = time.time()
+        if not refresh:
+            hit = self._market_stats_cache.get(mid)
+            if hit is not None and now - hit[0] < MARKET_TTL_SEC:
+                self._market_stats_cache.move_to_end(mid)
+                return hit[1]
+            hit_d = self._market_detail_cache.get(mid)
+            if hit_d is not None and now - hit_d[0] < MARKET_TTL_SEC and isinstance(hit_d[1].get("stats"), dict):
+                st_d = hit_d[1]["stats"]
+                self._cache_lru(self._market_stats_cache, mid, (hit_d[0], st_d), 512)
+                return st_d
+        await self._wait_market_other()
+        resp = await self._get(f"/v1/markets/{mid}/stats", None, self.bucket_other)
+        if resp is None or resp.status_code != 200:
+            return None
+        try:
+            data = (resp.json() or {}).get("data")
+        except (ValueError, AttributeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        self._cache_lru(self._market_stats_cache, mid, (time.time(), data), 512)
+        return data
+
+    async def market_sub_stats(self, mids: List[int], refresh: bool = False) -> Dict[str, Any]:
+        """按需批量补拉子盘口成交额/流动性（带 5 分钟缓存与限并发），供前端子选项按份额/成交排序。"""
+        uniq: List[int] = []
+        seen: "set[int]" = set()
+        for raw in mids:
+            try:
+                m = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if m > 0 and m not in seen:
+                seen.add(m)
+                uniq.append(m)
+                if len(uniq) >= 50:
+                    break
+        if uniq:
+            sem = asyncio.Semaphore(4)
+
+            async def _one(mid: int) -> None:
+                async with sem:
+                    await self._fetch_market_stats(mid, refresh=refresh)
+
+            await asyncio.gather(*(_one(m) for m in uniq))
+        out = {str(m): self._sub_market_metrics(m) for m in uniq}
+        return {"stats": out}
+
     async def _resolve_market_query(
         self, q: str, market_id: Optional[int], refresh: bool,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], str]:
@@ -4281,23 +4417,32 @@ class Board:
                         if aliases:
                             team_groups.append(aliases)
 
-        raw_entries: List[Tuple[Dict[str, Any], str, str]] = []
+        raw_entries: List[Tuple[Dict[str, Any], str, str, Optional[Dict[str, Any]], int]] = []
         seen_sub: "set[int]" = set()
         if all_cats:
             for c_obj in all_cats:
                 cv = str(c_obj.get("marketVariant") or "")
                 cs = str(c_obj.get("slug") or "")
-                for item in (c_obj.get("markets") or []):
-                    if isinstance(item, dict) and item.get("id") is not None:
-                        imid = int(item["id"])
-                        if imid not in seen_sub:
-                            seen_sub.add(imid)
-                            raw_entries.append((item, cv, cs))
+                c_st = c_obj.get("stats") if isinstance(c_obj.get("stats"), dict) else None
+                c_mkts = [it for it in (c_obj.get("markets") or []) if isinstance(it, dict) and it.get("id") is not None]
+                c_cnt = len(c_mkts)
+                for item in c_mkts:
+                    imid = int(item["id"])
+                    if imid not in seen_sub:
+                        seen_sub.add(imid)
+                        raw_entries.append((item, cv, cs, c_st, c_cnt))
         if mid not in seen_sub:
-            raw_entries.append((mkt, str((cat or {}).get("marketVariant") or mkt.get("marketVariant") or ""), str(mkt.get("categorySlug") or slug)))
+            raw_entries.append((
+                mkt,
+                str((cat or {}).get("marketVariant") or mkt.get("marketVariant") or ""),
+                str(mkt.get("categorySlug") or slug),
+                cat_stats or None,
+                1,
+            ))
 
         sub_markets: List[Dict[str, Any]] = []
-        for item, cv, cs in raw_entries:
+        for item, cv, cs, c_st, c_cnt in raw_entries:
+            imid = int(item["id"])
             item_outs = [o for o in (item.get("outcomes") or []) if isinstance(o, dict)]
             outs = [str(o.get("name") or "") for o in item_outs]
             yes_price = self._outcome_price(item_outs[0]) if item_outs else None
@@ -4306,9 +4451,10 @@ class Board:
                 str(o.get("status") or "").upper() in ("WON", "LOST") for o in item_outs
             )
             gk, glab, gord = _sub_market_group(item, cv, cs)
-            raw_title = " ".join(str(item.get("title") or item.get("question") or f"#{item['id']}").split())[:120]
+            raw_title = " ".join(str(item.get("title") or item.get("question") or f"#{imid}").split())[:120]
+            sub_metrics = self._sub_market_metrics(imid, item=item, cat_stats=c_st, cat_count=c_cnt)
             sub_markets.append({
-                "id": int(item["id"]),
+                "id": imid,
                 "title": _clean_sub_title(raw_title, gk) if gk else raw_title,
                 "question": " ".join(str(item.get("question") or item.get("title") or "").split())[:180],
                 "status": item_status,
@@ -4321,6 +4467,7 @@ class Board:
                 "group_label": glab,
                 "group_order": gord,
                 "line": _sports_line(item),
+                **sub_metrics,
             })
         if len(sub_markets) > 1 and any(sm["group"] for sm in sub_markets):
             sub_markets = _sort_sub_markets(sub_markets, team_groups)
@@ -5107,6 +5254,23 @@ class Board:
         if shown_items:
             self._fill_names(shown_items)
 
+        st["shares_total"] = round(sum(s["shares_total"] for s in sides_out), 2)
+        st["holders_total"] = sum(s["holders_total"] for s in sides_out)
+
+        cat_out = st["category"]
+        if isinstance(cat_out, dict) and isinstance(cat_out.get("markets"), list):
+            refreshed_subs: List[Dict[str, Any]] = []
+            for sm in cat_out["markets"]:
+                if not isinstance(sm, dict) or sm.get("id") is None:
+                    continue
+                fresh_m = self._sub_market_metrics(int(sm["id"]))
+                merged = dict(sm)
+                for mk in ("volume_total", "volume_24h", "liquidity", "shares_total", "holders_total", "local_vol"):
+                    if fresh_m.get(mk) is not None:
+                        merged[mk] = fresh_m[mk]
+                refreshed_subs.append(merged)
+            cat_out = {**cat_out, "markets": refreshed_subs}
+
         enriched_shown = sum(1 for w in shown_wallets if w in enriched_set)
         return {
             "state": st["state"],
@@ -5118,7 +5282,7 @@ class Board:
             "top": top,
             "target_top": st["target_top"],
             "metrics": m_list,
-            "category": st["category"],
+            "category": cat_out,
             "market": {
                 **{k: v for k, v in st["market"].items() if k != "outcomes"},
                 "volume_phase": st.get("volume_phase"),
@@ -5660,6 +5824,11 @@ class BoardServer:
                     if data is None:
                         return await self._json(writer, {"error": "请输入 predict.fun 市场链接、slug 或市场 ID"},
                                                 gz_ok, head_only, status=400)
+                    return await self._json(writer, data, gz_ok, head_only, extra=renew)
+                if path == "/api/market_sub_stats":
+                    raw_ids = [s.strip() for s in params.get("ids", "").split(",") if s.strip()]
+                    mids = [int(s) for s in raw_ids if _MARKET_ID_RE.fullmatch(s)][:50]
+                    data = await self.board.market_sub_stats(mids, refresh=params.get("refresh") == "1")
                     return await self._json(writer, data, gz_ok, head_only, extra=renew)
                 if path == "/api/hot_markets":
                     data = self.board.hot_markets(_int_param(params.get("limit"), 10))

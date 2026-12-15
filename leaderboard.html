@@ -769,6 +769,26 @@ details.table-view tr:hover { background: transparent; }
   background: var(--page); color: var(--ink); font: inherit; font-size: 12.5px;
 }
 .m-pf-pop-search input:focus { outline: none; border-color: var(--brand); background: var(--surface); box-shadow: 0 0 0 3px rgba(99, 85, 232, 0.12); }
+.m-pf-pop-sortbar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 6px 10px; border-bottom: 1px solid var(--grid); background: var(--page);
+}
+.m-pf-pop-seg { display: inline-flex; gap: 2px; padding: 2px; border-radius: 8px; background: var(--surface); border: 1px solid var(--grid); }
+.m-pf-pop-seg button {
+  height: 23px; padding: 0 8px; border: 0; border-radius: 6px; background: transparent;
+  color: var(--ink-2); font-size: 11.5px; font-weight: 550; cursor: pointer; white-space: nowrap;
+}
+.m-pf-pop-seg button:hover { color: var(--ink); }
+.m-pf-pop-seg button[aria-pressed="true"] { background: var(--ink); color: var(--surface); font-weight: 650; }
+.m-pf-pop-sort-r { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+.m-pf-pop-loading { font-size: 11px; color: var(--brand); font-weight: 550; white-space: nowrap; }
+.m-pf-pop-chip {
+  height: 25px; padding: 0 8px; border-radius: 7px; border: 1px solid var(--border);
+  background: var(--surface); color: var(--ink-2); font-size: 11.5px; font-weight: 550;
+  cursor: pointer; white-space: nowrap; transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+.m-pf-pop-chip:hover { border-color: var(--brand); color: var(--ink); }
+.m-pf-pop-chip[aria-pressed="true"] { border-color: var(--brand); background: rgba(99, 85, 232, 0.12); color: var(--brand); font-weight: 650; }
 .m-pf-pop-groups {
   display: flex; flex-wrap: nowrap; overflow-x: auto; gap: 5px;
   padding: 7px 10px; border-bottom: 1px solid var(--grid); scrollbar-width: none;
@@ -788,19 +808,35 @@ details.table-view tr:hover { background: transparent; }
   background: var(--surface); border-bottom: 1px solid var(--grid);
 }
 .m-pf-pop-opt {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
   width: 100%; padding: 8px 12px; border: 0; background: transparent; color: var(--ink);
   font-size: 13px; text-align: left; cursor: pointer; transition: background 0.12s;
 }
 .m-pf-pop-opt:hover { background: var(--hover); }
 .m-pf-pop-opt[aria-selected="true"] { background: rgba(99, 85, 232, 0.09); font-weight: 600; }
-.m-pf-pop-opt-l { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+.m-pf-pop-opt-l { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
 .m-pf-pop-chk { width: 14px; flex: none; color: var(--brand); font-size: 13px; font-weight: 700; text-align: center; }
 .m-pf-pop-lab { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.m-pf-pop-gtag {
+  flex: none; font-size: 10.5px; font-weight: 550; color: var(--ink-2);
+  padding: 1px 5px; border-radius: 5px; background: var(--page); border: 1px solid var(--grid); white-space: nowrap;
+}
+.m-pf-pop-right { display: inline-flex; align-items: center; gap: 7px; flex: none; }
+.m-pf-pop-act {
+  font-size: 11.5px; font-weight: 550; color: var(--ink-2);
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.m-pf-pop-act.hot { color: var(--up); font-weight: 600; }
+.m-pf-pop-act.zero { opacity: 0.42; font-weight: 450; }
 .m-pf-pop-meta { flex: none; font-size: 12px; font-weight: 600; color: var(--ink-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .m-pf-pop-meta.live { color: var(--up); }
 .m-pf-pop-meta.pre { color: var(--vol-pre); }
-.m-pf-pop-empty { padding: 18px 14px; text-align: center; font-size: 12.5px; color: var(--ink-2); }
+.m-pf-pop-empty { padding: 18px 14px; text-align: center; font-size: 12.5px; color: var(--ink-2); display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.m-pf-pop-empty-btn {
+  height: 26px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--border);
+  background: var(--page); color: var(--ink); font-size: 12px; font-weight: 550; cursor: pointer;
+}
+.m-pf-pop-empty-btn:hover { border-color: var(--brand); color: var(--brand); }
 
 .m-pf-mkt-acts { display: flex; align-items: center; gap: 10px; margin-left: auto; flex: none; }
 .m-pf-updated { font-size: 12px; color: var(--ink-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -1486,6 +1522,8 @@ details.table-view tr:hover { background: transparent; }
     mhot: null, mhotLoaded: false,
     mmob: 'all', mdata: null, mseq: 0, mtimer: 0, merror: '', msubKey: '', msubGrp: '',
     mpfPopOpen: false, mpfPopTab: 'sub', mpfPopGrp: 'all', mpfPopSearch: '', mpfPopKey: '',
+    mpfPopSort: 'default', mpfPopActiveOnly: false,
+    msubStats: {}, msubStatsLoading: false, msubStatsSeq: 0,
     mpfPending: '', mpfToastOnDone: false,
     inspectCtx: null
   };
@@ -2517,6 +2555,9 @@ details.table-view tr:hover { background: transparent; }
     var busy = state.mloading || !!(state.mdata && (state.mdata.state === 'running' || state.mdata.state === 'busy'));
     if (busy) return;
     closePfPop();
+    var subs = (state.mdata && state.mdata.category && Array.isArray(state.mdata.category.markets))
+      ? state.mdata.category.markets : [];
+    subs.forEach(function (sm) { if (sm && sm.id) delete state.msubStats[sm.id]; });
     state.merror = '';
     state.mpfPending = 'refresh';
     state.mpfToastOnDone = true;
@@ -3524,6 +3565,108 @@ details.table-view tr:hover { background: transparent; }
       canPick: hasPrimary || hasOther, curSub: curSub, label: label, price: price
     };
   }
+  function compactSubUsd(v) {
+    var n = Number(v);
+    if (!isFinite(n) || n <= 0) return '$0';
+    if (n < 10) return '$' + n.toFixed(n < 1 ? 2 : 1).replace(/\.0$/, '');
+    return compactUsd(n);
+  }
+  function compactShares(v) {
+    var n = Number(v);
+    if (!isFinite(n) || n <= 0) return '0份';
+    if (n < 1) return n.toFixed(1) + '份';
+    return (n < 10000 ? fmtInt.format(n) : fmtCompact.format(n)) + '份';
+  }
+  function shortSubGrpLabel(glab) {
+    if (!glab) return '';
+    if (glab === '总进球 / 总分') return '总进球';
+    return glab;
+  }
+  function syncSubStatsFromData(d) {
+    if (!d) return;
+    var subs = (d.category && Array.isArray(d.category.markets)) ? d.category.markets : [];
+    subs.forEach(function (sm) {
+      if (!sm || !sm.id) return;
+      var cur = state.msubStats[sm.id] || {};
+      ['volume_total', 'volume_24h', 'liquidity', 'shares_total', 'holders_total', 'local_vol'].forEach(function (k) {
+        if (sm[k] != null) cur[k] = sm[k];
+      });
+      state.msubStats[sm.id] = cur;
+    });
+    var mid = d.market && d.market.id;
+    if (mid) {
+      var curM = state.msubStats[mid] || {};
+      var sides = Array.isArray(d.sides) ? d.sides : [];
+      var shSum = sides.reduce(function (s, x) { return s + (x.shares_total || 0); }, 0);
+      var hSum = sides.reduce(function (s, x) { return s + (x.holders_total || 0); }, 0);
+      if (d.state === 'done' || shSum > 0) {
+        curM.shares_total = Math.round(shSum * 100) / 100;
+        curM.holders_total = hSum;
+      }
+      if (d.market.volume_total != null) curM.volume_total = d.market.volume_total;
+      if (d.market.volume_24h != null) curM.volume_24h = d.market.volume_24h;
+      if (d.market.liquidity != null) curM.liquidity = d.market.liquidity;
+      state.msubStats[mid] = curM;
+    }
+  }
+  function subMetrics(sm) {
+    var cached = (sm && sm.id && state.msubStats[sm.id]) || {};
+    var vol = cached.volume_total != null ? Number(cached.volume_total) : (sm.volume_total != null ? Number(sm.volume_total) : null);
+    var localVol = cached.local_vol != null ? Number(cached.local_vol) : (sm.local_vol != null ? Number(sm.local_vol) : 0);
+    var shares = cached.shares_total != null ? Number(cached.shares_total) : (sm.shares_total != null ? Number(sm.shares_total) : null);
+    var holders = cached.holders_total != null ? Number(cached.holders_total) : (sm.holders_total != null ? Number(sm.holders_total) : null);
+    var liq = cached.liquidity != null ? Number(cached.liquidity) : (sm.liquidity != null ? Number(sm.liquidity) : null);
+    var effVol = Math.max(vol != null ? vol : 0, localVol || 0);
+    var active = effVol > 0 || (shares != null && shares > 0);
+    return {
+      vol: vol, localVol: localVol, effVol: effVol,
+      shares: shares, holders: holders, liq: liq,
+      known: vol != null || shares != null || localVol > 0,
+      active: active
+    };
+  }
+  function compareSubByActivity(a, b, idxMap) {
+    var ma = subMetrics(a), mb = subMetrics(b);
+    if (ma.active !== mb.active) return ma.active ? -1 : 1;
+    if (mb.effVol !== ma.effVol) return mb.effVol - ma.effVol;
+    var sa = ma.shares || 0, sb = mb.shares || 0;
+    if (sb !== sa) return sb - sa;
+    var la = ma.liq || 0, lb = mb.liq || 0;
+    if (lb !== la) return lb - la;
+    return (idxMap[a.id] || 0) - (idxMap[b.id] || 0);
+  }
+  function ensureSubStats(subs, onUpdate) {
+    var missing = [];
+    (subs || []).forEach(function (sm) {
+      if (!sm || !sm.id) return;
+      var m = subMetrics(sm);
+      if (m.vol == null) missing.push(sm.id);
+    });
+    if (!missing.length) return;
+    var seq = ++state.msubStatsSeq;
+    state.msubStatsLoading = true;
+    if (onUpdate) onUpdate();
+    api('/api/market_sub_stats', { ids: missing.slice(0, 50).join(',') }).then(function (res) {
+      if (seq !== state.msubStatsSeq) return;
+      state.msubStatsLoading = false;
+      var map = (res && res.stats) || {};
+      Object.keys(map).forEach(function (k) {
+        var id = +k;
+        if (!id) return;
+        var cur = state.msubStats[id] || {};
+        var row = map[k] || {};
+        ['volume_total', 'volume_24h', 'liquidity', 'shares_total', 'holders_total', 'local_vol'].forEach(function (fk) {
+          if (row[fk] != null) cur[fk] = row[fk];
+        });
+        state.msubStats[id] = cur;
+      });
+      if (onUpdate) onUpdate();
+    }).catch(function () {
+      if (seq !== state.msubStatsSeq) return;
+      state.msubStatsLoading = false;
+      if (onUpdate) onUpdate();
+    });
+  }
   function renderPfPop(d) {
     var pop = $('m-pf-mkt-pop');
     if (!pop) return;
@@ -3578,12 +3721,24 @@ details.table-view tr:hover { background: transparent; }
     listBox.setAttribute('aria-label', '市场选项');
 
     if (tab === 'sub' && meta.subs.length > 1) {
+      var idxMap = {};
+      meta.subs.forEach(function (sm, i) { idxMap[sm.id] = i; });
+      var loadHintEl = null;
+      var activeChipBtn = null;
+      var syncSortUi = function () {
+        if (loadHintEl) loadHintEl.hidden = !state.msubStatsLoading;
+        if (activeChipBtn) activeChipBtn.setAttribute('aria-pressed', state.mpfPopActiveOnly ? 'true' : 'false');
+      };
       var fillSubList = function (scrollActive) {
+        syncSortUi();
         listBox.replaceChildren();
         var kw = (state.mpfPopSearch || '').trim().toLowerCase();
+        var sortByVol = state.mpfPopSort === 'vol';
+        var activeOnly = !!state.mpfPopActiveOnly;
         var activeEl = null;
-        var addOpt = function (sm) {
+        var addOpt = function (sm, showGrpTag) {
           var isAct = sm.id === meta.m.id;
+          var mt = subMetrics(sm);
           var btn = el('button', 'm-pf-pop-opt');
           btn.type = 'button';
           btn.setAttribute('role', 'option');
@@ -3592,10 +3747,40 @@ details.table-view tr:hover { background: transparent; }
           left.append(el('span', 'm-pf-pop-chk', isAct ? '✓' : ''));
           var lab = sm.title || sm.question || ('#' + sm.id);
           left.append(el('span', 'm-pf-pop-lab', lab));
-          var pr = sm.resolved ? '已结' : (sm.yes_price != null ? Math.round(sm.yes_price * 100) + '¢' : '');
+          if (showGrpTag && sm.group_label) {
+            left.append(el('span', 'm-pf-pop-gtag', shortSubGrpLabel(sm.group_label)));
+          }
           btn.append(left);
-          if (pr) btn.append(el('span', 'm-pf-pop-meta', pr));
-          btn.title = sm.question || lab;
+          var right = el('span', 'm-pf-pop-right');
+          var actTxt = '';
+          var actCls = 'm-pf-pop-act';
+          if (mt.shares != null && mt.shares > 0 && mt.effVol > 0) {
+            actTxt = compactShares(mt.shares) + ' · ' + compactSubUsd(mt.effVol);
+            actCls += ' hot';
+          } else if (mt.effVol > 0) {
+            actTxt = compactSubUsd(mt.effVol);
+            actCls += ' hot';
+          } else if (mt.shares != null && mt.shares > 0) {
+            actTxt = compactShares(mt.shares);
+            actCls += ' hot';
+          } else if (mt.vol === 0) {
+            actTxt = '$0';
+            actCls += ' zero';
+          } else if (state.msubStatsLoading && (sortByVol || activeOnly)) {
+            actTxt = '…';
+            actCls += ' zero';
+          }
+          if (actTxt) right.append(el('span', actCls, actTxt));
+          var pr = sm.resolved ? '已结' : (sm.yes_price != null ? Math.round(sm.yes_price * 100) + '¢' : '');
+          if (pr) right.append(el('span', 'm-pf-pop-meta', pr));
+          if (right.childNodes.length) btn.append(right);
+
+          var tipBits = [sm.question || lab];
+          if (mt.effVol > 0) tipBits.push('总成交 ' + compactSubUsd(mt.effVol));
+          if (mt.shares != null && mt.shares > 0) tipBits.push('总份额 ' + compactShares(mt.shares));
+          if (mt.holders != null && mt.holders > 0) tipBits.push(fmtInt.format(mt.holders) + ' 人持有');
+          btn.title = tipBits.join(' · ');
+
           btn.addEventListener('click', function () {
             if (sm.id === meta.m.id) closePfPop();
             else selectSubMarket(sm.id);
@@ -3604,12 +3789,29 @@ details.table-view tr:hover { background: transparent; }
           listBox.append(btn);
         };
         var matchSub = function (sm) {
-          if (!kw) return true;
-          var hay = ((sm.title || '') + ' ' + (sm.question || '') + ' ' + (sm.group_label || '')).toLowerCase();
-          return hay.indexOf(kw) >= 0;
+          if (kw) {
+            var hay = ((sm.title || '') + ' ' + (sm.question || '') + ' ' + (sm.group_label || '')).toLowerCase();
+            if (hay.indexOf(kw) < 0) return false;
+          }
+          if (activeOnly) {
+            var mt = subMetrics(sm);
+            if (!mt.active && !(state.msubStatsLoading && mt.vol == null)) return false;
+          }
+          return true;
         };
         var count = 0;
-        if (meta.subGroups) {
+        if (sortByVol) {
+          var pool = meta.subs;
+          if (meta.subGroups && state.mpfPopGrp !== 'all') {
+            pool = [];
+            meta.subGroups.forEach(function (g) {
+              if (g.key === state.mpfPopGrp) pool = g.items;
+            });
+          }
+          var ranked = pool.filter(matchSub).slice().sort(function (a, b) { return compareSubByActivity(a, b, idxMap); });
+          var showTag = !!(meta.subGroups && state.mpfPopGrp === 'all');
+          ranked.forEach(function (sm) { addOpt(sm, showTag); count++; });
+        } else if (meta.subGroups) {
           meta.subGroups.forEach(function (g) {
             if (state.mpfPopGrp !== 'all' && g.key !== state.mpfPopGrp) return;
             var matched = g.items.filter(matchSub);
@@ -3617,19 +3819,32 @@ details.table-view tr:hover { background: transparent; }
             if (state.mpfPopGrp === 'all') {
               listBox.append(el('div', 'm-pf-pop-sec', g.label + ' (' + matched.length + ')'));
             }
-            matched.forEach(function (sm) { addOpt(sm); count++; });
+            matched.forEach(function (sm) { addOpt(sm, false); count++; });
           });
         } else {
-          meta.subs.filter(matchSub).forEach(function (sm) { addOpt(sm); count++; });
+          meta.subs.filter(matchSub).forEach(function (sm) { addOpt(sm, false); count++; });
         }
         if (!count) {
-          listBox.append(el('div', 'm-pf-pop-empty', '没有匹配的盘口'));
-        } else if (scrollActive && activeEl) {
+          var emp = el('div', 'm-pf-pop-empty');
+          emp.append(el('span', null, activeOnly ? '当前筛选下暂无有成交的盘口' : '没有匹配的盘口'));
+          if (activeOnly) {
+            var resetBtn = el('button', 'm-pf-pop-empty-btn', '显示全部盘口');
+            resetBtn.type = 'button';
+            resetBtn.addEventListener('click', function () {
+              state.mpfPopActiveOnly = false;
+              fillSubList(true);
+            });
+            emp.append(resetBtn);
+          }
+          listBox.append(emp);
+        } else if (scrollActive && !sortByVol && activeEl) {
           requestAnimationFrame(function () {
             if (!listBox.isConnected || listBox.scrollHeight <= listBox.clientHeight) return;
             var tgt = activeEl.offsetTop - (listBox.clientHeight - activeEl.offsetHeight) / 2;
             listBox.scrollTop = Math.max(0, Math.min(listBox.scrollHeight - listBox.clientHeight, tgt));
           });
+        } else if (sortByVol) {
+          listBox.scrollTop = 0;
         }
       };
 
@@ -3649,6 +3864,52 @@ details.table-view tr:hover { background: transparent; }
         sWrap.append(inp);
         pop.append(sWrap);
       }
+
+      // 排序与筛选条：默认顺序 / 按份额·成交 ↓ + 仅看有成交
+      var sortBar = el('div', 'm-pf-pop-sortbar');
+      var seg = el('div', 'm-pf-pop-seg');
+      seg.setAttribute('role', 'group');
+      seg.setAttribute('aria-label', '子选项排序方式');
+      var bDef = el('button', null, '默认顺序');
+      bDef.type = 'button';
+      bDef.setAttribute('aria-pressed', state.mpfPopSort === 'default' ? 'true' : 'false');
+      var bVol = el('button', null, '按份额 / 成交 ↓');
+      bVol.type = 'button';
+      bVol.setAttribute('aria-pressed', state.mpfPopSort === 'vol' ? 'true' : 'false');
+      bDef.addEventListener('click', function () {
+        if (state.mpfPopSort === 'default') return;
+        state.mpfPopSort = 'default';
+        bDef.setAttribute('aria-pressed', 'true');
+        bVol.setAttribute('aria-pressed', 'false');
+        fillSubList(true);
+      });
+      bVol.addEventListener('click', function () {
+        if (state.mpfPopSort === 'vol') return;
+        state.mpfPopSort = 'vol';
+        bDef.setAttribute('aria-pressed', 'false');
+        bVol.setAttribute('aria-pressed', 'true');
+        fillSubList(false);
+        ensureSubStats(meta.subs, function () { if (state.mpfPopOpen) fillSubList(false); });
+      });
+      seg.append(bDef, bVol);
+
+      var sortR = el('div', 'm-pf-pop-sort-r');
+      loadHintEl = el('span', 'm-pf-pop-loading', '拉取中…');
+      loadHintEl.hidden = !state.msubStatsLoading;
+      activeChipBtn = el('button', 'm-pf-pop-chip', '仅看有成交');
+      activeChipBtn.type = 'button';
+      activeChipBtn.setAttribute('aria-pressed', state.mpfPopActiveOnly ? 'true' : 'false');
+      activeChipBtn.addEventListener('click', function () {
+        state.mpfPopActiveOnly = !state.mpfPopActiveOnly;
+        fillSubList(false);
+        if (state.mpfPopActiveOnly) {
+          ensureSubStats(meta.subs, function () { if (state.mpfPopOpen) fillSubList(false); });
+        }
+      });
+      sortR.append(loadHintEl, activeChipBtn);
+      sortBar.append(seg, sortR);
+      pop.append(sortBar);
+
       if (meta.subGroups) {
         var validGrp = state.mpfPopGrp === 'all' || meta.subGroups.some(function (g) { return g.key === state.mpfPopGrp; });
         if (!validGrp) state.mpfPopGrp = 'all';
@@ -3674,6 +3935,9 @@ details.table-view tr:hover { background: transparent; }
       }
       fillSubList(true);
       pop.append(listBox);
+      if (state.mpfPopSort === 'vol' || state.mpfPopActiveOnly) {
+        ensureSubStats(meta.subs, function () { if (state.mpfPopOpen) fillSubList(false); });
+      }
     } else if (tab === 'sub' && meta.ser && meta.serRounds.length) {
       var nowSec = Date.now() / 1000;
       var stepSec = meta.ser.step;
@@ -4066,6 +4330,7 @@ details.table-view tr:hover { background: transparent; }
     var views = sides.map(computeSideView);
     renderMarketHead(d, sides, views);
     renderMarketSummary(d, sides, views);
+    syncSubStatsFromData(d);
     renderHoldersBar(d);
     renderMarketMobTabs(sides, views);
     renderMarketSides(d, sides, views);

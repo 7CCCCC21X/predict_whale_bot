@@ -1185,13 +1185,15 @@ def pnl_from_1d(
 
 
 def pnl_from_hours_pts(
-    pts: List[Tuple[int, float]], hours: int, fetched_at: float,
+    pts: List[Tuple[int, float]], hours: int, fetched_at: float, xs: Optional[List[int]] = None,
 ) -> Tuple[Optional[float], Optional[float]]:
-    """/pnl?period=1d 小时曲线 → (总盈亏, 近 N 小时滚动盈亏)，1 <= hours <= 24。"""
+    """/pnl?period=1d 小时曲线 → (总盈亏, 近 N 小时滚动盈亏)，1 <= hours <= 24。
+    xs 可传入预先算好的横坐标列表（同一曲线算多个周期时省得反复重建）。"""
     if not pts:
         return None, None
     live_y = pts[-1][1]
-    xs = [x for x, _ in pts]
+    if xs is None:
+        xs = [x for x, _ in pts]
     target = fetched_at - hours * 3600
     if target < xs[0]:
         base = 0.0 if (len(pts) < 24 and xs[0] > fetched_at - 22 * 3600) else pts[0][1]
@@ -1206,12 +1208,14 @@ def pnl_from_hours_pts(
 
 def pnl_from_days_pts(
     pts: List[Tuple[int, float]], days: int, fetched_at: float, *, window_days: Optional[int],
+    xs: Optional[List[int]] = None,
 ) -> Tuple[Optional[float], Optional[float]]:
-    """/pnl?period=7d|30d|all 日线曲线 → (总盈亏, 近 N 天滚动盈亏)。"""
+    """/pnl?period=7d|30d|all 日线曲线 → (总盈亏, 近 N 天滚动盈亏)。xs 同上，可预先算好传入。"""
     if not pts:
         return None, None
     live_y = pts[-1][1]
-    xs = [x for x, _ in pts]
+    if xs is None:
+        xs = [x for x, _ in pts]
     target = fetched_at - days * 86400
     if target < xs[0]:
         if window_days is None or (len(pts) < window_days and xs[0] > fetched_at - (window_days - 1) * 86400):
@@ -1824,6 +1828,14 @@ MARKET_JOB_MAX = 2            # 最多同时跑 2 个市场分析任务
 MARKET_STARTS_PER_10MIN = 30  # 10 分钟内最多发起 30 次新市场分析
 MARKET_ENRICH_CONCURRENCY = 8 # 并发查持仓与官方盈亏
 MARKET_DUST_SHARES = 0.01     # 少于 0.01 份不计为持有者
+MARKET_ABANDON_SEC = 20.0     # 超过 20 秒没人轮询：分析任务不再派发新钱包，后台官方盈亏刷新也不再给它让路
+MARKET_RESOLVE_TIMEOUT_SEC = 12.0  # 解析市场链接（分类 + 市场详情）最多等 12 秒，免得被网页 20 秒连接超时直接掐断
+MARKET_RESOLVE_PAUSED_SEC = 1.0    # 限速桶暂停时只给缓存命中留 1 秒，要真发请求就直接回 busy
+MARKET_DETAIL_404_TTL_SEC = 60.0   # 市场详情 404 的负缓存
+LOCAL_METRICS_TTL_SEC = 30.0  # 热门市场 / 子盘口本地账本汇总缓存 30 秒（每次全扫持仓要几十到上百毫秒）
+MARKET_RESP_TTL_SEC = 10.0      # 市场分析应答缓存最长复用秒数（版本号没变时；状态栏等字段最多滞后这么久）
+SNAPSHOT_CACHE_DAYS = 7       # 旧快照缓存几天（近 7 天的异常 / 对倒视图要 5 天快照）
+TITLES_KEEP = 30000           # 已结算市场标题：内存和存盘保留同样多，重启后不会变回 #mid
 
 
 class Board:
@@ -1942,6 +1954,19 @@ class Board:
         self._pnl_all_cache: "OrderedDict[str, Tuple[float, Optional[float], List[Tuple[int, float]]]]" = OrderedDict()
         self._pnl_404_cache: "OrderedDict[str, float]" = OrderedDict()
         self._pos_cache: "OrderedDict[Tuple[int, str], Tuple[float, Dict[str, Dict[str, Any]], bool]]" = OrderedDict()
+        # 市场详情 404 的负缓存（刷新时清掉）
+        self._market_detail_404_cache: "OrderedDict[int, float]" = OrderedDict()
+        # 三条 PnL 曲线缓存每写一次 +1：市场分析应答缓存键靠它感知「别的任务刚好补到了同一个钱包的盈亏」
+        self._pnl_ver = 0
+        # 每个钱包按当前曲线缓存算好的各周期盈亏（键里带曲线对象本身、今天和周期列表，曲线一换就重算）
+        self._pnl_vals_memo: "OrderedDict[str, Tuple[Any, ...]]" = OrderedDict()
+        # 热门市场 / 子盘口本地账本汇总的短缓存
+        self._hot_cache: Dict[int, Tuple[float, Dict[str, Any]]] = {}
+        self._local_mkt_cache: "OrderedDict[int, Tuple[float, float, float]]" = OrderedDict()
+        # 市场分析应答编码好的字节（原文 / gzip）：id(应答) → 缓存条目，条目里持有应答本身，id 不会被复用
+        self._resp_enc: "OrderedDict[int, Dict[str, Any]]" = OrderedDict()
+        # 同一天的旧快照并发读只读一次（single-flight）
+        self._snapshot_loading: Dict[str, "asyncio.Future[DayData]"] = {}
         # 存盘时账本冻结：新成交先排队，结算和回补入账先等一等，存下来的账和"记到哪儿了"才对得上
         self._frozen = False
         self._held: Deque[Dict[str, Any]] = deque(maxlen=100000)
@@ -2379,7 +2404,7 @@ class Board:
         m.resolved_at = resolved_at
         self.titles[m.id] = (m.title, m.slug, sub_id)
         self.titles.move_to_end(m.id)
-        while len(self.titles) > 40000:
+        while len(self.titles) > TITLES_KEEP:
             self.titles.popitem(last=False)
         self.stats["booked"] += 1
         self._dirty = True
@@ -2882,8 +2907,9 @@ class Board:
     async def _official_loop(self, stop: asyncio.Event) -> None:
         inflight: "set[asyncio.Task[bool]]" = set()
         while not stop.is_set():
-            if any(not job.done() for job in self._market_jobs.values()):
-                # 管理员正在做市场分析：后台榜的官方盈亏刷新先让出额度，市场分析完立刻恢复
+            if self._market_job_watched(time.time()):
+                # 管理员正在做市场分析：后台榜的官方盈亏刷新先让出额度，市场分析完立刻恢复。
+                # 只给最近 MARKET_ABANDON_SEC 秒内还有人轮询的任务让路：网页关掉后的残余任务不再卡住官方盈亏
                 await _sleep_or_stop(stop, 0.5)
                 continue
             now = time.time()
@@ -2978,6 +3004,7 @@ class Board:
         except OSError as exc:
             self._warn("snap", "[board] 存 %s 的榜单失败：%s", day, exc)
         self._snapshot_cache.pop(day, None)
+        self._snapshot_loading.pop(day, None)     # 在途的旧文件读取读完也不进缓存
 
     async def _housekeeping_loop(self, stop: asyncio.Event) -> None:
         last_save = time.monotonic()
@@ -3074,7 +3101,7 @@ class Board:
         for day in list(self.days):
             await emit("day", self.days[day].items(), dict, CHUNK_ROWS, day=day)
         await emit("names", self.names.items(), dict, 4 * CHUNK)
-        await emit("titles", itertools.islice(self.titles.items(), max(0, len(self.titles) - 20000), None),
+        await emit("titles", itertools.islice(self.titles.items(), max(0, len(self.titles) - TITLES_KEEP), None),
                    lambda part: [[mid, *v] for mid, v in part])
         lines.append(_dumps({"t": "cats", "rows": {k: list(v) for k, v in list(self.cats.items())}}))
         if self.cat_starts:
@@ -3295,7 +3322,8 @@ class Board:
         return sorted((d for d in days if d <= today), reverse=True)[:60]
 
     async def _day_data(self, day: str) -> "DayData":
-        """某天的明细 + 官方盈亏。内存里没有就到线程里读那天的快照文件。"""
+        """某天的明细 + 官方盈亏。内存里没有就到线程里读那天的快照文件。
+        同一天的并发请求只读一次文件（single-flight）；某个请求被取消不影响其它在等的请求。"""
         if day in self.days:
             return DayData(self.days[day], self.off_day.get(day, {}), self.names, self.coverage_from, False, self.phase_since)
         hit = self._snapshot_cache.get(day)
@@ -3305,16 +3333,37 @@ class Board:
         path = self._day_path(day)
         if not (self.persist_ok and os.path.exists(path)):
             return DayData(None, {}, self.names, 0.0, False, 0.0)
+        task = self._snapshot_loading.get(day)
+        if task is None:
+            task = asyncio.get_running_loop().create_task(self._load_snapshot(day, path))
+            self._snapshot_loading[day] = task
+        return await asyncio.shield(task)
+
+    async def _load_snapshot(self, day: str, path: str) -> "DayData":
+        me = asyncio.current_task()
         try:
-            data = await asyncio.to_thread(self._read_day_file, path)
-        except Exception as exc:
-            self._warn("snapread", "[board] 读 %s 的快照失败：%s", day, type(exc).__name__)
-            return DayData(None, {}, self.names, 0.0, False, 0.0)
-        self._snapshot_cache[day] = data
-        while len(self._snapshot_cache) > 3:
-            self._snapshot_cache.popitem(last=False)
-        settle_gc()
-        return data
+            try:
+                data = await asyncio.to_thread(self._read_day_file, path)
+            except Exception as exc:
+                self._warn("snapread", "[board] 读 %s 的快照失败：%s", day, type(exc).__name__)
+                return DayData(None, {}, self.names, 0.0, False, 0.0)
+            # 读的过程中那天的快照被重写过（_write_day_file 会作废在途的读），这份旧的就不进缓存
+            if self._snapshot_loading.get(day) is me:
+                self._snapshot_cache[day] = data
+                self._snapshot_cache.move_to_end(day)
+                while len(self._snapshot_cache) > SNAPSHOT_CACHE_DAYS:
+                    self._snapshot_cache.popitem(last=False)
+            # 并发读好几天时只让最后读完的那个做一次 gc，不要每天各卡一次
+            if not any(t is not me for t in self._snapshot_loading.values()):
+                settle_gc()
+            return data
+        finally:
+            if self._snapshot_loading.get(day) is me:
+                self._snapshot_loading.pop(day, None)
+
+    async def _days_data(self, days: List[str]) -> List["DayData"]:
+        """并发读好几天的数据（每天各自 single-flight），顺序和传入的一致。"""
+        return list(await asyncio.gather(*(self._day_data(d) for d in days)))
 
     def _read_day_file(self, path: str) -> "DayData":
         """在线程里跑。快照里的细分编号是写文件时的，换成现在的编号。"""
@@ -3726,9 +3775,8 @@ class Board:
         disp: Dict[str, str] = {}
         covered: List[str] = []
         coverage_from = 0.0
-        for back in range(days):
-            day = DayClock.shift(today, -back)
-            data = await self._day_data(day)
+        day_list = [DayClock.shift(today, -back) for back in range(days)]
+        for day, data in zip(day_list, await self._days_data(day_list)):
             if data.stats is None:
                 continue
             covered.append(day)
@@ -3804,9 +3852,8 @@ class Board:
         disp: Dict[str, str] = {}
         covered: List[str] = []
         coverage_from = 0.0
-        for back in range(days):
-            day = DayClock.shift(today, -back)
-            data = await self._day_data(day)
+        day_list = [DayClock.shift(today, -back) for back in range(days)]
+        for day, data in zip(day_list, await self._days_data(day_list)):
             if data.stats is None:
                 continue
             covered.append(day)
@@ -4202,11 +4249,19 @@ class Board:
             if hit is not None and now - hit[0] < MARKET_TTL_SEC:
                 self._market_detail_cache.move_to_end(mid)
                 return hit[1], ""
+            hit404 = self._market_detail_404_cache.get(mid)
+            if hit404 is not None:
+                if now - hit404 < MARKET_DETAIL_404_TTL_SEC:
+                    return None, f"未找到市场 #{mid}"
+                self._market_detail_404_cache.pop(mid, None)
+        else:
+            self._market_detail_404_cache.pop(mid, None)
         await self._wait_market_other()
         resp = await self._get(f"/v1/markets/{mid}", {"includeStats": "true"}, self.bucket_other)
         if resp is None:
             return None, "Predict 接口没有应答，稍后再试"
         if resp.status_code == 404:
+            self._cache_lru(self._market_detail_404_cache, mid, time.time(), 512)
             return None, f"未找到市场 #{mid}"
         if resp.status_code in (401, 403):
             return None, f"接口拒绝访问（HTTP {resp.status_code}），检查 PREDICT_API_KEY"
@@ -4218,8 +4273,31 @@ class Board:
             return None, "接口返回的不是合法 JSON"
         if not isinstance(data, dict) or data.get("id") is None:
             return None, f"未找到市场 #{mid}"
+        self._market_detail_404_cache.pop(mid, None)
         self._cache_lru(self._market_detail_cache, mid, (time.time(), data), 128)
         return data, ""
+
+    def _local_market_totals(self, mid: int, now: float) -> Tuple[float, float]:
+        """本地实时内存账本里该市场的 (成交额, 持仓份额) 合计；按市场缓存 LOCAL_METRICS_TTL_SEC 秒，
+        免得每次轮询都把这个市场的全部持仓扫一遍。"""
+        hit = self._local_mkt_cache.get(mid)
+        if hit is not None and now - hit[0] < LOCAL_METRICS_TTL_SEC:
+            return hit[1], hit[2]
+        local_vol = 0.0
+        local_shares = 0.0
+        lm = self.markets.get(mid)
+        if lm is not None and lm.wallets:
+            for w in lm.wallets:
+                p = self.pos.get((w, mid))
+                if p is None:
+                    continue
+                if p.vol > 0.0:
+                    local_vol += p.vol
+                for sh in p.shares.values():
+                    if sh > MARKET_DUST_SHARES:
+                        local_shares += sh
+        self._cache_lru(self._local_mkt_cache, mid, (now, local_vol, local_shares), 2048)
+        return local_vol, local_shares
 
     def _sub_market_metrics(
         self,
@@ -4246,20 +4324,8 @@ class Board:
         vol_24h = _first_float(stats_src.get("volume24hUsd"))
         liq = _first_float(stats_src.get("totalLiquidityUsd"))
 
-        # 本地实时内存账本（WS/轮询记账）
-        local_vol = 0.0
-        local_shares = 0.0
-        lm = self.markets.get(mid)
-        if lm is not None and lm.wallets:
-            for w in lm.wallets:
-                p = self.pos.get((w, mid))
-                if p is None:
-                    continue
-                if p.vol > 0.0:
-                    local_vol += p.vol
-                for sh in p.shares.values():
-                    if sh > MARKET_DUST_SHARES:
-                        local_shares += sh
+        # 本地实时内存账本（WS/轮询记账），短缓存
+        local_vol, local_shares = self._local_market_totals(mid, now)
 
         # 已分析过的子市场缓存：直接复用精确两方总份额与持有人数
         shares_total: Optional[float] = None
@@ -4513,6 +4579,7 @@ class Board:
             imid = int(item["id"])
             if refresh:
                 self._market_stats_cache.pop(imid, None)
+                self._local_mkt_cache.pop(imid, None)
                 if imid != mid:
                     self._market_detail_cache.pop(imid, None)
             item_outs = [o for o in (item.get("outcomes") or []) if isinstance(o, dict)]
@@ -4646,6 +4713,68 @@ class Board:
         }
         return True
 
+    def _market_job_watched(self, now: float) -> bool:
+        """有没有仍在跑、而且最近 MARKET_ABANDON_SEC 秒内还有人轮询的市场分析任务。"""
+        for k, job in self._market_jobs.items():
+            if job.done():
+                continue
+            st = self._market_states.get(k)
+            if st is None:
+                continue
+            if now - float(st.get("last_polled_at") or st.get("created_at") or 0.0) <= MARKET_ABANDON_SEC:
+                return True
+        return False
+
+    def _poll_market_state(
+        self, mid: int, st: Dict[str, Any], q: str, top: int, m_list: List[str], now: float,
+        cat_info: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """复用 5 分钟内的分析状态：任务在跑就回快照；已完成但 top / 周期不够、或上次因没人轮询
+        中途停下（incomplete）就续跑补查（不重拉成交）。返回 None 表示这份状态没法复用。"""
+        if cat_info is not None and st.get("category") is not cat_info:
+            st["category"] = cat_info
+            st["cat_ver"] = int(st.get("cat_ver") or 0) + 1
+        st["query"] = q
+        st["last_polled_at"] = now
+        self._market_states.move_to_end(mid)
+        tier_need = self._sync_market_tiers(st, m_list)
+        job = self._market_jobs.get(mid)
+        if job is not None and not job.done():
+            if top > st["target_top"]:
+                st["target_top"] = top
+            return self._build_market_response(st, top, m_list)
+        if st["state"] != "done":
+            return None
+        if st["target_top"] >= top and not tier_need and not st.get("incomplete"):
+            return self._build_market_response(st, top, m_list)
+        st["target_top"] = max(st["target_top"], top)
+        st["state"] = "running"
+        st["phase"] = "enriching"
+        st["error"] = ""
+        st["incomplete"] = False
+        self._start_market_job(mid, st, skip_matches=True)
+        return self._build_market_response(st, top, m_list)
+
+    def _market_busy_response(
+        self, q: str, market_id: Optional[int], top: int, m_list: List[str], wait: float,
+    ) -> Dict[str, Any]:
+        """限速桶暂停、解析市场要真发请求时，直接回前端已支持的 busy（前端会自动隔几秒重试），
+        不让请求挂到网页 20 秒连接超时被掐断。手上有这个市场的旧状态就带上，页面不至于清空。"""
+        retry = max(1, int(math.ceil(wait)))
+        msg = f"Predict 接口额度暂时用满，先让给告警，约 {retry} 秒后自动重试"
+        st = self._market_states.get(int(market_id)) if market_id else None
+        if st is not None and st.get("state") != "error" and "wallets" in st and "outcomes" in (st.get("market") or {}):
+            base = self._build_market_response(st, top, m_list)
+            return {**base, "state": "busy", "phase": "busy", "error": msg, "retry_after": retry}
+        out: Dict[str, Any] = {
+            "state": "busy", "phase": "busy", "error": msg, "retry_after": retry,
+            "query": q, "tz": self.clock.tz_name, "top": top, "metrics": m_list,
+        }
+        if st is not None:
+            out["category"] = st.get("category")
+            out["market"] = {k: v for k, v in (st.get("market") or {}).items() if k != "outcomes"}
+        return out
+
     async def market_holders(
         self,
         q: str,
@@ -4667,27 +4796,27 @@ class Board:
         # 轮询时前端带上已解析好的 market_id：直接走内存快照，不重查分类/市场详情
         if not refresh and market_id is not None and market_id > 0:
             st0 = self._market_states.get(int(market_id))
-            job0 = self._market_jobs.get(int(market_id))
             if st0 is not None and now - st0["created_at"] < MARKET_TTL_SEC and st0["state"] != "error":
-                st0["query"] = q
-                st0["last_polled_at"] = now
-                self._market_states.move_to_end(int(market_id))
-                tier_need = self._sync_market_tiers(st0, m_list)
-                if job0 is not None and not job0.done():
-                    if top > st0["target_top"]:
-                        st0["target_top"] = top
-                    return self._build_market_response(st0, top, m_list)
-                if st0["state"] == "done" and st0["target_top"] >= top and not tier_need:
-                    return self._build_market_response(st0, top, m_list)
-                if st0["state"] == "done" and (top > st0["target_top"] or tier_need):
-                    st0["target_top"] = max(st0["target_top"], top)
-                    st0["state"] = "running"
-                    st0["phase"] = "enriching"
-                    st0["error"] = ""
-                    self._start_market_job(int(market_id), st0, skip_matches=True)
-                    return self._build_market_response(st0, top, m_list)
+                reused = self._poll_market_state(int(market_id), st0, q, top, m_list, now)
+                if reused is not None:
+                    return reused
 
-        cat_info, mkt_info, err = await self._resolve_market_query(q, market_id, refresh)
+        # 解析市场要查分类 / 市场详情：限速桶暂停时只给缓存命中留一点时间，要真发请求就回 busy；
+        # 平时也最多等 MARKET_RESOLVE_TIMEOUT_SEC 秒，保证在网页 20 秒连接超时之前给出 JSON 应答
+        paused = time.monotonic() < self.bucket_other.pause_until
+        try:
+            cat_info, mkt_info, err = await asyncio.wait_for(
+                self._resolve_market_query(q, market_id, refresh),
+                MARKET_RESOLVE_PAUSED_SEC if paused else MARKET_RESOLVE_TIMEOUT_SEC,
+            )
+        except asyncio.TimeoutError:
+            wait = self.bucket_other.pause_until - time.monotonic()
+            if wait > 0:
+                return self._market_busy_response(q, market_id, top, m_list, wait)
+            return {
+                "state": "error", "phase": "error", "error": "查询市场超时（Predict 接口太慢），请稍后再试",
+                "query": q, "tz": self.clock.tz_name, "top": top, "metrics": m_list,
+            }
         if err or mkt_info is None or cat_info is None:
             return {
                 "state": "error", "phase": "error", "error": err or "未找到该市场",
@@ -4701,24 +4830,9 @@ class Board:
         running = job is not None and not job.done()
 
         if st is not None and not refresh and now - st["created_at"] < MARKET_TTL_SEC and st["state"] != "error":
-            st["category"] = cat_info
-            st["query"] = q
-            st["last_polled_at"] = now
-            self._market_states.move_to_end(mid)
-            tier_need = self._sync_market_tiers(st, m_list)
-            if running:
-                if top > st["target_top"]:
-                    st["target_top"] = top
-                return self._build_market_response(st, top, m_list)
-            if st["state"] == "done" and st["target_top"] >= top and not tier_need:
-                return self._build_market_response(st, top, m_list)
-            if st["state"] == "done" and (top > st["target_top"] or tier_need):
-                st["target_top"] = max(st["target_top"], top)
-                st["state"] = "running"
-                st["phase"] = "enriching"
-                st["error"] = ""
-                self._start_market_job(mid, st, skip_matches=True)
-                return self._build_market_response(st, top, m_list)
+            reused = self._poll_market_state(mid, st, q, top, m_list, now, cat_info=cat_info)
+            if reused is not None:
+                return reused
 
         self._reap_abandoned_market_jobs(
             now,
@@ -4752,6 +4866,9 @@ class Board:
             "req_ver": 0, "enriched_tiers": {"1d": set(), "30d": set(), "all": set()},
             "matches_pages": 0, "matches_count": 0, "volume_phase": None,
             "matches_truncated": False, "rate_limited": False,
+            # rank_ver：wallets / live_pos / 选项列表变了才 +1（排序缓存用）；enrich_ver：每补完一个钱包 +1；
+            # cat_ver：分类信息换了 +1；incomplete：没人轮询时中途停下，下次轮询续跑
+            "rank_ver": 0, "enrich_ver": 0, "cat_ver": 0, "incomplete": False,
         }
         self._market_states[mid] = st
         self._market_states.move_to_end(mid)
@@ -4781,13 +4898,21 @@ class Board:
                     return
             st["phase"] = "enriching"
             st["updated_at"] = time.time()
-            await self._enrich_market_holders(st)
+            complete = await self._enrich_market_holders(st)
             st["state"] = "done"
             st["phase"] = "done"
             st["fetched_at"] = time.time()
             st["updated_at"] = st["fetched_at"]
-            st["refresh"] = False
             st["rate_limited"] = False
+            if complete is False:
+                # 没人轮询了，中途停下：标成 incomplete，下次有人轮询就续跑补查（refresh 标记留着，
+                # 续跑时剩下还没查的钱包照样强制拉新数据）
+                st["incomplete"] = True
+                LOG.info("[board] 市场分析 %s 超过 %.0f 秒没人轮询，先停在 %d 个钱包，下次打开续查",
+                         mid, MARKET_ABANDON_SEC, len(st["enriched_wallets"]))
+            else:
+                st["incomplete"] = False
+                st["refresh"] = False
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -4796,12 +4921,38 @@ class Board:
             st["phase"] = "error"
             st["error"] = "分析过程发生内部错误"
 
+    @staticmethod
+    def _trim_market_match(ev: Dict[str, Any], keep_market: bool) -> Dict[str, Any]:
+        """保留市场持有者聚合所需的最小字段；每条成交里 3KB+ 的 market 对象只留首次所需字段，
+        避免 12,000 条成交把单次分析峰值内存撑到上百 MB。"""
+        out: Dict[str, Any] = {
+            "settlementId": ev.get("settlementId"),
+            "transactionHash": ev.get("transactionHash"),
+            "executedAt": ev.get("executedAt"),
+            "taker": ev.get("taker"),
+            "makers": ev.get("makers"),
+        }
+        if keep_market:
+            m = ev.get("market")
+            if isinstance(m, dict):
+                trimmed_mkt: Dict[str, Any] = {}
+                for k in (
+                    "outcomes", "speedBump", "categorySlug", "seriesSlug",
+                    "slug", "marketVariant", "createdAt", "startsAt", "endsAt",
+                ):
+                    if k in m:
+                        trimmed_mkt[k] = m[k]
+                if trimmed_mkt:
+                    out["market"] = trimmed_mkt
+        return out
+
     async def _fetch_market_matches(self, st: Dict[str, Any]) -> bool:
         mid = st["mid"]
         rows: List[Dict[str, Any]] = []
         after: Optional[str] = None
         truncated = False
         error = ""
+        got_mkt = False
         for page in range(MARKET_MATCHES_PAGES + 1):
             if page == MARKET_MATCHES_PAGES:
                 truncated = True
@@ -4825,7 +4976,13 @@ class Board:
             if not isinstance(data, list):
                 error = "成交接口返回格式不对"
                 break
-            rows.extend(x for x in data if isinstance(x, dict))
+            for x in data:
+                if not isinstance(x, dict):
+                    continue
+                trimmed = self._trim_market_match(x, keep_market=not got_mkt)
+                if not got_mkt and "market" in trimmed:
+                    got_mkt = True
+                rows.append(trimmed)
             st["matches_pages"] = page + 1
             st["matches_count"] = len(rows)
             st["updated_at"] = time.time()
@@ -4860,6 +5017,7 @@ class Board:
             if o["price"] is None and o["token"] in agg["last_prices"]:
                 o["price"] = round(agg["last_prices"][o["token"]], 4)
         st["wallets"] = agg["wallets"]
+        self._bump_rank(st)
         st["last_prices"] = agg["last_prices"]
         st["matches_count"] = agg["match_count"]
         if agg["live_from"] is not None:
@@ -4897,11 +5055,27 @@ class Board:
         w = st["wallets"].get(wallet)
         return float(w["est"].get(tok, 0.0)) if w is not None else 0.0
 
+    @staticmethod
+    def _bump_rank(st: Dict[str, Any]) -> None:
+        """wallets / live_pos / 选项列表有变动时调用：排序缓存随之失效。"""
+        st["rank_ver"] = int(st.get("rank_ver") or 0) + 1
+
     def _rank_market_sides(self, st: Dict[str, Any]) -> List[List[Tuple[str, str, float]]]:
-        """按当前有效份额给每个选项的持有者降序排：返回 [[(wallet_lower, disp, shares), ...], ...]。"""
-        out: List[List[Tuple[str, str, float]]] = []
+        """按当前有效份额给每个选项的持有者降序排：返回 [[(wallet_lower, disp, shares), ...], ...]。
+
+        结果按 rank_ver 缓存（再加对象身份 / 长度兜底，防漏 bump）；调用方只读不改。"""
         wallets = st["wallets"]
-        for o in st["market"]["outcomes"]:
+        live_pos = st["live_pos"]
+        outcomes = st["market"]["outcomes"]
+        key = (
+            int(st.get("rank_ver") or 0), id(wallets), id(live_pos), id(outcomes),
+            len(wallets), len(live_pos), len(outcomes),
+        )
+        cached = st.get("_rank_cache")
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        out: List[List[Tuple[str, str, float]]] = []
+        for o in outcomes:
             tok = o["token"]
             items: List[Tuple[str, str, float]] = []
             for w, info in wallets.items():
@@ -4910,6 +5084,7 @@ class Board:
                     items.append((w, info["disp"], sh))
             items.sort(key=lambda x: -x[2])
             out.append(items)
+        st["_rank_cache"] = (key, out)
         return out
 
     def _is_pnl_404(self, wallet: str, now: float) -> bool:
@@ -4947,6 +5122,7 @@ class Board:
         if resp.status_code == 404:
             self._cache_lru(self._pnl_404_cache, wallet, fetched_at, 5000)
             self._cache_lru(self._pnl30_cache, wallet, (fetched_at, None, [], win_days), 5000)
+            self._pnl_ver += 1  # 盈亏缓存变了：市场分析的应答缓存跟着失效
             return None, False
         self._pnl_404_cache.pop(wallet, None)
         try:
@@ -4956,6 +5132,7 @@ class Board:
         pts = parse_pnl_points(points)
         total_pnl = pts[-1][1] if pts else None
         self._cache_lru(self._pnl30_cache, wallet, (fetched_at, total_pnl, pts, win_days), 5000)
+        self._pnl_ver += 1  # 盈亏缓存变了：市场分析的应答缓存跟着失效
         return total_pnl, total_pnl is not None
 
     async def _fetch_wallet_pnl_all(
@@ -4978,6 +5155,7 @@ class Board:
         if resp.status_code == 404:
             self._cache_lru(self._pnl_404_cache, wallet, fetched_at, 5000)
             self._cache_lru(self._pnl_all_cache, wallet, (fetched_at, None, []), 5000)
+            self._pnl_ver += 1  # 盈亏缓存变了：市场分析的应答缓存跟着失效
             return None, False
         self._pnl_404_cache.pop(wallet, None)
         try:
@@ -4987,6 +5165,7 @@ class Board:
         pts = parse_pnl_points(points)
         total_pnl = pts[-1][1] if pts else None
         self._cache_lru(self._pnl_all_cache, wallet, (fetched_at, total_pnl, pts), 5000)
+        self._pnl_ver += 1  # 盈亏缓存变了：市场分析的应答缓存跟着失效
         return total_pnl, total_pnl is not None
 
     async def _fetch_wallet_pnl1(
@@ -5016,6 +5195,7 @@ class Board:
         if resp.status_code == 404:
             self._cache_lru(self._pnl_404_cache, wallet, fetched_at, 5000)
             self._cache_lru(self._pnl1_cache, wallet, (fetched_at, None, None, []), 5000)
+            self._pnl_ver += 1  # 盈亏缓存变了：市场分析的应答缓存跟着失效
             return None, None, False
         self._pnl_404_cache.pop(wallet, None)
         try:
@@ -5030,6 +5210,7 @@ class Board:
         pts = parse_pnl_points(points)
         total_pnl, pnl_1d = pnl_from_1d_pts(pts, self.clock, fetched_at, self.off_mid.get(wallet))
         self._cache_lru(self._pnl1_cache, wallet, (fetched_at, total_pnl, pnl_1d, pts), 5000)
+        self._pnl_ver += 1  # 盈亏缓存变了：市场分析的应答缓存跟着失效
         return total_pnl, pnl_1d, total_pnl is not None
 
     async def _fetch_wallet_market_pos(
@@ -5154,6 +5335,7 @@ class Board:
             if pos_ok and pos_map is not None and (bool(pos_map) or has_account):
                 self._cache_lru(self._pos_cache, (st["mid"], wallet), (time.time(), pos_map, True), 5000)
                 st["live_pos"][wallet] = pos_map
+                self._bump_rank(st)
                 st["verified_wallets"].add(wallet)
                 if not pos_map:
                     closed_zero = True
@@ -5177,15 +5359,18 @@ class Board:
             st["enriched_wallets"].add(wallet)
         st["rate_limited"] = time.monotonic() < self.bucket_other.pause_until
         st["updated_at"] = time.time()
+        st["enrich_ver"] = int(st.get("enrich_ver") or 0) + 1
         if not closed_zero:
             self.want_names([disp])
 
-    def _wallet_anomaly_flags(self, wallet: str) -> List[str]:
-        """从近 3 天内存账本查该钱包是否命中看板的异常规则（零额外 API 请求）。"""
-        today = self.today()
+    def _wallet_anomaly_flags(self, wallet: str, today: Optional[str] = None) -> List[str]:
+        """从内存账本（近 DAYS_IN_MEMORY 天，即今天和昨天）查该钱包是否命中看板的异常规则（零额外 API 请求）。
+        today 由调用方一次算好传进来，省得每个持有者都重算。"""
+        if today is None:
+            today = self.today()
         early_n, early_vol = 0, 0.0
         vol_sum, wash_vol = 0.0, 0.0
-        for d_off in range(3):
+        for d_off in range(DAYS_IN_MEMORY):
             day_map = self.days.get(DayClock.shift(today, -d_off))
             if not day_map:
                 continue
@@ -5205,18 +5390,27 @@ class Board:
             flags.append("wash")
         return flags
 
-    async def _enrich_market_holders(self, st: Dict[str, Any]) -> None:
+    async def _enrich_market_holders(self, st: Dict[str, Any]) -> bool:
+        """补查各边头部持有者的实时持仓 / 盈亏。正常补完返回 True；
+        超过 MARKET_ABANDON_SEC 秒没人轮询而中途停下（只等在途的跑完，不再排新钱包）返回 False。"""
         market_tokens = {o["token"] for o in st["market"]["outcomes"]}
         if not market_tokens:
-            return
+            return True
         seen_ver = int(st.get("req_ver") or 0)
         attempted: "set[str]" = set(st["enriched_wallets"])
         scanned_per_side: List[int] = [0] * len(st["market"]["outcomes"])
         in_flight: Dict["asyncio.Task[None]", str] = {}
         in_flight_wallets: "set[str]" = set()
+        abandoned = False
 
         def _fill_slots() -> None:
-            nonlocal seen_ver, attempted, scanned_per_side
+            nonlocal seen_ver, attempted, scanned_per_side, abandoned
+            # 网页关了 / 切走了：不再排新钱包，省下额度；在途的让它跑完
+            last_poll = float(st.get("last_polled_at") or st.get("created_at") or 0.0)
+            if time.time() - last_poll > MARKET_ABANDON_SEC:
+                abandoned = True
+                return
+            abandoned = False
             cur_ver = int(st.get("req_ver") or 0)
             if cur_ver != seen_ver:
                 seen_ver = cur_ver
@@ -5263,34 +5457,54 @@ class Board:
                 for t in done_tasks:
                     w = in_flight.pop(t)
                     in_flight_wallets.discard(w)
-                    # 传播意外异常（不含正常完成）
-                    t.result()
+                    if t.cancelled():
+                        continue
+                    # 单个钱包出意外异常只跳过这个钱包（仍算已尝试），不拖垮整个市场分析；
+                    # 只有外层任务被取消（CancelledError）才往上抛
+                    exc = t.exception()
+                    if exc is not None:
+                        LOG.warning("[board] 市场分析补查钱包 %s 出错（%s），跳过", w, type(exc).__name__, exc_info=exc)
+                        st["enrich_ver"] = int(st.get("enrich_ver") or 0) + 1
                 _fill_slots()
         finally:
             if in_flight:
                 for t in list(in_flight):
                     t.cancel()
                 await asyncio.gather(*in_flight.keys(), return_exceptions=True)
+        return not abandoned
 
     def _wallet_pnl_values(
-        self, wallet: str, metrics: List[str],
+        self, wallet: str, metrics: List[str], today: Optional[str] = None,
     ) -> Tuple[Dict[str, Optional[float]], Optional[float], Optional[float], Optional[float]]:
-        """从曲线缓存实时算出请求的所有自定义周期盈亏，以及兼容的 (pnl_all, pnl_1d, pnl_7d)。"""
-        today = self.today()
+        """从曲线缓存实时算出请求的所有自定义周期盈亏，以及兼容的 (pnl_all, pnl_1d, pnl_7d)。
+
+        结果按钱包记忆：曲线缓存条目（按对象身份比）、当天离线盈亏、日期和周期列表都没变就直接复用，
+        省得每次轮询都对同一批曲线重建横坐标、二分查找。today 可由调用方一次算好传入。"""
+        if today is None:
+            today = self.today()
         p1 = self._pnl1_cache.get(wallet)
         p30 = self._pnl30_cache.get(wallet)
         pa = self._pnl_all_cache.get(wallet)
+        off_day = self.off_day.get(today)
+        off = off_day.get(wallet) if off_day else None
+        cur = self.off_curve.get(wallet) if off is not None else None
+        m_key = tuple(metrics)
+        memo = self._pnl_vals_memo.get(wallet)
+        if (
+            memo is not None and memo[0] is p1 and memo[1] is p30 and memo[2] is pa
+            and memo[3] is off and memo[4] is cur and memo[5] == today and memo[6] == m_key
+        ):
+            res = memo[7]
+            return dict(res[0]), res[1], res[2], res[3]
 
         t1, tot1, d1, pts1 = (
             (p1[0], p1[1], p1[2], p1[3]) if (p1 is not None and self.clock.day(p1[0]) == today)
             else (0.0, None, None, [])
         )
         if d1 is None:
-            off = self.off_day.get(today, {}).get(wallet)
             if off is not None:
                 d1 = off[0]
                 t1 = off[1]
-                cur = self.off_curve.get(wallet)
                 if cur is not None and cur[1]:
                     tot1 = cur[1][-1][1]
         t30, tot30, pts30, win30 = (p30[0], p30[1], p30[2], p30[3]) if p30 is not None else (0.0, None, [], 30)
@@ -5299,12 +5513,17 @@ class Board:
         cands = [(t, v) for t, v in ((t1, tot1), (t30, tot30), (ta, tota)) if v is not None]
         tot = max(cands, key=lambda x: x[0])[1] if cands else None
 
+        # 每条曲线的横坐标只建一次，多个周期共用
+        xs30 = [x for x, _ in pts30] if pts30 else None
+        xsa = [x for x, _ in ptsa] if ptsa else None
+        xs1 = [x for x, _ in pts1] if pts1 else None
+
         def _calc_days(days: int) -> Optional[float]:
             if pts30 and days <= win30:
-                _, val = pnl_from_days_pts(pts30, days, t30, window_days=win30)
+                _, val = pnl_from_days_pts(pts30, days, t30, window_days=win30, xs=xs30)
                 return val
             if ptsa:
-                _, val = pnl_from_days_pts(ptsa, days, ta, window_days=None)
+                _, val = pnl_from_days_pts(ptsa, days, ta, window_days=None, xs=xsa)
                 return val
             return None
 
@@ -5318,24 +5537,51 @@ class Board:
                 val = d1
             elif m.endswith("h"):
                 if pts1:
-                    _, val = pnl_from_hours_pts(pts1, int(m[:-1]), t1)
+                    _, val = pnl_from_hours_pts(pts1, int(m[:-1]), t1, xs=xs1)
             elif m.endswith("d"):
                 val = _calc_days(int(m[:-1]))
             pnls[m] = None if val is None else round(val, 2)
+        self._cache_lru(
+            self._pnl_vals_memo, wallet,
+            (p1, p30, pa, off, cur, today, m_key, (dict(pnls), tot, d1, d7)), 5000,
+        )
         return pnls, tot, d1, d7
 
     def _build_market_response(
         self, st: Dict[str, Any], top: int, metrics: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         m_list = list(metrics) if metrics else list(MARKET_DEFAULT_METRICS)
+        today = self.today()
+        # 缓存键：排序版本（wallets / live_pos 变动）+ 补查版本（每补完一个钱包）+ 盈亏缓存版本 + 分类版本，
+        # 再加 target_top / 周期 / 进度等会出现在应答里的字段；名字命中后现填，状态栏字段最多滞后 TTL 秒
         cache_key = (
-            st["state"], st["phase"], st["updated_at"], st["matches_count"],
-            st["rate_limited"], top, tuple(m_list), self._sub_stats_ver,
+            st["state"], st["phase"], st.get("error"), st.get("partial_error"), st.get("query"),
+            int(st.get("rank_ver") or 0), int(st.get("enrich_ver") or 0), int(st.get("req_ver") or 0),
+            int(st.get("cat_ver") or 0), id(st.get("category")), st.get("target_top"),
+            st["matches_count"], st.get("matches_pages"), st.get("matches_truncated"), st["rate_limited"],
+            st.get("fetched_at"), top, tuple(m_list), self._sub_stats_ver, self._pnl_ver, today,
         )
-        if st["state"] == "running":
-            cached = st.get("_resp_cache")
-            if cached is not None and cached[0] == cache_key:
-                return cached[1]
+        now_m = time.monotonic()
+        cached = st.get("_resp_cache")
+        if (
+            isinstance(cached, dict) and cached.get("key") == cache_key
+            and now_m - float(cached.get("built") or 0.0) < MARKET_RESP_TTL_SEC
+        ):
+            # 名字是之后才查到的：按缓存现填；有变化就作废已编码的字节
+            missing: List[str] = []
+            changed = False
+            for it in cached["items"]:
+                name = self.name_of(it["addr"])
+                if name != it.get("name"):
+                    it["name"] = name
+                    changed = True
+                if not name:
+                    missing.append(it["addr"])
+            if changed:
+                cached["enc"].clear()
+            if missing:
+                self.want_names(missing)
+            return cached["resp"]
 
         ranked_sides = self._rank_market_sides(st)
         outcomes = st["market"]["outcomes"]
@@ -5359,7 +5605,7 @@ class Board:
                 for o_idx, other_o in enumerate(outcomes):
                     if o_idx != s_idx:
                         other_sh += self._wallet_side_shares(st, w, other_o["token"])
-                pnls_map, p_all, p_1d, p_7d = self._wallet_pnl_values(w, m_list)
+                pnls_map, p_all, p_1d, p_7d = self._wallet_pnl_values(w, m_list, today)
                 lp = (live_pos.get(w) or {}).get(tok)
                 w_meta = wallets.get(w) or {}
                 item = {
@@ -5381,7 +5627,7 @@ class Board:
                     "pnl_7d": None if p_7d is None else round(p_7d, 2),
                     "pnls": pnls_map,
                     "pnl_ready": w in enriched_set,
-                    "flags": self._wallet_anomaly_flags(w),
+                    "flags": self._wallet_anomaly_flags(w, today),
                 }
                 holders_out.append(item)
                 shown_items.append(item)
@@ -5445,16 +5691,39 @@ class Board:
             "sides": sides_out,
             "status": self.status(),
         }
-        if st["state"] == "running":
-            st["_resp_cache"] = (cache_key, resp)
-        else:
-            st.pop("_resp_cache", None)
+        old = st.get("_resp_cache")
+        if isinstance(old, dict):
+            self._resp_enc.pop(id(old.get("resp")), None)
+        entry = {"key": cache_key, "resp": resp, "items": shown_items, "built": now_m, "enc": {}}
+        st["_resp_cache"] = entry
+        # 登记到编码字节缓存（按应答对象 id 找回；取用时再核对是不是同一个对象）
+        self._resp_enc[id(resp)] = entry
+        self._resp_enc.move_to_end(id(resp))
+        while len(self._resp_enc) > 32:
+            self._resp_enc.popitem(last=False)
         return resp
 
+    def cached_resp_bytes(self, resp: Any, gz: bool) -> Optional[bytes]:
+        """市场分析应答编码好的字节（raw / gzip）缓存：只有同一个缓存应答对象、且名字没再变过才复用。"""
+        ent = self._resp_enc.get(id(resp))
+        if ent is None or ent.get("resp") is not resp:
+            return None
+        return ent["enc"].get(gz)
+
+    def store_resp_bytes(self, resp: Any, gz: bool, body: bytes) -> None:
+        ent = self._resp_enc.get(id(resp))
+        if ent is None or ent.get("resp") is not resp:
+            return
+        ent["enc"][gz] = body
+
     def hot_markets(self, limit: int = 10) -> Dict[str, Any]:
-        """从内存账本挑出成交最活跃的未结算市场，供「市场分析」快捷一键点开（零额外 API 请求）。"""
+        """从内存账本挑出成交最活跃的未结算市场，供「市场分析」快捷一键点开（零额外 API 请求）。
+        按最大条数（20）缓存 LOCAL_METRICS_TTL_SEC 秒，避免每次打开页面都全扫内存持仓。"""
         limit = max(1, min(20, int(limit)))
         now = time.time()
+        hit = self._hot_cache.get(0)
+        if hit is not None and now - hit[0] < LOCAL_METRICS_TTL_SEC:
+            return {"markets": hit[1]["markets"][:limit]}
         by_key: Dict[str, Tuple[float, int, Market]] = {}
         for m in self.markets.values():
             if m.payouts is not None or m.booked or not m.wallets:
@@ -5463,11 +5732,7 @@ class Board:
                 continue
             if not (m.title or m.slug):
                 continue
-            vol = 0.0
-            for w in m.wallets:
-                p = self.pos.get((w, m.id))
-                if p is not None:
-                    vol += p.vol
+            vol, _ = self._local_market_totals(m.id, now)
             if vol <= 0.0:
                 continue
             key = m.slug or f"#{m.id}"
@@ -5475,8 +5740,8 @@ class Board:
             prev = by_key.get(key)
             if prev is None or (vol, traders) > (prev[0], prev[1]):
                 by_key[key] = (vol, traders, m)
-        ranked = sorted(by_key.values(), key=lambda x: (-x[0], -x[1]))[:limit]
-        return {
+        ranked = sorted(by_key.values(), key=lambda x: (-x[0], -x[1]))[:20]
+        full = {
             "markets": [
                 {
                     "id": m.id,
@@ -5493,6 +5758,8 @@ class Board:
                 for vol, traders, m in ranked
             ],
         }
+        self._hot_cache[0] = (now, full)
+        return {"markets": full["markets"][:limit]}
 
     async def telegram_text(self, limit: int = 10, url: str = "", lang: str = "zh") -> str:
         """Telegram 里 /board 回的那条：今日盈利榜前几名，带胜率和主要市场类型。"""
@@ -5808,6 +6075,9 @@ class BoardServer:
     Railway 前面有自己的代理做 TLS 和长连接，这里不需要更多。"""
 
     MAX_CONNECTIONS = 64
+    HEALTH_EXTRA_CONNS = 8
+    MAX_HEADER_BYTES = 16384
+    HEADER_TIMEOUT_SEC = 10.0
 
     def __init__(
         self, board: Board, *, port: int, secret: bytes, is_admin: Callable[[int], bool],
@@ -5830,6 +6100,7 @@ class BoardServer:
         self.pw_secret: Optional[bytes] = password_secret(secret, password) if password else None
         self.limiter = LoginLimiter()
         self._sem = asyncio.Semaphore(self.MAX_CONNECTIONS)
+        self._health_sem = asyncio.Semaphore(self.HEALTH_EXTRA_CONNS)
         page_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "leaderboard.html")
         try:
             with open(page_path, "rb") as f:
@@ -5851,7 +6122,7 @@ class BoardServer:
         self.page_etag = '"' + hashlib.sha256(self.page).hexdigest()[:16] + '"'
 
     async def run(self, stop: asyncio.Event) -> None:
-        server = await asyncio.start_server(self._handle, host=self.host, port=self.port, limit=16384)
+        server = await asyncio.start_server(self._handle, host=self.host, port=self.port, limit=self.MAX_HEADER_BYTES)
         LOG.info("[board] 看板网页在端口 %d 上提供", self.port)
         try:
             await stop.wait()
@@ -5860,9 +6131,84 @@ class BoardServer:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(server.wait_closed(), 3.0)
 
+    async def _read_head(
+        self, reader: asyncio.StreamReader, timeout: float = HEADER_TIMEOUT_SEC,
+    ) -> Tuple[Optional[str], Optional[str], Dict[str, str], int]:
+        """在统一总超时（防慢速滴灌）和总 16KB 字节上限内读完请求行与全部请求头。
+        返回 (method, target, headers, err_status)；连接空关返回 (None, None, {}, 0)。"""
+        deadline = time.monotonic() + timeout
+        total = 0
+
+        async def _readline() -> bytes:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise asyncio.TimeoutError()
+            return await asyncio.wait_for(reader.readline(), rem)
+
+        try:
+            line = await _readline()
+        except (asyncio.LimitOverrunError, ValueError):
+            return None, None, {}, 431
+        if not line:
+            return None, None, {}, 0
+        total += len(line)
+        if total > self.MAX_HEADER_BYTES:
+            return None, None, {}, 431
+        parts = line.decode("latin-1").strip().split(" ")
+        if len(parts) != 3:
+            return None, None, {}, 400
+        method, target, _ = parts
+        headers: Dict[str, str] = {}
+        for _ in range(100):
+            try:
+                raw = await _readline()
+            except (asyncio.LimitOverrunError, ValueError):
+                return None, None, {}, 431
+            if raw in (b"\r\n", b"\n", b""):
+                break
+            total += len(raw)
+            if total > self.MAX_HEADER_BYTES:
+                return None, None, {}, 431
+            name, _, value = raw.decode("latin-1").partition(":")
+            headers[name.strip().lower()] = value.strip()
+        else:
+            return None, None, {}, 431
+        return method, target, headers, 0
+
+    async def _serve_healthz_only(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """主连接名额占满时的 /healthz 快速通道：避免慢连接把健康检查堵死导致平台误重启。"""
+        method, target, _headers, err = await self._read_head(reader, timeout=3.0)
+        if err:
+            if err == 431:
+                await self._send(writer, 431, "text/plain; charset=utf-8", b"headers too large")
+            elif err == 400:
+                await self._send(writer, 400, "text/plain; charset=utf-8", b"bad request")
+            return
+        if method is None or target is None:
+            return
+        path = urlsplit(target).path
+        if path == "/healthz" and method in ("GET", "HEAD"):
+            await self._send(writer, 200, "text/plain; charset=utf-8", b"ok", head_only=(method == "HEAD"))
+        else:
+            await self._send(writer, 503, "text/plain; charset=utf-8", b"server busy")
+
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         if self._sem.locked():
-            writer.close()
+            if self._health_sem.locked():
+                writer.close()
+                return
+            async with self._health_sem:
+                try:
+                    await asyncio.wait_for(self._serve_healthz_only(reader, writer), 4.0)
+                except (asyncio.TimeoutError, ConnectionError, asyncio.IncompleteReadError, ValueError,
+                        asyncio.LimitOverrunError):
+                    pass
+                except Exception:
+                    LOG.debug("[board] 健康检查快速通道出错", exc_info=True)
+                finally:
+                    writer.close()
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(writer.wait_closed(), 2.0)
             return
         async with self._sem:
             try:
@@ -5878,22 +6224,13 @@ class BoardServer:
                     await asyncio.wait_for(writer.wait_closed(), 3.0)
 
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        line = await asyncio.wait_for(reader.readline(), 10.0)
-        if not line:
-            return
-        parts = line.decode("latin-1").strip().split(" ")
-        if len(parts) != 3:
-            return await self._send(writer, 400, "text/plain; charset=utf-8", b"bad request")
-        method, target, _ = parts
-        headers: Dict[str, str] = {}
-        for _ in range(100):
-            raw = await asyncio.wait_for(reader.readline(), 10.0)
-            if raw in (b"\r\n", b"\n", b""):
-                break
-            name, _, value = raw.decode("latin-1").partition(":")
-            headers[name.strip().lower()] = value.strip()
-        else:
+        method, target, headers, err = await self._read_head(reader, timeout=self.HEADER_TIMEOUT_SEC)
+        if err == 431:
             return await self._send(writer, 431, "text/plain; charset=utf-8", b"headers too large")
+        if err == 400:
+            return await self._send(writer, 400, "text/plain; charset=utf-8", b"bad request")
+        if method is None or target is None:
+            return
         head_only = method == "HEAD"
         split = urlsplit(target)
         path = split.path
@@ -6096,10 +6433,31 @@ class BoardServer:
         self, writer: asyncio.StreamWriter, data: Any, gz_ok: bool, head_only: bool, status: int = 200,
         extra: Optional[Dict[str, str]] = None,
     ) -> None:
-        body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
-        enc = None
-        if gz_ok and len(body) > 1024:
-            body, enc = gzip.compress(body, 1), "gzip"
+        enc: Optional[str] = None
+        if status == 200:
+            cached_gz = self.board.cached_resp_bytes(data, True) if gz_ok else None
+            if cached_gz is not None:
+                body, enc = cached_gz, "gzip"
+            else:
+                cached_raw = self.board.cached_resp_bytes(data, False)
+                if cached_raw is not None:
+                    if gz_ok and len(cached_raw) > 1024:
+                        body, enc = gzip.compress(cached_raw, 1), "gzip"
+                        self.board.store_resp_bytes(data, True, body)
+                    else:
+                        body = cached_raw
+                else:
+                    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+                    self.board.store_resp_bytes(data, False, raw)
+                    if gz_ok and len(raw) > 1024:
+                        body, enc = gzip.compress(raw, 1), "gzip"
+                        self.board.store_resp_bytes(data, True, body)
+                    else:
+                        body = raw
+        else:
+            body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+            if gz_ok and len(body) > 1024:
+                body, enc = gzip.compress(body, 1), "gzip"
         await self._send(writer, status, "application/json; charset=utf-8", body, head_only=head_only,
                          encoding=enc, extra=extra)
 
@@ -6109,8 +6467,9 @@ class BoardServer:
         cache: str = "no-store",
     ) -> None:
         reason = {200: "OK", 303: "See Other", 304: "Not Modified", 400: "Bad Request", 401: "Unauthorized",
-                  404: "Not Found", 405: "Method Not Allowed", 411: "Length Required", 413: "Content Too Large",
-                  429: "Too Many Requests", 431: "Request Header Fields Too Large"}.get(status, "OK")
+                  404: "Not Found", 405: "Method Not Allowed", 408: "Request Timeout", 411: "Length Required",
+                  413: "Content Too Large", 429: "Too Many Requests", 431: "Request Header Fields Too Large",
+                  500: "Internal Server Error", 503: "Service Unavailable"}.get(status, "OK")
         lines = [f"HTTP/1.1 {status} {reason}"]
         if status != 304:
             lines.append(f"Content-Type: {ctype}")

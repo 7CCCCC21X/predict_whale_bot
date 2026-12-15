@@ -1,2 +1,4 @@
-httpx[http2]>=0.27
-python-dotenv>=1.0
+httpx[http2]>=0.27,<1
+python-dotenv>=1.0,<2
+# 时区数据库：精简镜像里可能没有系统 tzdata，没有它 DISPLAY_TZ=Asia/Shanghai 会静默回退到 UTC
+tzdata

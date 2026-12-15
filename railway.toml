@@ -5,3 +5,8 @@ builder = "RAILPACK"
 startCommand = "python -u predict_whale_bot.py"
 restartPolicyType = "ALWAYS"
 numReplicas = 1
+# 从 SIGTERM 到 SIGKILL 留 25 秒：收尾要依次做完 落盘 runtime state → 监控跑完当前一轮（≤5s）
+# → 告警出站队列 / 看板存盘并行（≤5s）→ 停止通知（≤3s），默认的几秒不够用。
+# 不配 healthcheckPath：/healthz 由网页看板提供，而看板可以用 BOARD_ENABLED=false 关掉、
+# 模块加载失败时也会自动关掉——那时健康检查永远不通过，部署会被判失败。
+drainingSeconds = 25

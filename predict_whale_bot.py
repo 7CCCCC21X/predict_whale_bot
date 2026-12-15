@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import bisect
 import contextlib
+import contextvars
 import dataclasses
 import functools
 import gzip
@@ -26,6 +27,7 @@ import signal
 import sys
 import threading
 import time
+import traceback
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -66,6 +68,32 @@ def env_decimal(name: str, default: str) -> Decimal:
         return Decimal(raw)
     except InvalidOperation as exc:
         raise RuntimeError(f"环境变量 {name} 不是合法数字: {raw}") from exc
+
+
+def env_int(name: str, default: int) -> int:
+    """读整数型环境变量。写错时报错里带上变量名：以前直接 int(...) 抛的 ValueError 只有一句
+    invalid literal，配合 Railway 的自动重启会无限崩溃重启，还看不出是哪个变量。"""
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"环境变量 {name} 不是合法整数: {raw[:40]!r}") from exc
+
+
+def env_float(name: str, default: float) -> float:
+    """读小数型环境变量；写错时报错带变量名（同 env_int）。"""
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"环境变量 {name} 不是合法数字: {raw[:40]!r}") from exc
+    if value != value or value in (float("inf"), float("-inf")):  # NaN / inf
+        raise RuntimeError(f"环境变量 {name} 不是合法数字: {raw[:40]!r}")
+    return value
 
 
 def parse_user_id_list(raw: str) -> "frozenset[int]":
@@ -140,6 +168,28 @@ def board_secret_of(cfg: "Config") -> bytes:
     """网页看板登录链接和会话的签名密钥：BOARD_KEY 优先（改它能让所有已登录的网页失效），
     没设就从 bot token 派生（重启、重新部署后登录照样有效）。"""
     return leaderboard.board_secret(cfg.board_key or cfg.tg_bot_token)
+
+
+# SUMMARY_INTERVAL_SEC 的合法范围，和 /set_summary 的护栏（_parse_duration）一致：0 = 关，否则 1 分钟 ~ 24 小时。
+SUMMARY_INTERVAL_MIN_SEC = 60
+SUMMARY_INTERVAL_MAX_SEC = 86400
+
+
+def _summary_interval_from_env() -> int:
+    """读 SUMMARY_INTERVAL_SEC 并做范围检查。不是整数直接报错（带变量名）；超出范围只告警、
+    夹到边界——老部署里写过 30 之类的值，不该因为升级就起不来。负数当成 0（关闭）。"""
+    secs = env_int("SUMMARY_INTERVAL_SEC", 3600)
+    if secs <= 0:
+        if secs < 0:
+            LOG.warning("SUMMARY_INTERVAL_SEC=%d 是负数，按 0（关闭自动摘要）处理", secs)
+        return 0
+    clamped = min(max(secs, SUMMARY_INTERVAL_MIN_SEC), SUMMARY_INTERVAL_MAX_SEC)
+    if clamped != secs:
+        LOG.warning(
+            "SUMMARY_INTERVAL_SEC=%d 超出范围（0 或 %d~%d 秒），改用 %d",
+            secs, SUMMARY_INTERVAL_MIN_SEC, SUMMARY_INTERVAL_MAX_SEC, clamped,
+        )
+    return clamped
 
 
 @dataclass(frozen=True)
@@ -233,10 +283,10 @@ class Config:
             tg_chat_id=chat_id,
 
             threshold_usdt=env_decimal("THRESHOLD_USDT", "1000"),
-            usdt_wei_decimals=int(os.getenv("USDT_WEI_DECIMALS", "18")),
+            usdt_wei_decimals=env_int("USDT_WEI_DECIMALS", 18),
             # Predict 的 amountFilled / fee.amount / taker.amount 等"份额量"字段
             # 实测是 18 位小数（份额 × 1e18），跟 USDT 一样。
-            shares_wei_decimals=int(os.getenv("SHARES_WEI_DECIMALS", "18")),
+            shares_wei_decimals=env_int("SHARES_WEI_DECIMALS", 18),
 
             # 每隔多久发一次轮询请求（固定节拍，不等上一个请求回来）。一笔成交在接口里
             # 出现之后，平均要再等"半个间隔"才被拉到：0.1s → 平均 50ms。
@@ -245,30 +295,30 @@ class Config:
             # 自动放慢（见 Predict.poll_interval_floor），不会自己把自己打到 429。
             # 再往下压收益很小（0.05s 也只比 0.1s 平均快 25ms），大头是 Predict 自己的
             # 出数延迟：成交后 1 秒多才出现在接口里，轮询多快都绕不过去。
-            poll_interval_sec=max(0.02, float(os.getenv("POLL_INTERVAL_SEC", "0.1"))),
+            poll_interval_sec=max(0.02, env_float("POLL_INTERVAL_SEC", 0.1)),
             # 新钱包第一次出现时，告警最多为"查它的显示名"等这么久（秒）；到点还没查到
             # 就先按短地址发，名字留在后台查完，这个钱包下一单就有了。只有查名字的那几笔
             # 会等，同一批里名字已在缓存的照常立刻发。0 = 完全不等。
-            username_wait_sec=max(0.0, float(os.getenv("USERNAME_WAIT_SEC", "0.5"))),
+            username_wait_sec=max(0.0, env_float("USERNAME_WAIT_SEC", 0.5)),
             # 每轮先拉 30 条：正常一轮只有个位数新成交（实测单轮最多二十几条），再大
             # 就是在重复传已 seen 的旧数据。这一页全是新成交（突发）时才往后翻，
             # 翻页直接用接口上限 150 条一页：30 + 4 × 150 = 630 条/轮；
             # 真追不上时 hit_max 会有 warning。入库晚、排到第一页后面的成交由每秒一次的
             # 深拉补（见 REST_SWEEP_EVERY_SEC），不用为它把每一拍都拉大。
-            matches_page_size=min(MATCHES_PAGE_MAX, max(1, int(os.getenv("MATCHES_PAGE_SIZE", "30")))),
-            matches_max_pages=max(1, int(os.getenv("MATCHES_MAX_PAGES", "5"))),
+            matches_page_size=min(MATCHES_PAGE_MAX, max(1, env_int("MATCHES_PAGE_SIZE", 30))),
+            matches_max_pages=max(1, env_int("MATCHES_MAX_PAGES", 5)),
             # 只影响"首次部署 / seen 文件丢失"这一种启动：默认 false = 只 seed 不补推
             # 历史，bot 一打开只推"打开之后"的真实新单，不会一上来就刷一屏旧单。
             # 有 seen 文件的重启续跑不看这个开关，停机期间的新单照常补推。
             alert_on_startup=env_bool("ALERT_ON_STARTUP", False),
-            max_seen_ids=int(os.getenv("MAX_SEEN_IDS", "10000")),
+            max_seen_ids=env_int("MAX_SEEN_IDS", 10000),
             # 默认指向 /data，配合 Railway Volume 才能真正跨重启持久化。
             # /data 没挂载时仍能跑，只是状态文件读写会失败（只 log 警告，不 crash）。
             seen_state_path=os.getenv("SEEN_STATE_PATH", "/data/predict_seen.json").strip(),
             # 用户用 /menu 调过的阈值、Telegram update offset 等运行期状态。
             runtime_state_path=os.getenv("RUNTIME_STATE_PATH", "/data/runtime_state.json").strip(),
 
-            request_timeout_sec=float(os.getenv("REQUEST_TIMEOUT_SEC", "12")),
+            request_timeout_sec=env_float("REQUEST_TIMEOUT_SEC", 12.0),
 
             # 默认指向 predict.fun 前端 + BNB Chain 浏览器；末尾带推荐 ref 参数。
             # 自定义请保留 {slug} / {address} 占位符；ref 参数可改也可去掉。
@@ -289,7 +339,7 @@ class Config:
                 "https://predict.fun/zh-cn/portfolio/{address}?ref=B00EA",
             ).strip(),
 
-            summary_interval_sec=int(os.getenv("SUMMARY_INTERVAL_SEC", "3600")),
+            summary_interval_sec=_summary_interval_from_env(),
 
             # 默认走上海时区（用户在国内）。海外用户可设 DISPLAY_TZ=America/New_York
             # 等任意 IANA 名；解析失败 get_display_tz 会 fallback 到 UTC + 写 warning。
@@ -297,14 +347,14 @@ class Config:
 
             # 默认 120s = 2 分钟。正常延迟中位 ~2s，p95 < 30s，120s 给足宽容；
             # 但 7+ 分钟的事件几乎肯定是回放/补发，过滤掉。设 0 关闭。
-            max_alert_age_sec=int(os.getenv("MAX_ALERT_AGE_SEC", "120")),
+            max_alert_age_sec=env_int("MAX_ALERT_AGE_SEC", 120),
 
             # 链上直连：Predict 的成交在 BNB Chain 上结算，接口要在出块后一秒多才出数；
             # 填一个节点地址，bot 就直接读官方交易所合约的成交日志，告警能早一秒左右。
             # 不填 = 不开，告警只走 Predict 接口。细节见 ChainFeed。
             bsc_rpc_url=parse_rpc_url(os.getenv("BSC_RPC_URL", "")),
             # 多久问一次节点（秒）。BNB Chain 约 0.45s 出一个块，0.1s → 平均多等 50ms。
-            chain_poll_interval_sec=max(0.05, float(os.getenv("CHAIN_POLL_INTERVAL_SEC", "0.1"))),
+            chain_poll_interval_sec=max(0.05, env_float("CHAIN_POLL_INTERVAL_SEC", 0.1)),
 
             board_enabled=env_bool("BOARD_ENABLED", True),
             board_port=parse_board_port(os.getenv("BOARD_PORT") or os.getenv("PORT") or ""),
@@ -366,6 +416,12 @@ class RuntimeState:
     # 重启清零、不持久化；屏蔽列表本身在 blocked_markets 里已存了标题快照。
     market_meta: "OrderedDict[str, str]" = field(default_factory=OrderedDict)
     _path: str = ""  # 仅内部用，不参与持久化
+    # persist() 的防抖落盘簿记（见 persist / flush_now）。init=False：dataclass_replace_lang
+    # 造的 view 副本拿到的是全新的默认值，不会和原 state 共用计数器 / 后台任务。
+    _dirty_seq: int = field(default=0, init=False, repr=False, compare=False)
+    _written_seq: int = field(default=0, init=False, repr=False, compare=False)
+    _last_save_at: float = field(default=0.0, init=False, repr=False, compare=False)
+    _save_task: "Optional[asyncio.Task[None]]" = field(default=None, init=False, repr=False, compare=False)
 
     _RECENT_MATCHES_CAP = 5000  # ~ 容纳极端情况下的 1 天大单（实际远超够用）
     _RECENT_MINOR_CAP = 5000    # 低于主频道阈值的小单，只服务门槛更低的订阅者
@@ -615,9 +671,29 @@ class RuntimeState:
         return state
 
     def persist(self) -> None:
-        """把当前阈值 + offset + lang + summary_interval + subscribers + paused 写盘。失败只 log。"""
+        """标记"有改动"，安排把阈值 + offset + lang + summary_interval + subscribers + paused 等写盘。
+
+        以前每条命令都在事件循环上同步写 1~2 次整个状态文件，订阅者一多就卡循环。现在仿照
+        seen 文件的做法（_request_seen_save）：序列化在事件循环上做（拿一份一致的快照），
+        真正的写文件放到线程池里；一段时间内的多次调用合并，最多每 RUNTIME_SAVE_DEBOUNCE_SEC
+        落一次盘（第一次立刻写，之后的合并成一次补写）。
+        需要"马上落盘"的地方（退出前）用 flush_now()。没有运行中的事件循环时（同步上下文、
+        测试）直接同步写，保证调用返回时已经在盘上。失败只 log。
+        """
         if not self._path:
             return
+        self._log_subs_snapshot()
+        self._dirty_seq += 1
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self.flush_now()
+            return
+        task = self._save_task
+        if task is None or task.done():
+            self._save_task = loop.create_task(self._save_loop())
+
+    def _log_subs_snapshot(self) -> None:
         # 订阅者阈值快照对比上次：变化时打日志，方便回溯哪个 chat 何时改的阈值
         # （只在变化时打，避免 pollers 高频触发 persist 时刷屏）
         snap = {
@@ -635,7 +711,11 @@ class RuntimeState:
                 detail, self.threshold_usdt,
             )
             self._persist_snap = snap
-        save_runtime_state(self._path, {
+
+    def _snapshot_payload(self) -> str:
+        """在事件循环线程里把状态编码成 JSON 字符串：线程那头只管写文件，不会碰到
+        正被命令处理改着的 dict（"遍历途中被修改"）。"""
+        return json.dumps({
             "threshold_usdt": str(self.threshold_usdt),
             "telegram_offset": self.telegram_offset,
             "lang": self.lang,
@@ -646,7 +726,39 @@ class RuntimeState:
             "subscribers": self.subscribers,
             "address_labels": self.address_labels,
             "blocked_markets": self.blocked_markets,
-        })
+        }, ensure_ascii=False)
+
+    def _write_payload(self, seq: int, payload: str) -> None:
+        """写盘（线程池里或主线程都可能调）。按序号丢弃过时的写：后台线程拿着旧快照
+        排在锁后面时，不能把退出前 flush_now 刚写下的新状态盖回去。"""
+        with _RUNTIME_SAVE_LOCK:
+            if seq <= self._written_seq:
+                return
+            if _write_runtime_state_payload(self._path, payload):
+                self._written_seq = seq
+
+    async def _save_loop(self) -> None:
+        while self._dirty_seq > self._written_seq:
+            wait = self._last_save_at + RUNTIME_SAVE_DEBOUNCE_SEC - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            seq, payload = self._dirty_seq, self._snapshot_payload()
+            self._last_save_at = time.monotonic()
+            await asyncio.to_thread(self._write_payload, seq, payload)
+            if self._written_seq < seq:
+                return  # 写失败（已 log）：不原地死循环重试，下次 persist() 再试
+
+    def flush_now(self) -> None:
+        """立刻同步落盘当前状态（不管有没有标记改动）。退出前调用：telegram_offset 这类
+        只改内存、没走 persist() 的字段也一并写下。"""
+        if not self._path:
+            return
+        self._dirty_seq += 1
+        self._last_save_at = time.monotonic()
+        self._write_payload(self._dirty_seq, self._snapshot_payload())
+
+    def has_unsaved_changes(self) -> bool:
+        return bool(self._path) and self._dirty_seq > self._written_seq
 
     # ---------- 私聊订阅者（每个 chat 自己的阈值 / 语言） ----------
 
@@ -773,11 +885,19 @@ class RuntimeState:
 
     # ---------- 地址别名 ----------
 
+    def address_labels_full_for(self, address: str) -> bool:
+        """再给 address 新起一个别名会不会超过 ADDRESS_LABELS_MAX（改已有地址的别名不算新增）。"""
+        key = (address or "").strip().lower()
+        return key not in self.address_labels and len(self.address_labels) >= ADDRESS_LABELS_MAX
+
     def set_address_label(self, address: str, label: str) -> str:
-        """给一个地址起别名。label 会被裁到 30 字符。返回最终落库的别名。"""
+        """给一个地址起别名。label 会被裁到 30 字符。返回最终落库的别名。
+        表满了（ADDRESS_LABELS_MAX）时不再新增，返回空串；调用方先用 address_labels_full_for 判断、给出提示。"""
         key = (address or "").strip().lower()
         clean = (label or "").strip()[:30]
         if not key or not clean:
+            return ""
+        if self.address_labels_full_for(key):
             return ""
         self.address_labels[key] = clean
         return clean
@@ -865,17 +985,42 @@ def load_runtime_state(path: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def save_runtime_state(path: str, data: Dict[str, Any]) -> None:
+# persist() 合并写盘的最短间隔（秒）：一阵密集的命令 / 按钮只落 1~2 次盘。
+RUNTIME_SAVE_DEBOUNCE_SEC = 1.5
+# 全局地址别名表的条数上限，防止状态文件被撑大（每条 ≈ 80 字节，2000 条 ≈ 160KB）。
+ADDRESS_LABELS_MAX = 2000
+# runtime state 平时在线程池里写，退出时还会在主线程同步写一次；共用同一个 tmp 文件名，
+# 用锁串起来（同 _SEEN_SAVE_LOCK）。
+_RUNTIME_SAVE_LOCK = threading.Lock()
+
+
+def _write_runtime_state_payload(path: str, payload: str) -> bool:
+    """原子写一份已经编码好的 runtime state。成功返回 True；失败只 log、返回 False。
+    调用方负责持有 _RUNTIME_SAVE_LOCK。"""
     if not path:
-        return
+        return False
     tmp = f"{path}.tmp"
     try:
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
+            f.write(payload)
         os.replace(tmp, path)
+        return True
     except Exception as exc:
         LOG.warning("保存 runtime state 失败 (%s): %s", path, exc)
+        return False
+
+
+def save_runtime_state(path: str, data: Dict[str, Any]) -> None:
+    if not path:
+        return
+    try:
+        payload = json.dumps(data, ensure_ascii=False)
+    except Exception as exc:
+        LOG.warning("保存 runtime state 失败 (%s): %s", path, exc)
+        return
+    with _RUNTIME_SAVE_LOCK:
+        _write_runtime_state_payload(path, payload)
 
 
 def check_persistence_writable(cfg: "Config") -> bool:
@@ -1425,6 +1570,9 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "board_login": "🔐 <a href=\"{url}\">登录网页看板</a>（盈亏榜、胜率、异常地址、市场分析）\n<i>链接 15 分钟内有效，只给你自己用，别转发。登录一次长期有效，以后直接打开 {home} 就行。</i>",
         "board_password": "🔐 网页看板：{home}\n<i>用 Railway 变量 BOARD_PASSWORD 里设的密码登录，登录一次长期有效。</i>",
         "board_login_dm": "<i>网页看板只对管理员开放，登录链接只在私聊里发：私聊我发 /board。</i>",
+        # 地址别名会显示在主频道的告警卡片上，只让管理员改（见 _handle_label）
+        "label_admin_only_fmt": "⛔ 地址别名会显示在所有人的告警卡片上，仅管理员可改。当前 user_id=<code>{user_id}</code>。",
+        "label_full_fmt": "❌ 别名表已满（上限 {max} 条）。先用 <code>/unlabel 0x地址</code> 删掉不用的再加。",
         "board_need_admins": "<i>网页看板只对管理员开放，两种开法任选：在 Railway 变量里设 BOARD_PASSWORD（至少 8 位），直接打开看板网址输密码；或者设 ALLOWED_USER_IDS（管理员的 Telegram 数字 ID，逗号分隔），再私聊我发 /board 拿登录链接。</i>",
         "test_caption": "🧪 <b>测试推送</b>（不是真实成交）",
         "card_delay_fmt": "延迟 {n}s",
@@ -1464,7 +1612,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
             "<b>进阶</b>\n"
             "<code>/set_match 100</code>  直接改阈值（USDT；私聊只改你自己）\n"
             "<code>/blocked</code>  屏蔽的市场列表（卡片上点「🚫 屏蔽该市场」加入）\n"
-            "<code>/label 0x… 别名</code> · <code>/labels</code> · <code>/unlabel 0x…</code>\n"
+            "<code>/label 0x… 别名</code> · <code>/labels</code> · <code>/unlabel 0x…</code>  地址别名（改动仅 admin）\n"
             "<code>/whoami</code>  看自己的 user_id 与当前设置\n"
             "<code>/subscribers</code>  订阅者列表（admin）\n\n"
             "<i>私聊里改的都是你自己的，互不影响；主告警频道仅管理员可改全局设置。</i>\n\n"
@@ -1536,6 +1684,8 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "board_login": "🔐 <a href=\"{url}\">Log in to the web board</a> (PnL, win rate, unusual wallets, market analysis)\n<i>The link works for 15 minutes and is for you only — don't forward it. You stay logged in; afterwards just open {home}.</i>",
         "board_password": "🔐 Web board: {home}\n<i>Log in with the password set in the BOARD_PASSWORD variable on Railway; you stay logged in.</i>",
         "board_login_dm": "<i>The web board is admin-only and login links are sent in private chat only: DM me /board.</i>",
+        "label_admin_only_fmt": "⛔ Wallet labels show up on everyone's alert cards, so only admins can change them. Your user_id=<code>{user_id}</code>.",
+        "label_full_fmt": "❌ The label table is full ({max} max). Remove unused ones with <code>/unlabel 0x…</code> first.",
         "board_need_admins": "<i>The web board is admin-only. Either set BOARD_PASSWORD in Railway (8+ characters) and open the board's address to log in with it, or set ALLOWED_USER_IDS (admins' numeric Telegram IDs, comma-separated) and DM me /board for a login link.</i>",
         "test_caption": "🧪 <b>Test alert</b> (not a real trade)",
         "card_delay_fmt": "delay {n}s",
@@ -1575,7 +1725,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
             "<b>Advanced</b>\n"
             "<code>/set_match 100</code>  set threshold directly (USDT; DM = your own)\n"
             "<code>/blocked</code>  muted markets (tap “🚫 Mute market” on a card to add)\n"
-            "<code>/label 0x… name</code> · <code>/labels</code> · <code>/unlabel 0x…</code>\n"
+            "<code>/label 0x… name</code> · <code>/labels</code> · <code>/unlabel 0x…</code>  wallet labels (changes: admin)\n"
             "<code>/whoami</code>  show your user_id and current settings\n"
             "<code>/subscribers</code>  subscriber list (admin)\n\n"
             "<i>DMs only touch your own subscription; the main alert chat is admin-only for global controls.</i>\n\n"
@@ -1634,6 +1784,120 @@ def chunk_html_safely(text: str, limit: int = 3900) -> List[str]:
     return chunks
 
 
+# ---------- Telegram 限速 ----------
+# Telegram 对一个 bot 的全局上限约 30 条/秒（官方 FAQ），超了就整批 429。留点余量取 25 条/秒，
+# 允许攒 5 个令牌的小突发（一单大单扇出给几个订阅者时不用排队）。sendMessage / edit / answer 都过这个桶。
+TG_GLOBAL_RATE_PER_SEC = 25.0
+TG_GLOBAL_BURST = 5
+# 单个 chat 的节奏（官方 FAQ）：群 / 频道每分钟不超过 20 条；私聊别超过约 1 条/秒（短突发可以）。
+# 用滑动窗口计数（条数, 窗口秒数）：窗口内发满了就等最早那条滑出去，而不是等 Telegram 回 429
+# 再被罚几十秒。
+TG_GROUP_WINDOW = (20, 60.0)
+TG_PRIVATE_WINDOW = (5, 5.0)
+# 告警遇到 429 / 限速排队时，最多累计等这么久（秒）才丢弃。429 不再算进重试次数里——
+# 以前 429 也占 5 次重试，订阅者一多、一次大单扇出就会把部分告警永久丢掉。
+TG_ALERT_MAX_WAIT_SEC = 120.0
+# 命令应答 / 按钮回调最多等这么久（秒）：再久用户早就不等了，接着等还会把这个 chat
+# 后面的命令一起拖住。超过就直接放弃这条回复（快速失败）。
+TG_INTERACTIVE_MAX_WAIT_SEC = 8.0
+# 网络异常 / 5xx 的重试次数（429 和限速排队不计）。
+TG_SEND_ATTEMPTS = 5
+# 命令处理（每条 update 一个后台任务）最多同时在途多少个；超了长轮询先缓一缓再拉新的。
+UPDATE_MAX_IN_FLIGHT = 200
+# 退出时给正在处理的命令留多久做完（秒），之后取消。
+UPDATE_SHUTDOWN_GRACE_SEC = 2.0
+
+# 当前这次发送最多肯等多久（秒）。默认按告警算；TelegramBot 处理每条 update 的任务里会设成
+# TG_INTERACTIVE_MAX_WAIT_SEC —— 这样几十处命令应答的 tg.send(...) 不用逐个传参。上下文变量
+# 只在那个任务（及它派生的任务）里生效；告警出站队列 _drain_chat 显式传 max_wait，不受影响。
+_TG_MAX_WAIT: "contextvars.ContextVar[float]" = contextvars.ContextVar(
+    "tg_max_wait", default=TG_ALERT_MAX_WAIT_SEC,
+)
+
+# 这些异常说明请求肯定没送到 Telegram（连接没建起来 / 连接池排队超时 / 请求体没写完），
+# 重发不会造成重复消息。
+_TG_NOT_SENT_ERRORS: Tuple[type, ...] = (
+    httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout,
+    httpx.WriteError, httpx.WriteTimeout,
+)
+
+
+def _tg_retry_after(resp: httpx.Response) -> float:
+    """从 429 应答里取 retry_after（秒）；取不到按 1 秒。"""
+    try:
+        return max(0.0, float(resp.json().get("parameters", {}).get("retry_after", 1)))
+    except Exception:
+        return 1.0
+
+
+async def _acquire_within(lock: asyncio.Lock, timeout: float) -> bool:
+    """在 timeout 秒内拿到锁返回 True，否则 False。锁空闲时直接拿（不经过 wait_for）。"""
+    if not lock.locked():
+        await lock.acquire()
+        return True
+    if timeout <= 0:
+        return False
+    try:
+        await asyncio.wait_for(lock.acquire(), timeout=timeout)
+    except asyncio.TimeoutError:
+        return False
+    return True
+
+
+class _TokenBucket:
+    """令牌桶（只在事件循环线程里用，不需要锁）。reserve 预占一个令牌并返回要等多久；
+    令牌可以透支成负数，后来的排在后面等，先到先得。"""
+
+    def __init__(self, rate: float, burst: float) -> None:
+        self.rate = float(rate)
+        self.burst = float(burst)
+        self.tokens = float(burst)
+        self.updated = time.monotonic()
+
+    def reserve(self, max_wait: Optional[float] = None) -> Optional[float]:
+        """预占一个令牌，返回要等的秒数；要等的超过 max_wait 就不占、返回 None。"""
+        now = time.monotonic()
+        self.tokens = min(self.burst, self.tokens + (now - self.updated) * self.rate)
+        self.updated = now
+        wait = 0.0 if self.tokens >= 1 else (1 - self.tokens) / self.rate
+        if max_wait is not None and wait > max_wait:
+            return None
+        self.tokens -= 1
+        return wait
+
+    async def acquire(self, max_wait: Optional[float] = None) -> bool:
+        wait = self.reserve(max_wait)
+        if wait is None:
+            return False
+        if wait > 0:
+            await asyncio.sleep(wait)
+        return True
+
+
+class _ChatPacer:
+    """单个 chat 的发送节奏：window 秒内最多 limit 条，外加 429 要求的冷却时刻。
+    只在持有该 chat 的发送锁时读写，所以不需要自己的锁。"""
+
+    __slots__ = ("limit", "window", "sent", "retry_until")
+
+    def __init__(self, limit: int, window: float) -> None:
+        self.limit = limit
+        self.window = window
+        self.sent: Deque[float] = deque()
+        self.retry_until = 0.0
+
+    def wait_needed(self, now: float) -> float:
+        while self.sent and now - self.sent[0] >= self.window:
+            self.sent.popleft()
+        wait = max(0.0, self.retry_until - now)
+        if len(self.sent) >= self.limit:
+            wait = max(wait, self.sent[0] + self.window - now)
+        return wait
+
+    def note_sent(self, now: float) -> None:
+        self.sent.append(now)
+
+
 class Telegram:
     # 每个 chat 最多积压多少条待发告警。超了丢最旧的：告警讲究实时，一个 chat 被
     # Telegram 限流（群/频道 20 条/分钟）堵住时，与其把几分钟前的旧单排队发完，
@@ -1650,6 +1914,9 @@ class Telegram:
         # 按 chat 一把锁：同一 chat 内串行（保消息顺序、共享限流退避），
         # 不同 chat 之间可以真正并行。
         self._chat_locks: Dict[str, asyncio.Lock] = {}
+        # 全局令牌桶（所有 chat 共用）+ 每个 chat 自己的节奏（见 _ChatPacer）。
+        self._global_bucket = _TokenBucket(TG_GLOBAL_RATE_PER_SEC, TG_GLOBAL_BURST)
+        self._pacers: Dict[str, _ChatPacer] = {}
         # 告警出站队列（见 enqueue）：chat → 待发的 (text, reply_markup, silent, trace)，
         # 每个有积压的 chat 一个后台 worker 按顺序发。
         self._outbox: Dict[
@@ -1666,6 +1933,15 @@ class Telegram:
         if lock is None:
             lock = self._chat_locks[chat_id] = asyncio.Lock()
         return lock
+
+    def _pacer_for(self, chat_id: str) -> _ChatPacer:
+        pacer = self._pacers.get(chat_id)
+        if pacer is None:
+            # 正数 id = 和用户的私聊；负数（群 / 超级群 / 频道）和 @频道名 按群的限速走
+            private = chat_id.isdigit()
+            limit, window = TG_PRIVATE_WINDOW if private else TG_GROUP_WINDOW
+            pacer = self._pacers[chat_id] = _ChatPacer(limit, window)
+        return pacer
 
     # ---------- 告警出站队列 ----------
 
@@ -1716,8 +1992,11 @@ class Telegram:
                 text, reply_markup, silent, trace = queue.popleft()
                 message_id: Optional[int] = None
                 try:
+                    # 显式按告警的等待上限发：worker 可能是在命令处理的上下文里被拉起来的，
+                    # 不能继承那边"交互应答 8 秒就放弃"的设定。
                     message_id = await self.send(
                         text, silent=silent, reply_markup=reply_markup, chat_id=target,
+                        max_wait=TG_ALERT_MAX_WAIT_SEC,
                     )
                 except Exception:
                     LOG.exception("[outbox] 发给 chat %s 异常（已跳过这条）", target)
@@ -1759,17 +2038,31 @@ class Telegram:
         silent: bool = False,
         reply_markup: Optional[Dict[str, Any]] = None,
         chat_id: Optional[Any] = None,
+        max_wait: Optional[float] = None,
     ) -> Optional[int]:
         """
         发消息。chat_id 可选；不传 → 默认主告警频道（cfg.tg_chat_id）。
         命令应答场景里传入消息源 chat_id，让 bot 在私聊/群里就地回复。
+        max_wait：这次发送最多肯等多久（秒）——排队拿 chat 锁、限速节奏、429 冷却、网络重试的
+        退避都算在里面。不传 → 取上下文默认值（告警 TG_ALERT_MAX_WAIT_SEC；命令应答
+        TG_INTERACTIVE_MAX_WAIT_SEC，见 _TG_MAX_WAIT）。等不起就放弃这条、返回 None。
         """
         chunks = chunk_html_safely(text, 3900) or [text]
         last_message_id: Optional[int] = None
         target_chat = str(chat_id) if chat_id is not None else self.cfg.tg_chat_id
+        budget = _TG_MAX_WAIT.get() if max_wait is None else max_wait
+        deadline = time.monotonic() + max(0.0, budget)
 
         # 同一 chat 串行发送（保顺序 + 避免对单 chat 并发触发 Telegram 限流）。
-        async with self._lock_for(target_chat):
+        # 锁只按 chat 分，等它只会拖住同一个 chat 的消息；拿锁也受 deadline 约束。
+        lock = self._lock_for(target_chat)
+        if not await _acquire_within(lock, deadline - time.monotonic()):
+            LOG.warning(
+                "Telegram chat %s 前面的消息还在排队 / 限流冷却，等了 %.0fs 仍没轮到，放弃这条",
+                target_chat, budget,
+            )
+            return None
+        try:
             for idx, chunk in enumerate(chunks):
                 # 只在同一条消息的分片之间稍等，保证分片顺序；单片消息（绝大多数告警）
                 # 发完立刻返回，不再白等 50ms。
@@ -1779,7 +2072,10 @@ class Telegram:
                 markup = reply_markup if idx == len(chunks) - 1 else None
                 last_message_id = await self._send_one(
                     chunk, silent=silent, reply_markup=markup, chat_id=target_chat,
+                    deadline=deadline,
                 )
+        finally:
+            lock.release()
 
         return last_message_id
 
@@ -1790,7 +2086,21 @@ class Telegram:
         silent: bool,
         reply_markup: Optional[Dict[str, Any]] = None,
         chat_id: Optional[str] = None,
+        deadline: Optional[float] = None,
     ) -> Optional[int]:
+        """发一片消息（调用方已持有该 chat 的锁）。
+
+        重试规则：
+        - 429：按 retry_after 冷却后重发，不计入重试次数；只看总等待有没有超出 deadline。
+        - 确定没送出去的网络错误（_TG_NOT_SENT_ERRORS）和 5xx：退避重试，最多 TG_SEND_ATTEMPTS 次。
+        - 请求已经发出、但应答没回来（读超时 / 外层总时限到点）：Telegram 很可能已经收到，
+          只记日志、不重发，免得同一条告警推两遍。
+        - 连接被对端直接断掉、一个字节应答都没有（RemoteProtocolError / ReadError）：最常见的是
+          复用了一条已被服务器关掉的长连接，请求多半没到 Telegram 的业务层 —— 重发一次，
+          偶尔重复一条好过把告警弄丢；第二次再这样就放弃。
+        """
+        if deadline is None:
+            deadline = time.monotonic() + _TG_MAX_WAIT.get()
         payload: Dict[str, Any] = {
             "chat_id": chat_id or self.cfg.tg_chat_id,
             "text": text,
@@ -1800,9 +2110,29 @@ class Telegram:
         }
         if reply_markup is not None:
             payload["reply_markup"] = json.dumps(reply_markup)
+        target = str(payload["chat_id"])
+        pacer = self._pacer_for(target)
 
-        for attempt in range(5):
+        attempts = 0  # 只数网络异常 / 5xx；429 和限速排队不计
+        dropped_conn_retried = False
+        while True:
+            # 1) 这个 chat 自己的节奏 + 上一次 429 要求的冷却
+            wait = pacer.wait_needed(time.monotonic())
+            if wait > 0:
+                if time.monotonic() + wait > deadline:
+                    LOG.warning(
+                        "Telegram chat %s 还要冷却 %.1fs（限速 / 429），超出这条消息肯等的时间，放弃",
+                        target, wait,
+                    )
+                    return None
+                await asyncio.sleep(wait)
+            # 2) 全局令牌桶
+            if not await self._global_bucket.acquire(max(0.0, deadline - time.monotonic())):
+                LOG.warning("Telegram 全局限速排队太久，放弃发给 chat %s 的这条消息", target)
+                return None
+
             started = time.monotonic()
+            pacer.note_sent(started)
             try:
                 # 外面再套一层总时限：HTTP/2 下这个请求和 getUpdates 长轮询共用一条连接，
                 # 读超时按"当时正在读连接的那个请求"的算（长轮询是 35s），光靠这个请求
@@ -1811,28 +2141,48 @@ class Telegram:
                     self.client.post(f"{self.base}/sendMessage", json=payload),
                     timeout=self.cfg.request_timeout_sec + 3,
                 )
-            except Exception as exc:
-                LOG.warning("Telegram sendMessage 网络异常: %r", exc)
-                await asyncio.sleep(min(2 ** attempt, 10))
+            except _TG_NOT_SENT_ERRORS as exc:
+                attempts += 1
+                LOG.warning("Telegram sendMessage 连接失败（请求没发出去，第 %d 次）: %r", attempts, exc)
+                if not await self._backoff(attempts, deadline):
+                    break
                 continue
+            except (httpx.RemoteProtocolError, httpx.ReadError) as exc:
+                if dropped_conn_retried:
+                    LOG.warning("Telegram sendMessage 连接又被断开，放弃这条（避免重复推送）: %r", exc)
+                    return None
+                dropped_conn_retried = True
+                LOG.warning("Telegram sendMessage 连接被断开、没有应答，重发一次: %r", exc)
+                continue
+            except Exception as exc:
+                # ReadTimeout / 外层 wait_for 到点 等：请求可能已经送达，重发会重复推送
+                LOG.warning(
+                    "Telegram sendMessage 应答超时 / 异常，请求可能已送达，为免重复不重发: %r", exc,
+                )
+                return None
             if resp.status_code == 200:
                 now = time.monotonic()
                 self.perf.tg_rtt.append((now, now - started))
                 self.perf.tg_http = resp.http_version
 
             if resp.status_code == 429:
-                retry_after = 1.0
-                try:
-                    retry_after = float(resp.json().get("parameters", {}).get("retry_after", 1))
-                except Exception:
-                    pass
-                LOG.warning("Telegram 429 限流，等待 %.1fs", retry_after)
-                await asyncio.sleep(retry_after + 0.5)
-                continue
+                retry_after = _tg_retry_after(resp)
+                pacer.retry_until = max(pacer.retry_until, time.monotonic() + retry_after + 0.5)
+                remaining = deadline - time.monotonic()
+                if retry_after + 0.5 > remaining:
+                    LOG.warning(
+                        "Telegram 429 限流 chat=%s，要等 %.1fs，超出这条消息肯等的时间（还剩 %.1fs），放弃",
+                        target, retry_after, max(0.0, remaining),
+                    )
+                    return None
+                LOG.warning("Telegram 429 限流 chat=%s，等待 %.1fs（不计入重试次数）", target, retry_after)
+                continue  # 回到循环开头，由 pacer.retry_until 负责等
 
             if 500 <= resp.status_code < 600:
+                attempts += 1
                 LOG.warning("Telegram %s，重试", resp.status_code)
-                await asyncio.sleep(min(2 ** attempt, 10))
+                if not await self._backoff(attempts, deadline):
+                    break
                 continue
 
             if resp.status_code >= 400:
@@ -1845,26 +2195,7 @@ class Telegram:
                     and payload.get("parse_mode")
                 ):
                     LOG.warning("Telegram HTML 解析失败，回退纯文本: %s", body)
-                    fallback_payload = dict(payload)
-                    fallback_payload.pop("parse_mode", None)
-                    fallback_payload.pop("reply_markup", None)  # markup 也可能挂在解析问题上
-                    fallback_payload["text"] = re.sub(r"<[^>]*>", "", payload["text"])
-                    try:
-                        resp2 = await self.client.post(
-                            f"{self.base}/sendMessage", json=fallback_payload
-                        )
-                        if resp2.status_code < 400:
-                            try:
-                                return int(resp2.json().get("result", {}).get("message_id"))
-                            except Exception:
-                                return None
-                        LOG.error(
-                            "Telegram 纯文本回退也失败: %s %s",
-                            resp2.status_code, resp2.text[:300],
-                        )
-                    except Exception as exc:
-                        LOG.error("Telegram 纯文本回退异常: %s", exc)
-                    return None
+                    return await self._send_plain_fallback(payload, deadline)
 
                 # 403（被拉黑 / 用户注销 / bot 被踢）和 "chat not found" 是对方那边的
                 # 永久状态，重试、下一条再发都只会得到同样的结果。告诉上层别再往这发了。
@@ -1893,6 +2224,70 @@ class Telegram:
         LOG.error("Telegram sendMessage 多次重试仍失败，丢弃消息")
         return None
 
+    @staticmethod
+    async def _backoff(attempts: int, deadline: float) -> bool:
+        """网络异常 / 5xx 之后的退避（1、2、4、8… 秒，最多 10 秒）。次数用完或者等完会超出
+        deadline 就返回 False（不再重试）。"""
+        if attempts >= TG_SEND_ATTEMPTS:
+            return False
+        delay = min(2 ** (attempts - 1), 10)
+        if time.monotonic() + delay > deadline:
+            return False
+        await asyncio.sleep(delay)
+        return True
+
+    async def _send_plain_fallback(self, payload: Dict[str, Any], deadline: float) -> Optional[int]:
+        """HTML 解析失败时用纯文本重发一次：去掉标签后再把 &amp; &lt; 这类实体还原，
+        否则用户看到的是一串转义符。按钮照常带上（解析错误出在正文实体上，跟按钮无关）。
+        这次也套总时限，不会无限挂着。"""
+        fallback_payload = dict(payload)
+        fallback_payload.pop("parse_mode", None)
+        fallback_payload["text"] = html.unescape(re.sub(r"<[^>]*>", "", payload["text"]))
+        try:
+            if not await self._global_bucket.acquire(max(0.0, deadline - time.monotonic())):
+                LOG.error("Telegram 纯文本回退：全局限速排队太久，放弃")
+                return None
+            resp2 = await asyncio.wait_for(
+                self.client.post(f"{self.base}/sendMessage", json=fallback_payload),
+                timeout=self.cfg.request_timeout_sec + 3,
+            )
+            if resp2.status_code < 400:
+                try:
+                    return int(resp2.json().get("result", {}).get("message_id"))
+                except Exception:
+                    return None
+            LOG.error(
+                "Telegram 纯文本回退也失败: %s %s",
+                resp2.status_code, resp2.text[:300],
+            )
+        except Exception as exc:
+            LOG.error("Telegram 纯文本回退异常: %r", exc)
+        return None
+
+    async def _post_api(self, method: str, payload: Dict[str, Any]) -> Optional[httpx.Response]:
+        """editMessageText / editMessageReplyMarkup / answerCallbackQuery 共用：过全局令牌桶、
+        套总时限；遇到 429 且 retry_after 不太长（≤ 交互等待上限）就等一次、再试一次。
+        排队太久返回 None；网络异常照常抛给调用方（调用方只记日志）。"""
+        max_wait = min(_TG_MAX_WAIT.get(), TG_INTERACTIVE_MAX_WAIT_SEC)
+        resp: Optional[httpx.Response] = None
+        for attempt in range(2):
+            if not await self._global_bucket.acquire(max_wait):
+                LOG.warning("Telegram %s：全局限速排队太久，跳过", method)
+                return None
+            resp = await asyncio.wait_for(
+                self.client.post(f"{self.base}/{method}", json=payload),
+                timeout=self.cfg.request_timeout_sec + 3,
+            )
+            if resp.status_code != 429 or attempt:
+                return resp
+            retry_after = _tg_retry_after(resp)
+            if retry_after > max_wait:
+                LOG.warning("Telegram %s 429 限流，要等 %.1fs，太久了跳过", method, retry_after)
+                return resp
+            LOG.warning("Telegram %s 429 限流，等 %.1fs 再试一次", method, retry_after)
+            await asyncio.sleep(retry_after)
+        return resp
+
     async def edit_message(
         self,
         message_id: int,
@@ -1912,14 +2307,14 @@ class Telegram:
             payload["reply_markup"] = json.dumps(reply_markup)
 
         try:
-            resp = await self.client.post(f"{self.base}/editMessageText", json=payload)
-            if resp.status_code >= 400:
+            resp = await self._post_api("editMessageText", payload)
+            if resp is not None and resp.status_code >= 400:
                 # 常见无害报错：消息内容未变（"message is not modified"）— 直接忽略。
                 body = resp.text[:300]
                 if "message is not modified" not in body:
                     LOG.warning("editMessageText 失败: %s %s", resp.status_code, body)
         except Exception as exc:
-            LOG.warning("editMessageText 异常: %s", exc)
+            LOG.warning("editMessageText 异常: %r", exc)
 
     async def edit_message_reply_markup(
         self,
@@ -1936,26 +2331,24 @@ class Telegram:
         if reply_markup is not None:
             payload["reply_markup"] = json.dumps(reply_markup)
         try:
-            resp = await self.client.post(
-                f"{self.base}/editMessageReplyMarkup", json=payload
-            )
-            if resp.status_code >= 400:
+            resp = await self._post_api("editMessageReplyMarkup", payload)
+            if resp is not None and resp.status_code >= 400:
                 body = resp.text[:300]
                 if "message is not modified" not in body:
                     LOG.warning("editMessageReplyMarkup 失败: %s %s", resp.status_code, body)
         except Exception as exc:
-            LOG.warning("editMessageReplyMarkup 异常: %s", exc)
+            LOG.warning("editMessageReplyMarkup 异常: %r", exc)
 
     async def answer_callback_query(
         self, callback_query_id: str, text: str = ""
     ) -> None:
         try:
-            await self.client.post(
-                f"{self.base}/answerCallbackQuery",
-                json={"callback_query_id": callback_query_id, "text": text},
+            await self._post_api(
+                "answerCallbackQuery",
+                {"callback_query_id": callback_query_id, "text": text},
             )
         except Exception as exc:
-            LOG.warning("answerCallbackQuery 异常: %s", exc)
+            LOG.warning("answerCallbackQuery 异常: %r", exc)
 
 
 class PredictRateLimited(RuntimeError):
@@ -3696,9 +4089,12 @@ class TelegramBot:
         self._speed_lock = asyncio.Lock()         # 同一时刻只跑一轮探测，免得读数互相干扰
         self._speed_last: Dict[str, float] = {}   # chat → 上次测速的时刻（防连点）
         self._bg_tasks: "set[asyncio.Task[None]]" = set()
+        # 每条 update 一个后台任务：不同 chat 之间并行，同一个 chat 内按到达顺序串行
+        # （chat → [锁, 还有几条在排队/处理]，计数归零就把这项删掉，不会越攒越多）。
+        self._update_locks: Dict[str, List[Any]] = {}
 
     def _is_admin(self, user_id: Any) -> bool:
-        """是否允许执行写操作。空白名单时回退为"所有人都可"。"""
+        """是否允许执行写操作。空白名单时回退为"所有人都可"（main() 启动时会打 WARNING）。"""
         if not self._admin_user_ids:
             return True
         try:
@@ -3710,13 +4106,82 @@ class TelegramBot:
         """按"这个 chat 自己的语言"取翻译：主频道 = 全局语言，私聊 = 订阅者各自的语言。"""
         return tr(self.state.get_lang_for(chat_id), key)
 
+    def _track_task(self, task: "asyncio.Task[None]") -> None:
+        """后台任务登记到 _bg_tasks（保住引用、退出时统一收尾）；结束时自动移除，
+        没兜住的异常记日志（不然只会在进程退出时冒出一句 never retrieved）。"""
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_task_done)
+
+    def _bg_task_done(self, task: "asyncio.Task[None]") -> None:
+        self._bg_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            LOG.error("Telegram 后台任务异常退出: %r", exc, exc_info=exc)
+
+    @staticmethod
+    def _update_chat_key(update: Dict[str, Any]) -> str:
+        """update 属于哪个 chat（同一个 chat 的 update 串行处理）。"""
+        msg = update.get("message")
+        if isinstance(msg, dict):
+            return str((msg.get("chat") or {}).get("id", "?"))
+        cb = update.get("callback_query")
+        if isinstance(cb, dict):
+            chat_id = ((cb.get("message") or {}).get("chat") or {}).get("id")
+            if chat_id is None:  # 内联消息上的按钮没有 message：按点按钮的人分
+                chat_id = "u" + str((cb.get("from") or {}).get("id", "?"))
+            return str(chat_id)
+        return "?"
+
+    def _dispatch_update(self, update: Dict[str, Any]) -> None:
+        """把一条 update 交给后台任务处理，立刻返回。以前在长轮询循环里逐条 await：某个 chat
+        被 Telegram 限流时，等 retry_after 会把所有人的命令和按钮都卡住 10~40 秒。"""
+        key = self._update_chat_key(update)
+        entry = self._update_locks.get(key)
+        if entry is None:
+            entry = self._update_locks[key] = [asyncio.Lock(), 0]
+        entry[1] += 1
+        self._track_task(asyncio.create_task(self._process_update(key, entry, update)))
+
+    async def _process_update(self, key: str, entry: List[Any], update: Dict[str, Any]) -> None:
+        # 命令应答 / 按钮回调遇到限流最多等 TG_INTERACTIVE_MAX_WAIT_SEC，等不起就放弃这条回复
+        _TG_MAX_WAIT.set(TG_INTERACTIVE_MAX_WAIT_SEC)
+        try:
+            async with entry[0]:
+                await self._handle_update(update)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOG.exception("处理 Telegram update 出错")
+        finally:
+            entry[1] -= 1
+            if entry[1] <= 0 and self._update_locks.get(key) is entry:
+                del self._update_locks[key]
+
+    async def _shutdown_bg_tasks(self) -> None:
+        """退出时：正在处理的命令给一小段时间做完（用户最后一次改阈值别丢），然后全部取消并等它们收尾。"""
+        tasks = list(self._bg_tasks)
+        if not tasks:
+            return
+        try:
+            _, pending = await asyncio.wait(tasks, timeout=UPDATE_SHUTDOWN_GRACE_SEC)
+        except asyncio.CancelledError:
+            for task in tasks:
+                task.cancel()
+            raise
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+            LOG.info("[telegram] 退出时取消了 %d 个还没处理完的命令 / 后台任务", len(pending))
+
     async def run(self, stop: asyncio.Event) -> None:
         LOG.info("Telegram 命令机器人启动，主告警 chat_id=%s（命令接受来自任意 chat）", self._main_chat_id)
         try:
             await self._run(stop)
         finally:
-            for task in list(self._bg_tasks):
-                task.cancel()
+            await self._shutdown_bg_tasks()
 
     async def _run(self, stop: asyncio.Event) -> None:
         await self._prepare()
@@ -3787,14 +4252,18 @@ class TelegramBot:
                 # 退出前的最后一次 persist 会带上它，重启后不会把这条 update 再执行一遍
                 # ——"暂停/恢复""屏蔽"这类开关型按钮重放一次就等于被悄悄翻回去了。
                 self.state.telegram_offset = offset
-                try:
-                    await self._handle_update(update)
-                except Exception:
-                    LOG.exception("处理 Telegram update 出错")
+                # 交给后台任务：同一个 chat 内按顺序处理，不同 chat 互不等待
+                self._dispatch_update(update)
 
-            # 处理完一批就把 offset 落盘（即便没有 update 也无所谓，文件 atomic write 很便宜）。
+            # 拿到一批就把 offset 记下（persist 会合并写盘，退出时 main() 还会强制落盘一次）。
             if updates:
                 self.state.persist()
+
+            # 背压：在途的命令处理太多（多半是 Telegram 整体变慢）就先别拉新的
+            while len(self._bg_tasks) >= UPDATE_MAX_IN_FLIGHT and not stop.is_set():
+                await asyncio.wait(
+                    list(self._bg_tasks), timeout=1.0, return_when=asyncio.FIRST_COMPLETED,
+                )
 
     async def _prepare(self) -> None:
         # webhook 和 getUpdates 互斥。bot 之前设过 webhook 会让 getUpdates 一直 409。
@@ -4007,10 +4476,20 @@ class TelegramBot:
                 await self.tg.send("⛔ 仅管理员", chat_id=src)
                 return
             await self._send_subscriber_list(reply_chat_id=src)
-        elif cmd == "/label":
-            await self._handle_label(arg, reply_chat_id=src)
-        elif cmd == "/unlabel":
-            await self._handle_unlabel(arg, reply_chat_id=src)
+        elif cmd in ("/label", "/unlabel"):
+            # 别名是全局共享的，会优先显示在主频道的告警卡片上：只让管理员改，
+            # 免得陌生人私聊 bot 就能把大户改名成 "SCAM" 或冒充身份。/labels 查看不受限。
+            if not is_admin:
+                await self.tg.send(
+                    self._t(chat_id, "label_admin_only_fmt").format(user_id=html.escape(str(user_id))),
+                    chat_id=src,
+                )
+                LOG.warning("非管理员尝试 %s: user=%s id=%s", cmd, user_label, user_id)
+                return
+            if cmd == "/label":
+                await self._handle_label(arg, reply_chat_id=src)
+            else:
+                await self._handle_unlabel(arg, reply_chat_id=src)
         elif cmd == "/labels":
             await self._handle_labels_list(reply_chat_id=src)
         elif cmd == "/blocked":
@@ -4435,9 +4914,7 @@ class TelegramBot:
                 k: ts for k, ts in self._speed_last.items() if now - ts < SPEED_COOLDOWN_SEC
             }
         self._speed_last[key] = now
-        task = asyncio.create_task(self._run_speed_test(chat_id))
-        self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        self._track_task(asyncio.create_task(self._run_speed_test(chat_id)))
         return True
 
     async def _run_speed_test(self, chat_id: Any) -> None:
@@ -4719,7 +5196,8 @@ class TelegramBot:
     async def _handle_label(
         self, raw: str, *, reply_chat_id: Optional[Any] = None
     ) -> None:
-        """/label 0xabc... 我的别名 — 任何用户都能维护这张共享别名表。"""
+        """/label 0xabc... 我的别名 — 维护全局共享的别名表（仅管理员，权限由分发器校验）。
+        表有上限（ADDRESS_LABELS_MAX），满了提示先删再加；改已有地址的别名不受影响。"""
         parts = (raw or "").split(None, 1)
         if len(parts) < 2:
             await self.tg.send(
@@ -4733,6 +5211,13 @@ class TelegramBot:
         if not _WALLET_ADDRESS_RE.fullmatch(address):
             await self.tg.send(
                 f"❌ 无效地址：<code>{html.escape(address)}</code>（需要 0x 开头 40 位 hex）",
+                chat_id=reply_chat_id,
+            )
+            return
+        if label and self.state.address_labels_full_for(address):
+            lang = self.state.get_lang_for(reply_chat_id) if reply_chat_id is not None else self.state.lang
+            await self.tg.send(
+                tr(lang, "label_full_fmt").format(max=ADDRESS_LABELS_MAX),
                 chat_id=reply_chat_id,
             )
             return
@@ -6582,6 +7067,8 @@ async def summary_runner(
 # 退出时给监控任务跑完当前这一轮、以及把出站队列发完的时间上限（秒）。
 SHUTDOWN_MONITOR_GRACE_SEC = 5.0
 SHUTDOWN_FLUSH_SEC = 5.0
+# 最后那条“已停止”通知最多等多久（秒）。
+SHUTDOWN_NOTICE_SEC = 3.0
 # _supervise：重启退避的上限；任务稳定跑满这么久之后再出事，退避从头算。
 SUPERVISE_MAX_BACKOFF_SEC = 300.0
 SUPERVISE_STABLE_SEC = 600.0
@@ -6705,6 +7192,14 @@ async def main() -> None:
 
     cfg = Config.from_env()
     state = RuntimeState.from_config(cfg)
+    if not cfg.allowed_user_ids:
+        # 兼容老部署：名单为空时仍然人人都算管理员，但这意味着任何人私聊 bot 都能改全局阈值、
+        # 摘要频率、地址别名（别名会显示在主频道告警卡片上）。启动时大声提醒一次。
+        LOG.warning(
+            "⚠️ ALLOWED_USER_IDS 没有设置：所有人都被当成管理员，任何人都能改全局阈值 / 摘要间隔 / "
+            "地址别名。强烈建议在 Railway Variables 里填上管理员的 Telegram 数字 ID（逗号分隔，"
+            "私聊 bot 发 /whoami 可查）。"
+        )
 
     LOG.info(
         "启动配置: threshold=%s poll=%ss subscribers=%d",
@@ -6824,18 +7319,6 @@ async def main() -> None:
 
         tg.on_chat_unreachable = _on_chat_unreachable
 
-        # 启动通知：每个进程只发一次。（不放在 monitor_matches 里 —— 那个任务万一被
-        # _supervise 原地重启，不该再往主频道报一遍"已启动"。）
-        await tg.send(
-            f"{t(state, 'match_started')}\n"
-            f"{t(state, 'threshold')}: <b>${fmt_decimal(state.threshold_usdt, 2)} USDT</b>\n"
-            f"Mode: <code>matches</code> ｜ Poll: <code>{cfg.poll_interval_sec}s</code>"
-            f"{' ｜ Chain: <code>on</code>' if feed is not None else ''}\n"
-            f"{t(state, 'open_menu_hint')}",
-            silent=True,
-            reply_markup=_persistent_keyboard(),
-        )
-
         def _spawn(name: str, factory: Callable[[], Awaitable[None]]) -> "asyncio.Task[None]":
             return asyncio.create_task(_supervise(name, factory, stop), name=name)
 
@@ -6857,6 +7340,20 @@ async def main() -> None:
         # 钱包显示名缓存定期存盘
         names_task = _spawn("username_saver", lambda: username_saver(cfg, predict, stop))
 
+        # 启动通知：每个进程只发一次。（不放在 monitor_matches 里 —— 那个任务万一被
+        # _supervise 原地重启，不该再往主频道报一遍"已启动"。）
+        # 监控任务先起、通知走出站队列（发了就走）：以前是先同步等这条发完再启动监控，
+        # Telegram 慢的时候最多拖 100 秒，这期间的成交会因为过期被丢掉。
+        tg.enqueue(
+            f"{t(state, 'match_started')}\n"
+            f"{t(state, 'threshold')}: <b>${fmt_decimal(state.threshold_usdt, 2)} USDT</b>\n"
+            f"Mode: <code>matches</code> ｜ Poll: <code>{cfg.poll_interval_sec}s</code>"
+            f"{' ｜ Chain: <code>on</code>' if feed is not None else ''}\n"
+            f"{t(state, 'open_menu_hint')}",
+            silent=True,
+            reply_markup=_persistent_keyboard(),
+        )
+
         await stop.wait()
 
         # 收尾按"丢了有多疼"排序：平台从发停止信号到强杀之间留的时间可能很短，
@@ -6869,7 +7366,8 @@ async def main() -> None:
         names_task.cancel()
         await asyncio.gather(bot_task, summary_task, names_task, return_exceptions=True)
         try:
-            state.persist()
+            # 强制同步落盘（不走 persist 的合并写）：telegram_offset 和最后几次改动马上在盘上
+            state.flush_now()
             LOG.info("[persist] final flush on shutdown ok")
         except Exception as exc:
             LOG.warning("[persist] final flush on shutdown 失败: %s", exc)
@@ -6883,18 +7381,35 @@ async def main() -> None:
 
         # 3) 已经入队的告警尽量发完；同时看板存一次盘（实时成交这时已经停了，存下来的
         #    "记到哪儿了"是准的，下次启动从这里接着补）。最后才是停止通知。
-        if board_tasks:
-            await asyncio.wait(board_tasks, timeout=5.0)
-            for task in board_tasks:
-                task.cancel()
-            await asyncio.gather(*board_tasks, return_exceptions=True)
+        #    看板收尾和告警发送互不依赖，并行做，整个收尾才放得进平台的 draining 窗口
+        #    （railway.toml 的 drainingSeconds）。
+        async def _stop_board() -> None:
+            if board_tasks:
+                await asyncio.wait(board_tasks, timeout=5.0)
+                for task in board_tasks:
+                    task.cancel()
+                await asyncio.gather(*board_tasks, return_exceptions=True)
+            if board is not None:
+                await board.close()
+
         await asyncio.gather(
             tg.flush(SHUTDOWN_FLUSH_SEC),
-            board.close() if board is not None else asyncio.sleep(0),
+            _stop_board(),
             asyncio.to_thread(save_usernames_file, cfg.username_state_path, predict.username_snapshot())
             if cfg.username_state_path else asyncio.sleep(0),
+            return_exceptions=True,
         )
-        await tg.send(t(state, "stopped"), silent=True)
+        # 收尾期间如果又有改动（比如发告警时发现某订阅者拉黑了 bot），补一次落盘
+        if state.has_unsaved_changes():
+            state.flush_now()
+        # 停止通知可有可无：最多等 SHUTDOWN_NOTICE_SEC，别让它吃掉被强杀前的最后几秒
+        try:
+            await asyncio.wait_for(
+                tg.send(t(state, "stopped"), silent=True, max_wait=SHUTDOWN_NOTICE_SEC),
+                timeout=SHUTDOWN_NOTICE_SEC,
+            )
+        except Exception as exc:
+            LOG.warning("停止通知没发出去（不影响退出）: %r", exc)
 
 
 
@@ -6904,5 +7419,7 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         pass
     except Exception as exc:
+        # 完整堆栈打出来：只有一句异常信息时，Railway 日志里看不出是哪一步、哪个变量出的错
         print(f"启动失败: {exc}", file=sys.stderr)
+        traceback.print_exc()
         sys.exit(1)

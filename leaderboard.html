@@ -116,7 +116,7 @@ button, select { font: inherit; color: inherit; }
 a { color: var(--link); text-decoration: none; }
 a:hover { text-decoration: underline; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.wrap { max-width: 1120px; margin: 0 auto; padding: 0 12px calc(24px + env(safe-area-inset-bottom)); }
+.wrap { max-width: 1120px; margin: 0 auto; padding: 0 12px calc(64px + env(safe-area-inset-bottom)); }
 .top { padding: 16px 0 8px; }
 .top h1 { margin: 0; font-size: 20px; font-weight: 650; letter-spacing: 0.01em; }
 .status { margin: 2px 0 0; color: var(--ink-2); font-size: 13px; min-height: 1.5em; }
@@ -1792,9 +1792,12 @@ details.table-view tr:hover { background: transparent; }
     state.mmin = u.mmin; state.mnodual = u.mnodual;
     if (marketChanged) {
       state.mmob = 'all'; state.mfilter = ''; state.mdata = null; state.msubKey = ''; state.msubGrp = '';
+      state.msubStatsSeq++; state.msubStatsLoading = false;
       if ($('m-input')) $('m-input').value = state.mq;
     }
+    closePfPop();
     state.mprevSnap = null; state.merror = '';
+    state.mpfPending = ''; state.mpfToastOnDone = false;
     state.mhistOpen = false; state.mhotOpen = false; state.mmetricOpen = false;
     setView(u.view);
     load();
@@ -2197,7 +2200,7 @@ details.table-view tr:hover { background: transparent; }
     var board = v === 'board';
     var anomaly = v === 'anomaly';
     var market = v === 'market';
-    if (!market) stopSeriesTimer();
+    if (!market) { stopSeriesTimer(); closePfPop(); }
     $('wrap').classList.toggle('wide', market);
     $('board-filters').hidden = !board;
     $('main').hidden = !board;
@@ -2442,6 +2445,7 @@ details.table-view tr:hover { background: transparent; }
   }
   function openHistoryItem(item, keepInPlace) {
     closePfPop();
+    var diffEvent = item.q !== state.mq;
     var hasPrev = !!(keepInPlace && state.mdata && state.mdata.state !== 'error');
     state.mprevSnap = hasPrev
       ? { mq: state.mq, mmid: state.mmid, mdata: state.mdata, msubKey: state.msubKey, label: item.title || item.q, pushHistory: true }
@@ -2454,6 +2458,11 @@ details.table-view tr:hover { background: transparent; }
     state.merror = '';
     state.msubKey = '';
     state.msubGrp = '';
+    if (diffEvent) {
+      state.mpfPopActiveOnly = false;
+      state.msubStatsSeq++;
+      state.msubStatsLoading = false;
+    }
     state.mhistOpen = false;
     state.mhotOpen = false;
     state.mpfPending = hasPrev ? 'switch' : '';
@@ -3639,22 +3648,24 @@ details.table-view tr:hover { background: transparent; }
     var missing = [];
     (subs || []).forEach(function (sm) {
       if (!sm || !sm.id) return;
+      var cached = state.msubStats[sm.id];
+      if (cached && cached._tried) return;
       var m = subMetrics(sm);
       if (m.vol == null) missing.push(sm.id);
     });
     if (!missing.length) return;
+    var batch = missing.slice(0, 50);
     var seq = ++state.msubStatsSeq;
     state.msubStatsLoading = true;
     if (onUpdate) onUpdate();
-    api('/api/market_sub_stats', { ids: missing.slice(0, 50).join(',') }).then(function (res) {
+    api('/api/market_sub_stats', { ids: batch.join(',') }).then(function (res) {
       if (seq !== state.msubStatsSeq) return;
       state.msubStatsLoading = false;
       var map = (res && res.stats) || {};
-      Object.keys(map).forEach(function (k) {
-        var id = +k;
-        if (!id) return;
+      batch.forEach(function (id) {
         var cur = state.msubStats[id] || {};
-        var row = map[k] || {};
+        cur._tried = true;
+        var row = map[String(id)] || {};
         ['volume_total', 'volume_24h', 'liquidity', 'shares_total', 'holders_total', 'local_vol'].forEach(function (fk) {
           if (row[fk] != null) cur[fk] = row[fk];
         });
@@ -3889,7 +3900,7 @@ details.table-view tr:hover { background: transparent; }
         bDef.setAttribute('aria-pressed', 'false');
         bVol.setAttribute('aria-pressed', 'true');
         fillSubList(false);
-        ensureSubStats(meta.subs, function () { if (state.mpfPopOpen) fillSubList(false); });
+        ensureSubStats(meta.subs, function () { if (state.mpfPopOpen && listBox.isConnected) fillSubList(false); });
       });
       seg.append(bDef, bVol);
 
@@ -3903,7 +3914,7 @@ details.table-view tr:hover { background: transparent; }
         state.mpfPopActiveOnly = !state.mpfPopActiveOnly;
         fillSubList(false);
         if (state.mpfPopActiveOnly) {
-          ensureSubStats(meta.subs, function () { if (state.mpfPopOpen) fillSubList(false); });
+          ensureSubStats(meta.subs, function () { if (state.mpfPopOpen && listBox.isConnected) fillSubList(false); });
         }
       });
       sortR.append(loadHintEl, activeChipBtn);
@@ -3936,7 +3947,7 @@ details.table-view tr:hover { background: transparent; }
       fillSubList(true);
       pop.append(listBox);
       if (state.mpfPopSort === 'vol' || state.mpfPopActiveOnly) {
-        ensureSubStats(meta.subs, function () { if (state.mpfPopOpen) fillSubList(false); });
+        ensureSubStats(meta.subs, function () { if (state.mpfPopOpen && listBox.isConnected) fillSubList(false); });
       }
     } else if (tab === 'sub' && meta.ser && meta.serRounds.length) {
       var nowSec = Date.now() / 1000;
@@ -4467,6 +4478,11 @@ details.table-view tr:hover { background: transparent; }
       state.msubGrp = '';
       state.mmob = 'all';
       state.mfilter = '';
+      if (changed) {
+        state.mpfPopActiveOnly = false;
+        state.msubStatsSeq++;
+        state.msubStatsLoading = false;
+      }
     }
     state.mhistOpen = false;
     state.mhotOpen = false;

@@ -4443,6 +4443,10 @@ class Board:
         sub_markets: List[Dict[str, Any]] = []
         for item, cv, cs, c_st, c_cnt in raw_entries:
             imid = int(item["id"])
+            if refresh:
+                self._market_stats_cache.pop(imid, None)
+                if imid != mid:
+                    self._market_detail_cache.pop(imid, None)
             item_outs = [o for o in (item.get("outcomes") or []) if isinstance(o, dict)]
             outs = [str(o.get("name") or "") for o in item_outs]
             yes_price = self._outcome_price(item_outs[0]) if item_outs else None

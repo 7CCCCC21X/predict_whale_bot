@@ -1043,6 +1043,12 @@ def check_persistence_writable(cfg: "Config") -> bool:
 
 # 每份价格的上限是 1 USDT，所以不带小数点、且 ≥ 2 的"价格"只可能是 wei 编码。
 PRICE_WEI_FLOOR = Decimal(2)
+# 份额（amountFilled）同理要给一个比默认更准的下限。默认是 1e16（0.01 份）：不到 0.01 份的碎单会被当成
+# "没编码的大整数"，乘出 1e15 量级的金额，被"超过 10 亿"的护栏拦下，每笔打两行让人去贴字段名的警告。
+# 实测 24 小时 106 万笔成交，amountFilled 全是整数 wei、没有一条带小数点，其中 151 笔不到 0.01 份
+# （金额都不到 1 分钱）。整数 ≥ 1e9 就按 wei 算：当 wei 是不到十亿分之一份，当没编码的份数是十亿份以上，
+# 后者不可能。更小的整数还是按没编码处理，留给接口万一直接给份数的情况。
+SHARES_WEI_FLOOR = Decimal(10) ** 9
 # 算出来的成交额 / 单价抹到这一位（十亿分之一 USDT）。链上的金额是整数除法的结果，接口给的
 # priceExecuted 又是"总额 ÷ 份额"舍掉尾数后的值，乘回去、除回去都会差最后几位：链上正好付了
 # 5 USDT 的单，按 份额 × 价格 算出来是 4.99999999999999999980。卡片上的金额和单价是向下取整
@@ -1794,6 +1800,14 @@ TG_GLOBAL_BURST = 5
 # 再被罚几十秒。
 TG_GROUP_WINDOW = (20, 60.0)
 TG_PRIVATE_WINDOW = (5, 5.0)
+# 群 / 频道那 20 条里给命令应答留几条：有人在这个群里操作 bot 的那一阵，告警最多用到 20 - 这个数。
+# 不留的话，告警把窗口占满以后，群里发 /menu、/pause 的应答要等窗口滑出去（最长 60 秒），超过交互应答
+# 肯等的 8 秒就直接放弃——正好是告警刷屏、最需要调阈值的时候，bot 像死了一样。
+# 只在最近 TG_REPLY_RESERVE_HOLD_SEC 秒内给这个群回过命令 / 按钮时才留：没人操作的群和只发不收的频道，
+# 告警照旧用满 20 条（按 24 小时真实成交模拟，一直留 2 条的话 $1000 阈值下告警 p99 要从 2 秒变成 10 秒）。
+# 私聊的窗口只有 5 秒，等得起，不用留。
+TG_GROUP_REPLY_RESERVE = 2
+TG_REPLY_RESERVE_HOLD_SEC = 600.0
 # 告警遇到 429 / 限速排队时，最多累计等这么久（秒）才丢弃。429 不再算进重试次数里——
 # 以前 429 也占 5 次重试，订阅者一多、一次大单扇出就会把部分告警永久丢掉。
 TG_ALERT_MAX_WAIT_SEC = 120.0
@@ -1813,6 +1827,9 @@ UPDATE_SHUTDOWN_GRACE_SEC = 2.0
 _TG_MAX_WAIT: "contextvars.ContextVar[float]" = contextvars.ContextVar(
     "tg_max_wait", default=TG_ALERT_MAX_WAIT_SEC,
 )
+# 现在是不是在处理某个人发来的命令 / 按钮（同样由 TelegramBot 处理 update 的任务设）。在这种上下文里
+# 往群里回消息，说明有人正在这个群里操作 bot：之后一阵告警给应答留出名额，见 TG_GROUP_REPLY_RESERVE。
+_TG_REPLYING: "contextvars.ContextVar[bool]" = contextvars.ContextVar("tg_replying", default=False)
 
 # 这些异常说明请求肯定没送到 Telegram（连接没建起来 / 连接池排队超时 / 请求体没写完），
 # 重发不会造成重复消息。
@@ -1876,22 +1893,27 @@ class _TokenBucket:
 
 class _ChatPacer:
     """单个 chat 的发送节奏：window 秒内最多 limit 条，外加 429 要求的冷却时刻。
-    只在持有该 chat 的发送锁时读写，所以不需要自己的锁。"""
+    reserve_until 之前，告警只能用到 limit - reserve 条，剩下的留给命令应答（见 TG_GROUP_REPLY_RESERVE）。
+    都在事件循环线程里读写，方法里没有 await，不需要自己的锁。"""
 
-    __slots__ = ("limit", "window", "sent", "retry_until")
+    __slots__ = ("limit", "window", "reserve", "reserve_until", "sent", "retry_until")
 
-    def __init__(self, limit: int, window: float) -> None:
+    def __init__(self, limit: int, window: float, reserve: int = 0) -> None:
         self.limit = limit
         self.window = window
+        self.reserve = max(0, min(reserve, limit - 1))
+        self.reserve_until = 0.0
         self.sent: Deque[float] = deque()
         self.retry_until = 0.0
 
-    def wait_needed(self, now: float) -> float:
+    def wait_needed(self, now: float, alert: bool = False) -> float:
         while self.sent and now - self.sent[0] >= self.window:
             self.sent.popleft()
         wait = max(0.0, self.retry_until - now)
-        if len(self.sent) >= self.limit:
-            wait = max(wait, self.sent[0] + self.window - now)
+        limit = self.limit - self.reserve if alert and now < self.reserve_until else self.limit
+        if len(self.sent) >= limit:
+            # 等到窗口里只剩 limit - 1 条：从旧到新第 len - limit 条（从 0 数）滑出去的那一刻
+            wait = max(wait, self.sent[len(self.sent) - limit] + self.window - now)
         return wait
 
     def note_sent(self, now: float) -> None:
@@ -1940,7 +1962,7 @@ class Telegram:
             # 正数 id = 和用户的私聊；负数（群 / 超级群 / 频道）和 @频道名 按群的限速走
             private = chat_id.isdigit()
             limit, window = TG_PRIVATE_WINDOW if private else TG_GROUP_WINDOW
-            pacer = self._pacers[chat_id] = _ChatPacer(limit, window)
+            pacer = self._pacers[chat_id] = _ChatPacer(limit, window, 0 if private else TG_GROUP_REPLY_RESERVE)
         return pacer
 
     # ---------- 告警出站队列 ----------
@@ -1993,10 +2015,11 @@ class Telegram:
                 message_id: Optional[int] = None
                 try:
                     # 显式按告警的等待上限发：worker 可能是在命令处理的上下文里被拉起来的，
-                    # 不能继承那边"交互应答 8 秒就放弃"的设定。
+                    # 不能继承那边"交互应答 8 秒就放弃"的设定。alert=True：等限速节奏时不占 chat 锁，
+                    # 群里有人操作 bot 时给应答留名额（见 send）
                     message_id = await self.send(
                         text, silent=silent, reply_markup=reply_markup, chat_id=target,
-                        max_wait=TG_ALERT_MAX_WAIT_SEC,
+                        max_wait=TG_ALERT_MAX_WAIT_SEC, alert=True,
                     )
                 except Exception:
                     LOG.exception("[outbox] 发给 chat %s 异常（已跳过这条）", target)
@@ -2039,10 +2062,13 @@ class Telegram:
         reply_markup: Optional[Dict[str, Any]] = None,
         chat_id: Optional[Any] = None,
         max_wait: Optional[float] = None,
+        alert: bool = False,
     ) -> Optional[int]:
         """
         发消息。chat_id 可选；不传 → 默认主告警频道（cfg.tg_chat_id）。
         命令应答场景里传入消息源 chat_id，让 bot 在私聊/群里就地回复。
+        alert=True（告警出站队列）：这个群里刚有人操作过 bot 的话，要给命令应答留出名额，
+        见 TG_GROUP_REPLY_RESERVE。
         max_wait：这次发送最多肯等多久（秒）——排队拿 chat 锁、限速节奏、429 冷却、网络重试的
         退避都算在里面。不传 → 取上下文默认值（告警 TG_ALERT_MAX_WAIT_SEC；命令应答
         TG_INTERACTIVE_MAX_WAIT_SEC，见 _TG_MAX_WAIT）。等不起就放弃这条、返回 None。
@@ -2052,16 +2078,41 @@ class Telegram:
         target_chat = str(chat_id) if chat_id is not None else self.cfg.tg_chat_id
         budget = _TG_MAX_WAIT.get() if max_wait is None else max_wait
         deadline = time.monotonic() + max(0.0, budget)
+        if not alert and _TG_REPLYING.get():
+            # 有人在这个 chat 里操作 bot：从现在起一阵，告警给后面的应答留名额（排在锁前面就记，
+            # 正在等节奏的告警醒来时就会让开）
+            self._pacer_for(target_chat).reserve_until = time.monotonic() + TG_REPLY_RESERVE_HOLD_SEC
 
         # 同一 chat 串行发送（保顺序 + 避免对单 chat 并发触发 Telegram 限流）。
         # 锁只按 chat 分，等它只会拖住同一个 chat 的消息；拿锁也受 deadline 约束。
         lock = self._lock_for(target_chat)
-        if not await _acquire_within(lock, deadline - time.monotonic()):
-            LOG.warning(
-                "Telegram chat %s 前面的消息还在排队 / 限流冷却，等了 %.0fs 仍没轮到，放弃这条",
-                target_chat, budget,
-            )
-            return None
+        pacer = self._pacer_for(target_chat)
+        while True:
+            if alert:
+                # 告警：这个 chat 的限速节奏 / 429 冷却在锁外面等。_send_one 是拿着锁等的，告警一等
+                # 几十秒，同一个 chat 里的命令应答连锁都排不到（8 秒就放弃），留的名额也用不上。
+                # 等不起的（超出这条告警肯等的时间）不在这儿等，交给 _send_one 按原样记日志、放弃。
+                while True:
+                    now = time.monotonic()
+                    wait = pacer.wait_needed(now, True)
+                    if wait <= 0 or now + wait > deadline:
+                        break
+                    await asyncio.sleep(wait)
+            if not await _acquire_within(lock, deadline - time.monotonic()):
+                LOG.warning(
+                    "Telegram chat %s 前面的消息还在排队 / 限流冷却，等了 %.0fs 仍没轮到，放弃这条",
+                    target_chat, budget,
+                )
+                return None
+            if alert:
+                # 等锁的工夫名额可能被别的消息用掉了，或者有人开始操作 bot（要留名额了）：
+                # 放开锁回去等，别拿着锁睡
+                now = time.monotonic()
+                wait = pacer.wait_needed(now, True)
+                if wait > 0 and now + wait <= deadline:
+                    lock.release()
+                    continue
+            break
         try:
             for idx, chunk in enumerate(chunks):
                 # 只在同一条消息的分片之间稍等，保证分片顺序；单片消息（绝大多数告警）
@@ -2072,7 +2123,7 @@ class Telegram:
                 markup = reply_markup if idx == len(chunks) - 1 else None
                 last_message_id = await self._send_one(
                     chunk, silent=silent, reply_markup=markup, chat_id=target_chat,
-                    deadline=deadline,
+                    deadline=deadline, alert=alert,
                 )
         finally:
             lock.release()
@@ -2087,6 +2138,7 @@ class Telegram:
         reply_markup: Optional[Dict[str, Any]] = None,
         chat_id: Optional[str] = None,
         deadline: Optional[float] = None,
+        alert: bool = False,
     ) -> Optional[int]:
         """发一片消息（调用方已持有该 chat 的锁）。
 
@@ -2117,7 +2169,7 @@ class Telegram:
         dropped_conn_retried = False
         while True:
             # 1) 这个 chat 自己的节奏 + 上一次 429 要求的冷却
-            wait = pacer.wait_needed(time.monotonic())
+            wait = pacer.wait_needed(time.monotonic(), alert)
             if wait > 0:
                 if time.monotonic() + wait > deadline:
                     LOG.warning(
@@ -4147,6 +4199,7 @@ class TelegramBot:
     async def _process_update(self, key: str, entry: List[Any], update: Dict[str, Any]) -> None:
         # 命令应答 / 按钮回调遇到限流最多等 TG_INTERACTIVE_MAX_WAIT_SEC，等不起就放弃这条回复
         _TG_MAX_WAIT.set(TG_INTERACTIVE_MAX_WAIT_SEC)
+        _TG_REPLYING.set(True)
         try:
             async with entry[0]:
                 await self._handle_update(update)
@@ -5425,7 +5478,9 @@ def event_value_usdt(event: Dict[str, Any], cfg: Config) -> Decimal:
     # 价格用 PRICE_WEI_FLOOR 解码：1¢ 以下的价格 wei 值 < 1e16，按 to_decimal 的默认
     # 下限会被当成"没编码的整数"原样返回，amount × price 直接变成 1e15+ 量级 ——
     # 上面那种天文数字正是这个量级。修正后低价（冷门 / 长尾）市场的大单能正常算出金额。
-    amount = to_decimal(event.get("amountFilled") or taker.get("amount"), cfg.shares_wei_decimals)
+    amount = to_decimal(
+        event.get("amountFilled") or taker.get("amount"), cfg.shares_wei_decimals, wei_floor=SHARES_WEI_FLOOR,
+    )
     price = to_decimal(
         event.get("priceExecuted") or taker.get("price"),
         cfg.usdt_wei_decimals,
@@ -5747,7 +5802,9 @@ def build_match_card(
             f"\n{outcome_safe}" if has_outcome else ""
         )
 
-    amount = to_decimal(event.get("amountFilled") or taker.get("amount"), cfg.shares_wei_decimals)
+    amount = to_decimal(
+        event.get("amountFilled") or taker.get("amount"), cfg.shares_wei_decimals, wei_floor=SHARES_WEI_FLOOR,
+    )
     if notional is None:
         notional = event_value_usdt(event, cfg)
     price = event_price_usdt(event, notional, amount)
@@ -6312,7 +6369,10 @@ class _MatchMonitor:
                 "[match parsed] tx=%s signer=%s amount=%s price=%s notional=%s",
                 extract_tx_hash(ev0),
                 extract_signer(ev0),
-                to_decimal(ev0.get("amountFilled") or taker0.get("amount"), cfg.shares_wei_decimals),
+                to_decimal(
+                    ev0.get("amountFilled") or taker0.get("amount"), cfg.shares_wei_decimals,
+                    wei_floor=SHARES_WEI_FLOOR,
+                ),
                 to_decimal(
                     ev0.get("priceExecuted") or taker0.get("price"),
                     cfg.usdt_wei_decimals, wei_floor=PRICE_WEI_FLOOR,
@@ -7392,13 +7452,17 @@ async def main() -> None:
             if board is not None:
                 await board.close()
 
-        await asyncio.gather(
+        closing = await asyncio.gather(
             tg.flush(SHUTDOWN_FLUSH_SEC),
             _stop_board(),
             asyncio.to_thread(save_usernames_file, cfg.username_state_path, predict.username_snapshot())
             if cfg.username_state_path else asyncio.sleep(0),
             return_exceptions=True,
         )
+        # return_exceptions 是为了一步出错不拖累另外两步；错本身要留在日志里（比如看板存盘失败）
+        for step, outcome in zip(("发完排队的告警", "看板存盘", "保存钱包显示名"), closing):
+            if isinstance(outcome, Exception):
+                LOG.warning("退出收尾「%s」出错: %r", step, outcome, exc_info=outcome)
         # 收尾期间如果又有改动（比如发告警时发现某订阅者拉黑了 bot），补一次落盘
         if state.has_unsaved_changes():
             state.flush_now()

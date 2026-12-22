@@ -244,6 +244,8 @@ td.vol { grid-area: vol; text-align: right; font-size: 13px; color: var(--ink-2)
 td.vol::before { content: attr(data-label); margin-right: 4px; }
 .vol-n { display: none; }
 td.types { grid-area: types; display: flex; flex-wrap: wrap; gap: 4px; }
+/* 手机卡片：类型名很长时（Predict 的标签最长 40 字）截断，不把整页撑宽 */
+@media (max-width: 759px) { td.types .chip { max-width: 100%; overflow: hidden; text-overflow: ellipsis; } }
 .num { font-variant-numeric: tabular-nums; }
 .up { color: var(--up); }
 .down { color: var(--down); }
@@ -443,6 +445,16 @@ details.table-view tr:hover { background: transparent; }
   display: inline-flex; align-items: center; justify-content: center; padding: 0;
 }
 .m-clear-x:hover { color: var(--ink); background: var(--grid); }
+/* 触屏：18~25px 高的小叉、"清空 / 完成 / 退出登录"这些字，手指很难点中。样子不变，能点的范围往外扩一圈。
+   只扩旁边没有别的按钮的方向，不抢相邻按钮的点击 */
+@media (pointer: coarse) {
+  .logout, .m-mchip-del, #m-metric-close, #m-metric-reset, #m-hist-clear, #m-qhist-clear { position: relative; }
+  .logout::after, #m-metric-close::after, #m-metric-reset::after, #m-hist-clear::after, #m-qhist-clear::after {
+    content: ""; position: absolute; inset: -9px -4px;
+  }
+  .m-clear-x::after { content: ""; position: absolute; inset: -8px 0 -8px -8px; }
+  .m-mchip-del::after { content: ""; position: absolute; inset: -8px -3px -8px 0; }
+}
 .m-form .btn { height: 36px; white-space: nowrap; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
 .btn.primary:hover { filter: brightness(0.95); background: var(--accent); }
@@ -470,7 +482,7 @@ details.table-view tr:hover { background: transparent; }
 .m-icon.cat-esports { background: linear-gradient(135deg, #9333ea, #581c87); }
 .m-icon svg { width: 22px; height: 22px; display: block; }
 .m-head-info { min-width: 0; flex: 1; }
-.m-head-title { margin: 0; font-size: 17px; font-weight: 700; line-height: 1.35; }
+.m-head-title { margin: 0; font-size: 17px; font-weight: 700; line-height: 1.35; overflow-wrap: anywhere; }
 .m-head-title a { color: var(--ink); }
 .m-head-title a:hover { color: var(--link); }
 .m-head-acts { display: flex; flex-wrap: wrap; gap: 6px; flex: none; }
@@ -861,6 +873,10 @@ details.table-view tr:hover { background: transparent; }
 
 .m-pf-controls { padding: 10px 18px; border-bottom: 1px solid var(--grid); background: var(--surface); }
 .m-pf-controls .seg button { height: 28px; padding: 0 10px; font-size: 12.5px; }
+/* 选了 5、6 个盈亏周期时排序条比手机屏幕宽：同上，自己横向滑 */
+.m-pf-controls .seg { max-width: 100%; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.m-pf-controls .seg::-webkit-scrollbar { display: none; }
+.m-pf-controls .seg button { flex: 0 0 auto; }
 .m-pf-controls .chips button { height: 32px; font-size: 12.5px; }
 
 .m-sides { display: grid; grid-template-columns: 1fr; align-items: start; overflow: clip; border-radius: 0 0 12px 12px; transition: opacity 0.16s ease; }
@@ -959,7 +975,7 @@ details.table-view tr:hover { background: transparent; }
   cursor: pointer; padding: 0 4px 0 0; line-height: 1;
 }
 .m-hist-del:hover { color: var(--down); }
-.m-hot-grid { display: grid; grid-template-columns: 1fr; gap: 8px; }
+.m-hot-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .m-hot-card {
   display: flex; flex-direction: column; gap: 4px; width: 100%; text-align: left;
   padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--page);
@@ -969,7 +985,10 @@ details.table-view tr:hover { background: transparent; }
 .m-hot-title { font-size: 13px; font-weight: 600; color: var(--ink); line-height: 1.35; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .m-hot-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 11px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
 .m-hot-tag { padding: 1px 6px; border-radius: 6px; background: var(--chip); color: var(--ink-2); font-weight: 500; }
-.m-mob-tabs { margin: 10px 14px 0; }
+/* 队名长的时候三个标签比手机屏幕宽：自己横向滑，不把整页撑宽 */
+.m-mob-tabs { margin: 10px 14px 0; max-width: calc(100% - 28px); overflow-x: auto; scrollbar-width: none; }
+.m-mob-tabs::-webkit-scrollbar { display: none; }
+.m-mob-tabs button { flex: 0 0 auto; }
 
 /* 抽屉里的当前市场持仓速览 + 跳转市场分析小按钮 */
 .d-ctx { background: var(--page); border: 1px solid var(--grid); border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; }
@@ -1005,7 +1024,9 @@ details.table-view tr:hover { background: transparent; }
   position: fixed; left: 50%; bottom: calc(20px + env(safe-area-inset-bottom)); transform: translate(-50%, 10px);
   background: var(--ink); color: var(--surface); font-size: 13px; font-weight: 500;
   padding: 8px 16px; border-radius: 20px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
-  opacity: 0; pointer-events: none; transition: opacity 0.2s, transform 0.2s; z-index: 40; white-space: nowrap;
+  opacity: 0; pointer-events: none; transition: opacity 0.2s, transform 0.2s; z-index: 40;
+  /* 短提示一行；长的（切换失败的原因）在手机上换行，不超出屏幕 */
+  width: max-content; max-width: calc(100vw - 24px); text-align: center;
 }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 
@@ -1029,6 +1050,8 @@ details.table-view tr:hover { background: transparent; }
   .m-mob-tabs { display: none; }
   .m-holders-shell .table-wrap { overflow: visible; }
   .m-sides.xmany-cols .table-wrap { overflow-x: auto; }
+  /* 表格能横向滚动时它自己就是滚动容器，表头的 top: 56px 是相对它算的：表头会压在第一行数据上。贴着表格顶就行 */
+  .m-sides.xmany-cols .m-table thead th { top: 0; }
   .m-table thead { position: static; width: auto; height: auto; overflow: visible; clip: auto; white-space: normal; display: table-header-group; }
   .m-table thead th {
     position: sticky; top: 56px; z-index: 2;
@@ -1527,6 +1550,7 @@ details.table-view tr:hover { background: transparent; }
     mpfPopOpen: false, mpfPopTab: 'sub', mpfPopGrp: 'all', mpfPopSearch: '', mpfPopKey: '',
     mpfPopSort: 'default', mpfPopActiveOnly: false,
     msubStats: {}, msubStatsLoading: false, msubStatsSeq: 0,
+    mrefreshWanted: false, mrefreshKey: '', mrefreshBase: 0,
     mpfPending: '', mpfToastOnDone: false,
     inspectCtx: null
   };
@@ -1628,16 +1652,16 @@ details.table-view tr:hover { background: transparent; }
   var fmtCompact = new Intl.NumberFormat('zh-CN', { notation: 'compact', maximumFractionDigits: 1 });
   var fmtCompact0 = new Intl.NumberFormat('zh-CN', { notation: 'compact', maximumFractionDigits: 0 });
   function usd(v) { var a = Math.abs(v); return '$' + (a < 10 ? fmt2.format(a) : fmtInt.format(a)); }
-  function signed(v) { return (v > 0 ? '+' : v < 0 ? '-' : '') + usd(v); }
+  function signed(v) { if (Math.abs(v) < 0.005) v = 0; return (v > 0 ? '+' : v < 0 ? '-' : '') + usd(v); }
   function compactUsd(v) {
     var a = Math.abs(v);
     // 100 万到 1 亿之间不要小数（$120万 而不是 $120.4万）：手机上三格一排的概况放得下
     return '$' + (a < 10000 ? fmtInt.format(v) : (a >= 1e6 && a < 1e8 ? fmtCompact0 : fmtCompact).format(v));
   }
-  function signedCompact(v) { return (v > 0 ? '+' : v < 0 ? '-' : '') + compactUsd(Math.abs(v)); }
+  function signedCompact(v) { if (Math.abs(v) < 0.5) v = 0; return (v > 0 ? '+' : v < 0 ? '-' : '') + compactUsd(Math.abs(v)); }
   function pct(v) { return Math.round(v * 100) + '%'; }
   function shortAddr(a) { return a ? a.slice(0, 6) + '…' + a.slice(-4) : ''; }
-  function tone(v) { return v > 0 ? 'up' : v < 0 ? 'down' : ''; }
+  function tone(v) { return v >= 0.005 ? 'up' : v <= -0.005 ? 'down' : ''; }
   function tzLabel(tz) { return tz === 'Asia/Shanghai' ? '北京时间' : (tz || 'UTC'); }
   // 同一时区 + 同一组选项的格式器缓存起来复用（新建 Intl.DateTimeFormat 很贵，渲染时会调用很多次）
   var timeFmtCache = {};
@@ -1659,6 +1683,15 @@ details.table-view tr:hover { background: transparent; }
     if (diff === 1) return '昨天 ' + d.slice(5);
     return d.slice(5) + ' 周' + '日一二三四五六'.charAt(new Date(Date.parse(d + 'T00:00:00Z')).getUTCDay());
   }
+  // 登录失效（改过密码 / 管理员名单、会话到期）：重新加载，服务器会给登录页。以前是留在原页面上每 30 秒重试一次，
+  // 市场分析页还会一直停在"分析中"。一分钟内只自动跳一次，免得服务器有别的问题时来回刷
+  function sessionGone() {
+    try {
+      if (Date.now() - Number(sessionStorage.getItem('board401') || 0) < 60000) return;
+      sessionStorage.setItem('board401', String(Date.now()));
+    } catch (e) { return; }
+    location.reload();
+  }
   function api(path, q) {
     var p = new URLSearchParams();
     for (var k in q) if (q[k] != null && q[k] !== '') p.set(k, q[k]);
@@ -1666,7 +1699,10 @@ details.table-view tr:hover { background: transparent; }
     var httpErr = function (msg, status) { var e = new Error(msg); e.status = status; return e; };
     return fetch(path + '?' + p.toString(), { cache: 'no-store', credentials: 'same-origin' }).then(function (r) {
       if (!r.ok) {
-        if (r.status === 401) throw httpErr('登录已失效（可能改过密码或管理员名单）：刷新页面重新登录', 401);
+        if (r.status === 401) {
+          sessionGone();
+          throw httpErr('登录已失效（可能改过密码或管理员名单）：刷新页面重新登录', 401);
+        }
         if (r.status === 400) {
           return r.json().catch(function () { return null; }).then(function (j) {
             throw httpErr((j && j.error) || 'HTTP 400', 400);
@@ -1722,7 +1758,7 @@ details.table-view tr:hover { background: transparent; }
     }
     var lab = n.closest('[aria-label]');
     if (lab && lab.getAttribute('aria-label').indexOf(w.addr) >= 0) {
-      lab.setAttribute('aria-label', lab.getAttribute('aria-label').replace(w.addr, name));
+      lab.setAttribute('aria-label', lab.getAttribute('aria-label').replace(w.addr, function () { return name; }));
     }
   }
   function pollNames() {
@@ -1762,7 +1798,9 @@ details.table-view tr:hover { background: transparent; }
       } else if (++nameWatch.empty >= 3) {
         nameWatch.delay = Math.min(nameWatch.delay * 2, 30000);
       }
-    }).catch(function () {}).then(function () {
+    }).catch(function () {
+      nameWatch.delay = Math.min(nameWatch.delay * 2, 30000);   // 接口出错：2s→4s→…→30s，别一直 2 秒敲一次
+    }).then(function () {
       nameWatch.busy = false;
       if (!nameWatch.timer && Object.keys(nameWatch.map).length && Date.now() < nameWatch.until) {
         nameWatch.timer = setTimeout(pollNames, nameWatch.delay);
@@ -1817,8 +1855,9 @@ details.table-view tr:hover { background: transparent; }
       if ($('m-input')) $('m-input').value = state.mq;
     }
     closePfPop();
+    if (dlg.open) dlg.close();
     state.mprevSnap = null; state.merror = '';
-    state.mpfPending = ''; state.mpfToastOnDone = false;
+    state.mpfPending = ''; state.mpfToastOnDone = false; state.mrefreshWanted = false;
     state.mhistOpen = false; state.mhotOpen = false; state.mmetricOpen = false;
     setView(u.view);
     load();
@@ -2530,9 +2569,10 @@ details.table-view tr:hover { background: transparent; }
     closePfPop();
     var diffEvent = item.q !== state.mq;
     var hasPrev = !!(keepInPlace && state.mdata && state.mdata.state !== 'error');
-    state.mprevSnap = hasPrev
-      ? { mq: state.mq, mmid: state.mmid, mdata: state.mdata, msubKey: state.msubKey, label: item.title || item.q, pushHistory: true }
-      : null;
+    if (!hasPrev) state.mprevSnap = null;
+    else if (!state.mprevSnap) {
+      state.mprevSnap = { mq: state.mq, mmid: state.mmid, mdata: state.mdata, msubKey: state.msubKey, label: item.title || item.q, pushHistory: true };
+    } else state.mprevSnap.label = item.title || item.q;   // 见 selectSubMarket：快照留第一次拍的
     state.mq = item.q;
     state.mmid = item.mid || 0;
     state.mmob = 'all';
@@ -2637,16 +2677,29 @@ details.table-view tr:hover { background: transparent; }
     }
     if ($('m-quick-hot')) $('m-quick-hot').hidden = !(state.mq && state.mhotOpen && list.length);
   }
+  var mhotAt = 0, mhotBusy = false, mhotFails = 0;   // 上次拉到（或失败）的时刻；请求在路上；连着失败了几次
   function loadHotMarkets() {
-    if (state.mhotLoaded) { renderHotMarkets(); return; }
-    state.mhotLoaded = true;
+    renderHotMarkets();
+    // 拉到的 5 分钟内不再拉；失败的 30 秒后才再试。以前整个页面只拉一次，失败了"热门"就再也不出来
+    if (mhotBusy || Date.now() - mhotAt < (state.mhotLoaded ? 300000 : 30000)) return;
+    mhotBusy = true;
+    var ok = false;
     api('/api/hot_markets', { limit: 9 }).then(function (d) {
+      ok = true;
       state.mhot = (d && Array.isArray(d.markets)) ? d.markets : [];
+      state.mhotLoaded = true;
       if (state.view === 'market') {
         renderHotMarkets();
         if (state.mdata) renderHoldersBar(state.mdata);
       }
-    }).catch(function () {});
+    }).catch(function () {}).then(function () {
+      mhotBusy = false; mhotAt = Date.now();
+      // 没拉到：半分钟后自己再试，最多连试 3 次（再不行就等下次页面重画时再试）
+      mhotFails = ok ? 0 : mhotFails + 1;
+      if (!ok && mhotFails <= 3) {
+        setTimeout(function () { if (state.view === 'market' && !document.hidden) loadHotMarkets(); }, 31000);
+      }
+    });
   }
   function positionPfPop() {
     var pop = $('m-pf-mkt-pop');
@@ -2707,6 +2760,10 @@ details.table-view tr:hover { background: transparent; }
     state.merror = '';
     state.mpfPending = 'refresh';
     state.mpfToastOnDone = true;
+    // 这次刷新还没被服务器接下（见 loadMarket）：记下是哪个市场、刷新前的数据是什么时候的
+    state.mrefreshWanted = true;
+    state.mrefreshKey = state.mq + '|' + state.mmid;
+    state.mrefreshBase = (state.mdata && state.mdata.fetched_at) || 0;
     renderHoldersBar(state.mdata);
     loadMarket(true);
   }
@@ -2714,9 +2771,12 @@ details.table-view tr:hover { background: transparent; }
     if (!mid || mid === state.mmid) return;
     closePfPop();
     var hasPrev = !!(state.mdata && state.mdata.state !== 'error');
-    state.mprevSnap = hasPrev
-      ? { mq: state.mq, mmid: state.mmid, mdata: state.mdata, msubKey: state.msubKey, label: '', pushHistory: true }
-      : null;
+    // 上一次切换还没回来又点了一次：这时 mq / mmid 已经是上一次要去的市场，画面还是原来的，
+    // 重拍快照会把两者拼在一起（切换失败时地址栏和画面对不上）。留着第一次拍的
+    if (!hasPrev) state.mprevSnap = null;
+    else if (!state.mprevSnap) {
+      state.mprevSnap = { mq: state.mq, mmid: state.mmid, mdata: state.mdata, msubKey: state.msubKey, label: '', pushHistory: true };
+    } else state.mprevSnap.label = '';
     state.mmid = mid;
     state.mmob = 'all';
     state.msubGrp = '';
@@ -2733,9 +2793,10 @@ details.table-view tr:hover { background: transparent; }
     if (curSlug && slug === curSlug) return;
     closePfPop();
     var hasPrev = !!(state.mdata && state.mdata.state !== 'error');
-    state.mprevSnap = hasPrev
-      ? { mq: state.mq, mmid: state.mmid, mdata: state.mdata, msubKey: state.msubKey, label: label || slug, pushHistory: true }
-      : null;
+    if (!hasPrev) state.mprevSnap = null;
+    else if (!state.mprevSnap) {
+      state.mprevSnap = { mq: state.mq, mmid: state.mmid, mdata: state.mdata, msubKey: state.msubKey, label: label || slug, pushHistory: true };
+    } else state.mprevSnap.label = label || slug;   // 见 selectSubMarket：快照留第一次拍的，提示用这一次的名字
     state.mq = slug;
     state.mmid = 0;
     state.mmob = 'all';
@@ -3028,6 +3089,9 @@ details.table-view tr:hover { background: transparent; }
   }
   function csvCell(v) {
     var s = v == null ? '' : String(v);
+    // 用户名、选项名是别人随便起的：以 = + - @（或制表符 / 回车）开头的，Excel / WPS 打开时会当公式执行，
+    // 前面垫一个单引号让它当普通文字。我们自己算出来的数字（数值类型，或 "-12.34" 这种字符串）不动
+    if (typeof v === 'string' && /^[=+\-@\t\r]/.test(s) && !/^[+-]?\d+(\.\d+)?$/.test(s)) s = "'" + s;
     if (/[",\r\n]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
     return s;
   }
@@ -3095,7 +3159,8 @@ details.table-view tr:hover { background: transparent; }
       else parts.push('正在核对持仓与盈亏 ' + fmtInt.format(pr.enriched || 0) + '/' + fmtInt.format(pr.target || 0) + ' 位…');
       if (pr.rate_limited) parts.push('接口限速暂停等待中');
     } else if (d.state === 'busy') {
-      parts.push('同时分析的市场较多，排队等待中…');
+      // 排队有两种原因（同时分析的市场太多 / 接口额度先让给告警），具体哪种下面的提示里有，这里不写死
+      parts.push('排队中，稍后自动重试…');
     } else if (d.state === 'done') {
       var t = timeFmt(d.tz, { hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(new Date((d.fetched_at || Date.now() / 1000) * 1000));
       parts.push('分析完成，' + t + ' 更新（' + tzLabel(d.tz) + '）');
@@ -3839,7 +3904,9 @@ details.table-view tr:hover { background: transparent; }
     (subs || []).forEach(function (sm) {
       if (!sm || !sm.id) return;
       var cached = state.msubStats[sm.id];
-      if (cached && cached._tried) return;
+      // 查到过数据的不再查。没查到的（上游出错 / 限速时服务器回的是一行空值）一分钟后才再问：
+      // 以前一行空值也记成"查过"，上游恢复以后这些盘口也一直没有数据
+      if (cached && (cached._tried || Date.now() - (cached._emptyAt || 0) < 60000)) return;
       if (msubInflight[sm.id] === tok) return;
       var m = subMetrics(sm);
       if (m.vol == null) missing.push(sm.id);
@@ -3861,16 +3928,24 @@ details.table-view tr:hover { background: transparent; }
       if (tok !== state.msubStatsSeq) return;
       settle();
       var map = (res && res.stats) || {};
+      var anyGot = false;
       batch.forEach(function (id) {
         var cur = state.msubStats[id] || {};
-        cur._tried = true;
         var row = map[String(id)] || {};
+        var got = false;
         ['volume_total', 'volume_24h', 'liquidity', 'shares_total', 'holders_total', 'local_vol'].forEach(function (fk) {
-          if (row[fk] != null) cur[fk] = row[fk];
+          if (row[fk] != null) { cur[fk] = row[fk]; got = true; }
         });
+        cur._tried = got;
+        cur._emptyAt = got ? 0 : Date.now();
+        if (got) anyGot = true;
         state.msubStats[id] = cur;
       });
       notify();
+      // 按成交排序 / 只看有成交：一批最多 50 个，剩下的接着拉。以前拉完头一批就停，
+      // 盘口多的赛事（一两百个）后面的没有数据，被当成"没成交"排到最后或者藏起来。
+      // 这一批一个都没查到（上游在限速）就不接着拉了，免得白打
+      if (anyGot && state.mpfPopOpen && (state.mpfPopSort === 'vol' || state.mpfPopActiveOnly)) ensureSubStats(subs, null, cap);
     }).catch(function () {
       if (tok !== state.msubStatsSeq) return;
       settle();
@@ -4031,7 +4106,8 @@ details.table-view tr:hover { background: transparent; }
           }
           if (activeOnly) {
             var mt = getMt(sm);
-            if (!mt.active && !(state.msubStatsLoading && mt.vol == null)) return false;
+            // 只藏"确定没成交"的；数据还没拉到 / 没拉成的不知道有没有成交，留着
+            if (!mt.active && mt.known) return false;
           }
           return true;
         };
@@ -4076,7 +4152,10 @@ details.table-view tr:hover { background: transparent; }
         } else if (scrollActive && !sortByVol && activeEl) {
           requestAnimationFrame(function () {
             if (!listBox.isConnected || listBox.scrollHeight <= listBox.clientHeight) return;
-            var tgt = activeEl.offsetTop - (listBox.clientHeight - activeEl.offsetHeight) / 2;
+            // 这一帧之前列表可能又重画过（子盘口统计开始拉取时会重画一次），原来那个节点已经不在页面上了
+            var cur = activeEl.isConnected ? activeEl : listBox.querySelector('[aria-selected="true"]');
+            if (!cur) return;
+            var tgt = cur.offsetTop - (listBox.clientHeight - cur.offsetHeight) / 2;
             listBox.scrollTop = Math.max(0, Math.min(listBox.scrollHeight - listBox.clientHeight, tgt));
           });
         } else if (sortByVol) {
@@ -4393,7 +4472,8 @@ details.table-view tr:hover { background: transparent; }
     }
 
     if (!sides.length) {
-      wrap.append(el('p', 'empty', d.state === 'running' ? '正在拉取该市场的成交和持有者…' : '该市场暂时没有持有者数据。'));
+      wrap.append(el('p', 'empty', d.state === 'running' ? '正在拉取该市场的成交和持有者…'
+        : d.state === 'busy' ? '排队中，稍后自动重试…' : '该市场暂时没有持有者数据。'));
       return;
     }
     var mktTitle = (d.market && (d.market.question || d.market.title)) || (d.category && d.category.title) || '';
@@ -4581,6 +4661,16 @@ details.table-view tr:hover { background: transparent; }
       $('m-sub').hidden = true;
       return;
     }
+    if (d.state === 'busy' && !(d.market && d.market.id != null)) {
+      // 排队中、连是哪个市场都还没解析出来：别拿空壳画结果卡（标题会是 #undefined、还写着"没有持有者数据"），
+      // 先放骨架，上面的提示会说在等什么
+      stopSeriesTimer();
+      closePfPop();
+      $('m-skel').hidden = false;
+      $('m-result').hidden = true;
+      $('m-sub').hidden = true;
+      return;
+    }
     $('m-skel').hidden = true;
     $('m-result').hidden = false;
     $('m-tz-name').textContent = tzLabel(d.tz);
@@ -4704,7 +4794,10 @@ details.table-view tr:hover { background: transparent; }
     }
     var query = { q: state.mq, top: state.mtop, metrics: state.mmetrics.join(',') };
     if (state.mmid) query.market_id = state.mmid;
-    if (refresh) query.refresh = '1';
+    // 手动刷新要一直带到服务器真的开始新一轮为止：以前只带一次，那一次要是回了"排队中"或者 503，
+    // 后面的轮询就不带了，拿回来的是旧结果，还提示"已刷新"。换了市场就不再带
+    if (state.mrefreshWanted && state.mrefreshKey !== state.mq + '|' + state.mmid) state.mrefreshWanted = false;
+    if (refresh || state.mrefreshWanted) query.refresh = '1';
     api('/api/market_holders', query).then(function (d) {
       if (seq !== state.mseq || state.view !== 'market') return;
       state.mretry = 0;
@@ -4725,6 +4818,9 @@ details.table-view tr:hover { background: transparent; }
         return;
       }
       if (d.state === 'error') state.mpfToastOnDone = false;
+      // 回了 running：新一轮已经开始，之后不能再带 refresh（带了会把这一轮取消重来）；回 busy 是还没轮到，
+      // 下一次接着带；直接回了结果（done / error）就到此为止
+      if (d.state !== 'busy') state.mrefreshWanted = false;
       var shouldPush = false;
       if (d.state !== 'busy') {
         shouldPush = !!(state.mprevSnap && state.mprevSnap.pushHistory);
@@ -4740,18 +4836,21 @@ details.table-view tr:hover { background: transparent; }
           state.mq = d.market.slug;
           if ($('m-input')) $('m-input').value = d.market.slug;
         }
-        syncUrl(shouldPush);
+        if (!(d.state === 'busy' && state.mprevSnap)) syncUrl(shouldPush);
         if (!sameRunning) saveMarketHist(state.mq, d.market.id, marketHistLabel(d));
       }
       if (!sameRunning) renderMarket(d);
       if (d.state === 'done' && state.mpfToastOnDone) {
         state.mpfToastOnDone = false;
-        toast('持有者数据已刷新');
+        // 数据时间比刷新前新才算刷新了（同时分析的市场太多时，服务器直接把旧结果给回来）
+        toast((d.fetched_at || 0) > (state.mrefreshBase || 0) ? '持有者数据已刷新' : '同时分析的市场太多，这次没刷新，过一会儿再点');
       }
       if (d.state === 'running' || d.state === 'busy') {
         var pr = d.progress || {};
+        // 排队：服务器说了多久以后再来（额度用满时可能几十秒），就按它说的等，最短 2.5 秒、最长 30 秒。
+        // 还带着"手动刷新"的重试最短 5 秒：带刷新时服务器每次都要重新查一遍市场信息，别问太勤
         var delay = d.state === 'busy'
-          ? 2500
+          ? Math.max(state.mrefreshWanted ? 5000 : 2500, Math.min(30000, (Number(d.retry_after) || 0) * 1000))
           : ((d.phase === 'matches' || (pr.enriched || 0) < 6) ? 850 : 1200);
         state.mtimer = setTimeout(function () {
           if (seq === state.mseq && state.view === 'market' && !document.hidden) loadMarket(false);
@@ -4780,6 +4879,7 @@ details.table-view tr:hover { background: transparent; }
       state.mprevSnap = null;
       // 分析还在跑（或刷新请求没送达）时，一次 502 / 网络抖动不能让轮询永久停掉：按 2s→4s→…→30s 退避继续，成功后清零
       var retry = (wasRunning || wasRefresh) && isRetryableMarketError(e);
+      if (!retry) state.mrefreshWanted = false;
       var delay = retry ? marketRetryDelay(state.mretry++) : 0;
       state.merror = e.message + (retry ? '（' + Math.round(delay / 1000) + ' 秒后自动重试）' : '');
       renderMarket(state.mdata);
@@ -5337,7 +5437,14 @@ details.table-view tr:hover { background: transparent; }
       if (r.state === 'running' || r.state === 'busy') {
         if (tries > 60) { setInspectMsg('等太久了，关掉再点一次试试。', 'error'); return; }
         if (r.state === 'busy') setInspectMsg('刚查了很多地址，排队中…', 'muted');
-        state.pollTimer = setTimeout(function () { pollInspect(addr, seq, false, tries + 1); }, 1500);
+        // 页面在后台时放慢到 10 秒问一次（服务器那边照样在查；查完的结果只留 5 分钟，所以不能完全不问），
+        // 回到前台 1.5 秒内接着问
+        var due = Date.now() + 10000;
+        var again = function () {
+          if (document.hidden && Date.now() < due) { state.pollTimer = setTimeout(again, 1500); return; }
+          pollInspect(addr, seq, false, tries + 1);
+        };
+        state.pollTimer = setTimeout(again, 1500);
         return;
       }
       renderInspect(r);

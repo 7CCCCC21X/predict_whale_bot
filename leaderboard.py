@@ -1397,7 +1397,7 @@ class Market:
     __slots__ = (
         "id", "title", "slug", "variant", "series", "created", "group", "sub",
         "need_tags", "window_end", "first_obs", "next_check", "checks",
-        "payouts", "resolved_at", "booked", "wallets", "window_start", "tok0", "live_from",
+        "payouts", "resolved_at", "booked", "wallets", "window_start", "tok0", "live_from", "vol",
     )
 
     def __init__(self, mid: int) -> None:
@@ -1423,6 +1423,9 @@ class Market:
         self.tok0: Optional[str] = None
         # 盘前 → 盘中 / 开赛分界时刻（epoch 秒）；无固定开赛/开盘时间的市场为 None
         self.live_from: Optional[float] = None
+        # 还挂着账的各钱包在这个市场的成交额合计（= 这些持仓的 vol 之和）。入账时顺手累加，
+        # "热门市场"直接读它；不存盘，读状态文件时从持仓重算（见 _load_state）
+        self.vol = 0.0
 
     def dump(self) -> List[Any]:
         return [
@@ -1832,9 +1835,14 @@ MARKET_ABANDON_SEC = 20.0     # 超过 20 秒没人轮询：分析任务不再�
 MARKET_RESOLVE_TIMEOUT_SEC = 12.0  # 解析市场链接（分类 + 市场详情）最多等 12 秒，免得被网页 20 秒连接超时直接掐断
 MARKET_RESOLVE_PAUSED_SEC = 1.0    # 限速桶暂停时只给缓存命中留 1 秒，要真发请求就直接回 busy
 MARKET_DETAIL_404_TTL_SEC = 60.0   # 市场详情 404 的负缓存
-LOCAL_METRICS_TTL_SEC = 30.0  # 热门市场 / 子盘口本地账本汇总缓存 30 秒（每次全扫持仓要几十到上百毫秒）
+LOCAL_METRICS_TTL_SEC = 30.0  # 热门市场 / 子盘口本地账本汇总缓存 30 秒（子盘口要把那个市场的持仓扫一遍）
 MARKET_RESP_TTL_SEC = 10.0      # 市场分析应答缓存最长复用秒数（版本号没变时；状态栏等字段最多滞后这么久）
 SNAPSHOT_CACHE_DAYS = 7       # 旧快照缓存几天（近 7 天的异常 / 对倒视图要 5 天快照）
+SNAPSHOT_IDLE_SEC = 600.0     # 旧快照 10 分钟没人看就从内存放掉：一天 20~30MB，7 天一直留着要一两百 MB
+# 市场分析的盈亏曲线 / 持仓缓存留多久。缓存本身 5 分钟就算过期，但正在展示的分析结果（最多再活 5 分钟）
+# 还会读它们，所以多留一轮；再久就没有谁会用到了。没人轮询的分析状态也按这个时间放掉
+MARKET_CACHE_KEEP_SEC = MARKET_PNL_TTL_SEC + MARKET_TTL_SEC + 60.0
+TRIM_WALLETS_PER_TICK = 200   # 清缓存每轮（30 秒）每个缓存最多放这么多个钱包：释放要占事件循环，分摊开
 TITLES_KEEP = 30000           # 已结算市场标题：内存和存盘保留同样多，重启后不会变回 #mid
 
 
@@ -1929,6 +1937,7 @@ class Board:
         self.started_at = time.time()
         self._board_cache: Dict[Tuple[Any, ...], Tuple[float, Dict[str, Any]]] = {}
         self._snapshot_cache: "OrderedDict[str, DayData]" = OrderedDict()
+        self._snapshot_used: Dict[str, float] = {}    # 那天的快照最后一次被读是什么时候（单调钟），见 _trim_caches
         self._warned: Dict[str, float] = {}
         self._dirty = False
         self._pruned_at = 0.0
@@ -2155,6 +2164,7 @@ class Board:
             pos.cash += d_cash
             pos.shares[token] = pos.shares.get(token, 0.0) + d_shares
             pos.vol += vol
+            m.vol += vol
             pos.n += 1
             if ts < pos.first:
                 pos.first = ts
@@ -2399,6 +2409,7 @@ class Board:
                 results.sort(key=lambda x: -abs(x[2]))
                 del results[RESULTS_KEEP:]
         m.wallets.clear()
+        m.vol = 0.0
         m.booked = True
         m.payouts = payouts
         m.resolved_at = resolved_at
@@ -2486,6 +2497,7 @@ class Board:
             for wallet in list(m.wallets):
                 self.pos.pop((wallet, m.id), None)
             m.wallets.clear()
+            m.vol = 0.0
             m.booked = True
             return
         m.checks += 1
@@ -2611,6 +2623,7 @@ class Board:
             self.pos.clear()
             for m in self.markets.values():
                 m.wallets.clear()
+                m.vol = 0.0      # 持仓清空了，市场成交额也从头记（这些市场没结账，重新补的成交还会进来）
             pending = []
             start = max(limit_from, self.clock.midnight(self.clock.day(now)) - 2 * 3600)
             self.coverage_from = start
@@ -3015,6 +3028,7 @@ class Board:
             now = time.time()
             if not self._frozen:
                 self._sweep_pairs(now)
+            self._trim_caches(now)
             today = self.clock.day(now)
             yday = DayClock.shift(today, -1)
             if (self.persist_ok and self.clock.local(now).hour >= SNAPSHOT_HOUR and yday in self.days
@@ -3037,6 +3051,54 @@ class Board:
                 await self.save()
                 await asyncio.to_thread(self._prune_files, today)
                 settle_gc()
+
+    def _trim_caches(self, now: float) -> None:
+        """半分钟一次：把不会再用到的缓存放掉。这些缓存都有条数上限，但只按"最久没用"淘汰，
+        用过一次的功能会一直占着内存（7 天的旧快照一百多 MB，几千个钱包的全历史盈亏曲线也是上百 MB）。
+
+        释放本身也要时间（一天的快照几十万个小对象，一次放 7 天实测卡事件循环 40 毫秒），所以每轮只放
+        一小批：一天快照、一份分析状态、每个缓存最多 TRIM_WALLETS_PER_TICK 个钱包，剩下的留到下一轮。"""
+        mono = time.monotonic()
+        for day in list(self._snapshot_cache):
+            if mono - self._snapshot_used.get(day, 0.0) > SNAPSHOT_IDLE_SEC:
+                del self._snapshot_cache[day]
+                break
+        for day in [d for d in self._snapshot_used if d not in self._snapshot_cache]:
+            del self._snapshot_used[day]
+        cutoff = now - MARKET_CACHE_KEEP_SEC
+        # 分析状态：没在跑、也很久没人轮询了（早过了能复用的时间）。大市场一份有上万个钱包的明细
+        for mid, st in list(self._market_states.items()):
+            if float(st.get("last_polled_at") or st.get("created_at") or 0.0) >= cutoff:
+                continue
+            job = self._market_jobs.get(mid)
+            if job is not None and not job.done():
+                continue
+            del self._market_states[mid]
+            cached = st.get("_resp_cache")
+            if isinstance(cached, dict):
+                self._resp_enc.pop(id(cached.get("resp")), None)
+            break
+        # 盈亏曲线 / 持仓：过了保留时间、而且没有哪份还留着的分析用到它。还在展示的分析每次轮询都从这些
+        # 缓存现算各周期盈亏（不看新旧），查得久的分析（几百个钱包、又赶上限速）最早那批会超过保留时间，
+        # 这时候删掉页面上的数字就没了，所以用到的一律不动
+        in_use: "set[str]" = set()
+        for st in self._market_states.values():
+            for done in st["enriched_tiers"].values():
+                in_use.update(done)
+        cap = TRIM_WALLETS_PER_TICK
+        for cache in (self._pnl1_cache, self._pnl30_cache, self._pnl_all_cache):
+            for wallet in [w for w, v in cache.items() if v[0] < cutoff and w not in in_use][:cap]:
+                del cache[wallet]
+        for key in [k for k, v in self._pos_cache.items()
+                    if v[0] < cutoff and k[0] not in self._market_states][:cap]:
+            del self._pos_cache[key]
+        for wallet in [w for w, at in self._pnl_404_cache.items() if at < cutoff][:cap]:
+            del self._pnl_404_cache[wallet]     # 这个只在 MARKET_PNL_TTL_SEC 内作数，过期的留着没用
+        # 算好的各周期盈亏里拿着曲线对象本身：曲线缓存都没有这个钱包了，这份也放掉，曲线才真的释放
+        for wallet in [w for w in self._pnl_vals_memo
+                       if w not in in_use and w not in self._pnl1_cache
+                       and w not in self._pnl30_cache and w not in self._pnl_all_cache][:cap]:
+            del self._pnl_vals_memo[wallet]
 
     def _prune_wallet_maps(self) -> None:
         """一天一次：名字和官方盈亏的缓存只留今天、昨天有成交和还有没结的账的钱包。"""
@@ -3223,6 +3285,7 @@ class Board:
                 del pos[key]
             else:
                 m.wallets.add(key[0])
+                m.vol += pos[key].vol
         self.sub_keys = [str(k) for k in meta.get("subs") or []]
         self.sub_index = {k: i for i, k in enumerate(self.sub_keys)}
         self.markets, self.pos, self.days = markets, pos, loaded["days"]
@@ -3329,6 +3392,7 @@ class Board:
         hit = self._snapshot_cache.get(day)
         if hit is not None:
             self._snapshot_cache.move_to_end(day)
+            self._snapshot_used[day] = time.monotonic()
             return hit
         path = self._day_path(day)
         if not (self.persist_ok and os.path.exists(path)):
@@ -3351,6 +3415,7 @@ class Board:
             if self._snapshot_loading.get(day) is me:
                 self._snapshot_cache[day] = data
                 self._snapshot_cache.move_to_end(day)
+                self._snapshot_used[day] = time.monotonic()
                 while len(self._snapshot_cache) > SNAPSHOT_CACHE_DAYS:
                     self._snapshot_cache.popitem(last=False)
             # 并发读好几天时只让最后读完的那个做一次 gc，不要每天各卡一次
@@ -4713,6 +4778,20 @@ class Board:
         }
         return True
 
+    def _market_state_fresh(self, mid: int, st: Dict[str, Any], now: float) -> bool:
+        """这份分析状态还能不能接着用（不能就整份重新分析）。
+
+        以前只看"开始分析到现在不到 MARKET_TTL_SEC 秒"。查得久的分析（每边 200 个钱包、又赶上限速，
+        要 5 分钟以上）到点还没做完，下一次轮询就把它取消、连成交一起从头重拉，页面永远等不到结果；
+        做了 4 分半的，结果只能看半分钟。现在：还在跑的一直算数；做完的从第一次做完那一刻起算
+        （ready_at；之后调大 top / 加周期的补查不往后延，成交明细的新旧还是有上限）。"""
+        if st.get("state") == "error":
+            return False
+        job = self._market_jobs.get(mid)
+        if job is not None and not job.done():
+            return True
+        return now - float(st.get("ready_at") or st.get("created_at") or 0.0) < MARKET_TTL_SEC
+
     def _market_job_watched(self, now: float) -> bool:
         """有没有仍在跑、而且最近 MARKET_ABANDON_SEC 秒内还有人轮询的市场分析任务。"""
         for k, job in self._market_jobs.items():
@@ -4796,7 +4875,7 @@ class Board:
         # 轮询时前端带上已解析好的 market_id：直接走内存快照，不重查分类/市场详情
         if not refresh and market_id is not None and market_id > 0:
             st0 = self._market_states.get(int(market_id))
-            if st0 is not None and now - st0["created_at"] < MARKET_TTL_SEC and st0["state"] != "error":
+            if st0 is not None and self._market_state_fresh(int(market_id), st0, now):
                 reused = self._poll_market_state(int(market_id), st0, q, top, m_list, now)
                 if reused is not None:
                     return reused
@@ -4829,7 +4908,7 @@ class Board:
         job = self._market_jobs.get(mid)
         running = job is not None and not job.done()
 
-        if st is not None and not refresh and now - st["created_at"] < MARKET_TTL_SEC and st["state"] != "error":
+        if st is not None and not refresh and self._market_state_fresh(mid, st, now):
             reused = self._poll_market_state(mid, st, q, top, m_list, now, cat_info=cat_info)
             if reused is not None:
                 return reused
@@ -4903,6 +4982,7 @@ class Board:
             st["phase"] = "done"
             st["fetched_at"] = time.time()
             st["updated_at"] = st["fetched_at"]
+            st.setdefault("ready_at", st["fetched_at"])     # 第一次做完的时刻，见 _market_state_fresh
             st["rate_limited"] = False
             if complete is False:
                 # 没人轮询了，中途停下：标成 incomplete，下次有人轮询就续跑补查（refresh 标记留着，
@@ -4916,7 +4996,8 @@ class Board:
         except asyncio.CancelledError:
             raise
         except Exception:
-            LOG.debug("[board] 市场分析出错 (market=%s)", mid, exc_info=True)
+            # 以前是 DEBUG：线上日志里什么都看不到，网页只有一句"内部错误"，没法查
+            LOG.warning("[board] 市场分析出错 (market=%s)", mid, exc_info=True)
             st["state"] = "error"
             st["phase"] = "error"
             st["error"] = "分析过程发生内部错误"
@@ -5718,7 +5799,7 @@ class Board:
 
     def hot_markets(self, limit: int = 10) -> Dict[str, Any]:
         """从内存账本挑出成交最活跃的未结算市场，供「市场分析」快捷一键点开（零额外 API 请求）。
-        按最大条数（20）缓存 LOCAL_METRICS_TTL_SEC 秒，避免每次打开页面都全扫内存持仓。"""
+        只过一遍市场表（成交额读 Market.vol），再按最大条数（20）缓存 LOCAL_METRICS_TTL_SEC 秒。"""
         limit = max(1, min(20, int(limit)))
         now = time.time()
         hit = self._hot_cache.get(0)
@@ -5732,7 +5813,7 @@ class Board:
                 continue
             if not (m.title or m.slug):
                 continue
-            vol, _ = self._local_market_totals(m.id, now)
+            vol = m.vol      # 入账时增量记的；以前这里每个市场都把持仓扫一遍，全表几十万条要卡事件循环上百毫秒
             if vol <= 0.0:
                 continue
             key = m.slug or f"#{m.id}"

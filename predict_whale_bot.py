@@ -5697,6 +5697,44 @@ class TelegramBot:
 _notional_fallback_logged = False  # event_value_usdt 的兜底路径只在第一次打 INFO
 
 
+def _wei_int(value: Any) -> int:
+    text = str(value)
+    if not text.isdecimal():
+        raise ValueError(text)
+    return int(text)
+
+
+def _value_from_makers(event: Dict[str, Any], taker: Dict[str, Any], cfg: Config) -> Optional[Decimal]:
+    """吃单方实际付出 / 收到的 USDT：按每个挂单自己的份额和价格逐条加总，全程整数。
+
+    挂单方做的是同一个选项，就按它的挂单价；做的是另一个选项（两边都买 = 一起铸造一对份额，两边都卖 =
+    一起合并换回 USDT），吃单方那一侧是 1 − 挂单价。这和链上合约的结算一致。
+    缺字段、数字不是整数 wei、或者挂单份额之和对不上成交份额，就返回 None，由调用方另想办法。
+    """
+    makers = event.get("makers")
+    if not isinstance(makers, list) or not makers:
+        return None
+    one = 10 ** cfg.usdt_wei_decimals
+    shares = total = 0
+    try:
+        token = taker["outcome"]["onChainId"]
+        filled = _wei_int(event.get("amountFilled") or taker.get("amount"))
+        if not token or filled < SHARES_WEI_FLOOR:
+            return None
+        for maker in makers:
+            amount, price = _wei_int(maker["amount"]), _wei_int(maker["price"])
+            maker_token = maker["outcome"]["onChainId"]
+            if not maker_token or not PRICE_WEI_FLOOR <= price <= one:
+                return None
+            shares += amount
+            total += amount * (price if maker_token == token else one - price)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if shares != filled:
+        return None
+    return (Decimal(total) / 10 ** (cfg.usdt_wei_decimals + cfg.shares_wei_decimals)).quantize(USDT_DUST)
+
+
 def event_value_usdt(event: Dict[str, Any], cfg: Config) -> Decimal:
     """
     解出本笔成交的 USDT 总额。优先级：
@@ -5705,9 +5743,11 @@ def event_value_usdt(event: Dict[str, Any], cfg: Config) -> Decimal:
         或 makerAmountFilled（当 makerAssetId=0）— 0 在 Predict 的 ConditionalTokens
         语义里是 collateral（USDT）
     (3) 其它直接的 USDT 金额字段：collateralAmount / usdtAmount / usdAmount
-    (4) 都没有 → 返回 0 + 写 warning，让 alert 显示 "-"，**禁止再用
-        amountFilled × priceExecuted 兜底**：实测 priceExecuted 不是 per-share
-        价格，会算出离谱的天文数字。
+    (4) 按挂单逐条加总（_value_from_makers）。现在接口给的成交都走这一条
+    (5) 挂单数据不全才用 amountFilled × priceExecuted，带合理范围护栏；再不行返回 0 + 写 warning。
+        接口的 priceExecuted 是把各挂单的价格不分选项直接平均出来的：一笔买单同时吃到同选项的卖单
+        和另一选项的买单时，它乘份额就不是实付。24 小时 106 万笔里有 3350 笔差超过 1 美分、最多差
+        $10，正好 $1,000 的单会算成 $999.9x 而漏报。
     """
 
     # (1) 顶层显式 USDT 字段
@@ -5749,7 +5789,12 @@ def event_value_usdt(event: Dict[str, Any], cfg: Config) -> Decimal:
         if event.get(key) is not None:
             return to_decimal(event.get(key), cfg.usdt_wei_decimals)
 
-    # (4) 兜底：amount × priceExecuted。曾经因为某些市场算出 6.88e16 的天文数字
+    # (4) 按挂单逐条加总
+    exact = _value_from_makers(event, taker, cfg)
+    if exact is not None:
+        return exact
+
+    # (5) 兜底：amount × priceExecuted。曾经因为某些市场算出 6.88e16 的天文数字
     # 被禁用，但禁用后没有 valueUsdt / takerAmountFilled 的事件会被静默过滤掉，
     # 整个 bot 沉默。这里加一道"合理范围"护栏：
     #  - 单笔 < 1B USDT 才用兜底（trump-china 那种 6.88e16 会被拦下）

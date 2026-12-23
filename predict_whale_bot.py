@@ -53,6 +53,15 @@ LOG = logging.getLogger("predict_whale_bot")
 
 # /v1/orders/matches 的 first 参数上限（接口文档：1–150）。翻页补单时一页就拉这么多。
 MATCHES_PAGE_MAX = 150
+# 停机 / 断流之后往回补单，最多翻多少页。MATCHES_MAX_PAGES 页以内照旧一直翻到见过的成交为止；再往后，
+# 只有手里最旧的一笔还在告警时效（MAX_ALERT_AGE_SEC）以内才接着翻，最多到这里。以前翻满 5 页（630 条）
+# 就停，而实测平均每秒 12 笔成交：停机超过 50 秒左右，中间的大单就再也没人看了。
+# 40 页约 5900 条：24 小时真实成交里最忙的一分钟是 3043 笔，够补满两分钟。
+CATCH_UP_MAX_PAGES = 40
+# 补单翻到一半，某一页失败时原地再试几次（第一页不重试：下一拍的轮询就是重试）。
+CATCH_UP_PAGE_RETRIES = 2
+# 同时只让一轮往回翻：别的轮次最多等它这么久（秒，翻满 40 页约 8 秒），等不到就自己翻。
+CATCH_UP_WAIT_SEC = 10.0
 
 
 def env_bool(name: str, default: bool = False) -> bool:
@@ -301,10 +310,10 @@ class Config:
             # 会等，同一批里名字已在缓存的照常立刻发。0 = 完全不等。
             username_wait_sec=max(0.0, env_float("USERNAME_WAIT_SEC", 0.5)),
             # 每轮先拉 30 条：正常一轮只有个位数新成交（实测单轮最多二十几条），再大
-            # 就是在重复传已 seen 的旧数据。这一页全是新成交（突发）时才往后翻，
-            # 翻页直接用接口上限 150 条一页：30 + 4 × 150 = 630 条/轮；
-            # 真追不上时 hit_max 会有 warning。入库晚、排到第一页后面的成交由每秒一次的
-            # 深拉补（见 REST_SWEEP_EVERY_SEC），不用为它把每一拍都拉大。
+            # 就是在重复传已 seen 的旧数据。这一页全是新成交（突发 / 刚停过机）时才往后翻，
+            # 翻页直接用接口上限 150 条一页。matches_max_pages 页以内一直翻到见过的成交为止；
+            # 再往后只补还在告警时效以内的，最多 CATCH_UP_MAX_PAGES 页。入库晚、排到第一页后面的
+            # 成交由每秒一次的深拉补（见 REST_SWEEP_EVERY_SEC），不用为它把每一拍都拉大。
             matches_page_size=min(MATCHES_PAGE_MAX, max(1, env_int("MATCHES_PAGE_SIZE", 30))),
             matches_max_pages=max(1, env_int("MATCHES_MAX_PAGES", 5)),
             # 只影响"首次部署 / seen 文件丢失"这一种启动：默认 false = 只 seed 不补推
@@ -2462,6 +2471,8 @@ class Predict:
         # 成交接口最近一次应答里的限速头：(每分钟上限, 这个窗口还剩几次, 窗口重置的时刻)。
         # 还没收到过应答时是 None。
         self._matches_quota: Optional[Tuple[int, int, float]] = None
+        # 往回翻页补单的锁：恢复的那一刻常有好几个轮询在途，各翻各的会把同一段拉上好几遍
+        self._catch_up_lock = asyncio.Lock()
         # 单个轮询请求的总时限，和"连接多久没动静算断了"（后者必须明显小于前者，见 get）
         self.poll_deadline_sec = max(2.0, cfg.request_timeout_sec)
         self.poll_silence_sec = min(self._POLL_SILENCE_SEC, self.poll_deadline_sec - 1.0)
@@ -2845,6 +2856,19 @@ class Predict:
             self.perf.cf_colo = ray.rsplit("-", 1)[1][:8]
         return data
 
+    async def _older_matches_page(self, params: Dict[str, Any], patient: bool) -> Dict[str, Any]:
+        """补单时往回翻的一页。失败了原地再试两次：前面已经翻过的那些页不用跟着作废、从头再来。
+        429 不重试，照常抛给监控去暂停。"""
+        for attempt in range(1, CATCH_UP_PAGE_RETRIES + 1):
+            try:
+                return await self.get("/v1/orders/matches", params=params, patient=patient)
+            except PredictRateLimited:
+                raise
+            except Exception as exc:
+                LOG.info("[matches] 往回翻页失败（第 %d 次），再试一次: %r", attempt, exc)
+                await asyncio.sleep(0.2 * attempt)
+        return await self.get("/v1/orders/matches", params=params, patient=patient)
+
     async def fetch_new_matches(
         self,
         seen_ids: "OrderedDict[str, None]",
@@ -2854,6 +2878,7 @@ class Predict:
         scan_back_sec: float = 0.0,
         catch_up: bool = True,
         late_ids: "Optional[set[str]]" = None,
+        catch_up_sec: float = 0.0,
     ) -> Tuple[List[Tuple[str, Dict[str, Any]]], bool]:
         """
         从最新往旧翻页拉取成交，遇到已 seen 的事件即停止。
@@ -2868,9 +2893,14 @@ class Predict:
         写库、executedAt 并列时排序不稳定等）。整页反正已经拉回来了，全部过一遍
         不花任何额外请求，却能避免这类成交被永久漏掉。
 
-        第一页全是新成交（突发，或者刚重启要补停机期间的单）才往后翻；后面的页直接按
+        第一页全是新成交（突发，或者刚重启 / 刚断过要补单）才往后翻；后面的页直接按
         接口上限 MATCHES_PAGE_MAX 条拉，尽量一个来回就补齐。catch_up=False 时不为这个往后翻
         （首次部署 seed：seen 是空的，没有"追上"可言）。
+
+        catch_up_sec > 0：翻满 max_pages 还没追上时，只要手里最旧的一笔离最新一笔不到这么多秒，
+        就接着翻（最多 CATCH_UP_MAX_PAGES 页）。监控传的是告警时效加一点余量：时效以内的一笔都
+        不能漏，更早的反正不推，不值得再翻。同时只让一轮往回翻（_catch_up_lock），别的轮次等它翻完，
+        自己那一页就能接上了。
 
         scan_back_sec > 0 是"深拉"（见 REST_SWEEP_EVERY_SEC）：每页都按接口上限拉，并且一直翻到
         覆盖了"这次拉到的最新一笔往前 scan_back_sec 秒"为止 —— 晚入库、排到第一页后面去的成交
@@ -2879,66 +2909,94 @@ class Predict:
 
         seen_ids 直接以只读方式做成员判断（O(1)），不复制。多个轮询可以重叠着跑：
         这里只读 seen，各自拉到的结果由调用方在标记 seen 时再去一次重。
-        任何一页失败都直接抛异常、什么也不返回：这一轮就当没发生过，下一轮从头再拉，
+        任何一页（重试过还是）失败都直接抛异常、什么也不返回：这一轮就当没发生过，下一轮从头再拉，
         不会出现"前半截处理了、后半截永远没人管"。
-        返回 (接口原始顺序即时间倒序的 (event_id, event) 列表, 是否翻满 max_pages 仍未追上)。
+        返回 (接口原始顺序即时间倒序的 (event_id, event) 列表, 是否翻到头仍未追上)。
         event_id 在这里算好一次，调用方直接复用，避免重复 sha256。
         """
         out: List[Tuple[str, Dict[str, Any]]] = []
         after: Optional[str] = None
         horizon: Optional[float] = None  # 深拉要一直看到的成交时间（epoch 秒）
+        due_from: Optional[float] = None  # 补单要一直补到的成交时间（epoch 秒），见 catch_up_sec
         top_seen = False                 # 前 page_size 条里有没有处理过的（有 = 普通轮询到此为止）
         position = 0                     # 跨页累计，这一行排第几
         caught_up = False
+        page = 0
+        locked = False                   # 这一轮拿着 _catch_up_lock
 
-        for _ in range(max(1, max_pages)):
-            deep = scan_back_sec > 0 or after is not None
-            size = max(page_size, MATCHES_PAGE_MAX) if deep else page_size
-            params: Dict[str, Any] = {"first": size}
-            if after:
-                params["after"] = after
+        try:
+            while True:
+                page += 1
+                deep = scan_back_sec > 0 or after is not None
+                size = max(page_size, MATCHES_PAGE_MAX) if deep else page_size
+                params: Dict[str, Any] = {"first": size}
+                if after:
+                    params["after"] = after
+                    data = await self._older_matches_page(params, patient)
+                else:
+                    data = await self.get("/v1/orders/matches", params=params, patient=patient)
+                rows = data.get("data") or data.get("matches") or []
+                if not rows:
+                    return out, False
 
-            data = await self.get("/v1/orders/matches", params=params, patient=patient)
-            rows = data.get("data") or data.get("matches") or []
-            if not rows:
-                return out, False
+                caught_up = False
+                for ev in rows:
+                    position += 1
+                    if not isinstance(ev, dict):
+                        continue  # 防御：一条畸形记录不该让整轮轮询抛异常、之后每轮都卡在它上面
+                    eid = stable_event_id(ev)
+                    if eid in seen_ids:
+                        caught_up = True
+                        if position <= page_size:
+                            top_seen = True
+                        continue
+                    out.append((eid, ev))
+                    if late_ids is not None and top_seen and position > page_size:
+                        late_ids.add(eid)
 
-            caught_up = False
-            for ev in rows:
-                position += 1
-                if not isinstance(ev, dict):
-                    continue  # 防御：一条畸形记录不该让整轮轮询抛异常、之后每轮都卡在它上面
-                eid = stable_event_id(ev)
-                if eid in seen_ids:
-                    caught_up = True
-                    if position <= page_size:
-                        top_seen = True
-                    continue
-                out.append((eid, ev))
-                if late_ids is not None and top_seen and position > page_size:
-                    late_ids.add(eid)
+                if len(rows) < size:
+                    return out, False  # 到尽头了
+                need_more = False
+                if scan_back_sec > 0:
+                    stamps = [t for t in map(_executed_epoch, rows) if t is not None]
+                    if stamps:
+                        if horizon is None:
+                            horizon = max(stamps) - scan_back_sec
+                        need_more = min(stamps) > horizon
+                # 这一页里已经出现处理过的成交、深拉要看的那段也看全了 → 不用再往后翻
+                if not need_more and (caught_up or not catch_up):
+                    return out, False
 
-            if len(rows) < size:
-                return out, False  # 到尽头了
-            need_more = False
-            if scan_back_sec > 0:
-                stamps = [t for t in map(_executed_epoch, rows) if t is not None]
-                if stamps:
-                    if horizon is None:
-                        horizon = max(stamps) - scan_back_sec
-                    need_more = min(stamps) > horizon
-            # 这一页里已经出现处理过的成交、深拉要看的那段也看全了 → 不用再往后翻
-            if not need_more and (caught_up or not catch_up):
-                return out, False
+                # 还要往后翻。页数用完了的话，只有补单、而且还没补到时效以外，才接着翻
+                due = False
+                if catch_up and not caught_up and catch_up_sec > 0:
+                    stamps = [t for t in map(_executed_epoch, rows) if t is not None]
+                    if stamps:
+                        if due_from is None:
+                            due_from = min(max(stamps), time.time()) - catch_up_sec
+                        due = min(stamps) > due_from
+                if page >= max_pages and not (due and page < CATCH_UP_MAX_PAGES):
+                    break
 
-            page_info = data.get("pageInfo") or {}
-            after = (
-                data.get("cursor")
-                or data.get("nextCursor")
-                or page_info.get("endCursor")
-            )
-            if not after:
-                return out, False
+                page_info = data.get("pageInfo") or {}
+                after = (
+                    data.get("cursor")
+                    or data.get("nextCursor")
+                    or page_info.get("endCursor")
+                )
+                if not after:
+                    return out, False
+
+                if page == 1 and catch_up and not caught_up:
+                    waited = self._catch_up_lock.locked()
+                    locked = await _acquire_within(self._catch_up_lock, CATCH_UP_WAIT_SEC)
+                    # 等的这会儿，前面那一轮多半已经翻完、处理完了（它从这里返回到标记 seen 之间不让出
+                    # 事件循环，所以轮到我们时 seen 一定是新的）：我这一页里只要有它处理过的，就接上了
+                    if waited and any(eid in seen_ids for eid, _ in out):
+                        return [(eid, ev) for eid, ev in out if eid not in seen_ids], False
+        finally:
+            if locked:
+                self._catch_up_lock.release()
 
         return out, catch_up and not caught_up
 
@@ -6075,11 +6133,11 @@ class _MatchMonitor:
         # 接口轮询最近一次成功的时刻，以及"从什么时候起一直是通的"（中间断过就重新算）
         self.rest_ok_at = time.monotonic()
         self.rest_ok_since = self.rest_ok_at
-        # seen 至少要装得下"一轮最多能拉回来的条数"的两倍：每轮都会把拉回来的整页过一遍，
-        # 页里的旧成交必须还在 seen 里，否则会被当成新成交反复推送。深拉每页都按接口上限拉。
-        # 默认的 10000 远大于这个下限，这里只是防 MAX_SEEN_IDS 被配得太小。
-        rows_per_round = MATCHES_PAGE_MAX * cfg.matches_max_pages
-        self.seen_cap = max(cfg.max_seen_ids, 2 * rows_per_round)
+        # seen 至少要装得下"一轮最多能拉回来的条数"的一倍半：每轮都会把拉回来的整页过一遍，
+        # 页里的旧成交必须还在 seen 里，否则会被当成新成交反复推送。补单一轮最多 CATCH_UP_MAX_PAGES 页。
+        # 默认的 10000 够用，这里只是防 MAX_SEEN_IDS 被配得太小。
+        rows_per_round = MATCHES_PAGE_MAX * max(CATCH_UP_MAX_PAGES, cfg.matches_max_pages)
+        self.seen_cap = max(cfg.max_seen_ids, rows_per_round * 3 // 2)
         self.seen: "OrderedDict[str, None]" = load_seen(cfg.seen_state_path, self.seen_cap)
         # 从磁盘加载到了 seen，说明这是重启续跑（不是空白首次部署）。续跑场景下
         # 历史事件已经在 seen 里了，"新事件"自然就是上次保存之后才发生的，可以直接告警。
@@ -6232,6 +6290,11 @@ class _MatchMonitor:
                 scan_back_sec=REST_SWEEP_WINDOW_SEC if sweep or seeding else 0.0,
                 catch_up=not seeding,
                 late_ids=late,
+                # 告警时效以内的都要补到，多留一点余量给翻页本身花的时间；时效关了（0）就补到见过的为止
+                catch_up_sec=(
+                    self.cfg.max_alert_age_sec + REST_SWEEP_WINDOW_SEC
+                    if self.cfg.max_alert_age_sec > 0 else float("inf")
+                ),
             )
             finished = time.monotonic()
             took = finished - started
@@ -6348,11 +6411,7 @@ class _MatchMonitor:
 
         # seed 那一轮本来就不追"已知"成交，不算追不上
         if hit_max and not seeding:
-            LOG.warning(
-                "fetch_new_matches 翻满 %d 页仍未追上 seen — "
-                "成交速率高于轮询能力，考虑减小 POLL_INTERVAL_SEC 或增大 MATCHES_MAX_PAGES",
-                cfg.matches_max_pages,
-            )
+            self._log_unfilled_gap(fetched, received_wall)
 
         # 每次会话第一笔成交，把完整 JSON 写到日志（截断 4000 字符）。
         # 这样金额编码、tx 哈希字段、用户名字段任何位置改了，都能从日志一眼看出。
@@ -6512,6 +6571,26 @@ class _MatchMonitor:
         if received_mono - self.heartbeat_since >= MONITOR_HEARTBEAT_SEC:
             self._log_heartbeat(received_mono)
         return filtered_n
+
+    def _log_unfilled_gap(self, fetched: List[Tuple[str, Dict[str, Any]]], now_wall: float) -> None:
+        """补单翻到头，还是没接上以前处理过的成交：说清楚从哪一刻往前没补、影不影响告警。"""
+        stamps = [t for t in (_executed_epoch(ev) for _eid, ev in fetched[-MATCHES_PAGE_MAX:]) if t is not None]
+        limit = self.cfg.max_alert_age_sec
+        since = "?"
+        if stamps:
+            tz, _label = get_display_tz(self.cfg.display_tz)
+            since = datetime.fromtimestamp(min(stamps), tz).strftime("%m-%d %H:%M:%S")
+        if stamps and 0 < limit <= now_wall - min(stamps):
+            LOG.warning(
+                "[matches] 停机或断流太久，补回了 %d 条，%s 之前的没有补（已经超过 %d 秒的告警时效，不会推送）",
+                len(fetched), since, limit,
+            )
+        else:
+            LOG.warning(
+                "[matches] 往回翻了 %d 条仍未追上处理过的成交，%s 之前的可能有大单漏报"
+                "（成交太密，可以调大 MATCHES_MAX_PAGES）",
+                len(fetched), since,
+            )
 
     def _feed_board(self, events: List[Dict[str, Any]]) -> None:
         """把新成交交给看板记账（旧 → 新）。看板自己兜住所有异常，这里不会抛。"""

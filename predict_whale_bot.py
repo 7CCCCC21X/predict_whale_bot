@@ -486,7 +486,7 @@ class RuntimeState:
         slug = market_slug or ""
         mid = market_id or ""
         entry = {
-            "title": market_title or "?",
+            "title": sys.intern(market_title or "?"),   # 同一个盘口一天能出现几百次，名字共用一份
             "slug": slug,
             "mid": mid,
             "value": value,
@@ -558,10 +558,11 @@ class RuntimeState:
         total_value = sum((m["value"] for m in within), Decimal("0"))
         max_match = max(within, key=lambda m: m["value"])
 
-        # 按市场聚合
+        # 按盘口聚合。slug 是整场比赛的（胜负、让分、大小球共用），不能当盘口的身份：
+        # 以前这么合并，再配上第一笔的名字，会把全场的成交额写到某一个盘口头上
         bucket: Dict[str, Dict[str, Any]] = {}
         for m in within:
-            key = m["slug"] or m["mid"] or m["title"]
+            key = m["mid"] or m["slug"] or m["title"]
             if key not in bucket:
                 bucket[key] = {
                     "title": m["title"],
@@ -597,11 +598,11 @@ class RuntimeState:
     def recent_values_for(
         self, signer: str, slug: str = "", market_id: str = "", hours: int = 1,
     ) -> Tuple[List[Decimal], List[Decimal]]:
-        """扫一遍滚动窗口，返回近 N 小时内 (同一 signer 的成交额, 同一市场的成交额)，升序。
+        """扫一遍滚动窗口，返回近 N 小时内 (同一 signer 的成交额, 同一盘口的成交额)，升序。
 
         卡片上的"近 1H 次数"要按每个接收方自己的门槛数。这里不直接给次数，而是给
         排好序的金额列表：每个接收方 bisect 一下就知道 ≥ 自己门槛的有几笔，
-        fanout 时不用每人再扫一遍窗口。市场优先按 slug 比对，没有 slug 才按 market_id。
+        fanout 时不用每人再扫一遍窗口。盘口按 market_id 比对，没有 id 才按 slug（整场比赛共用一个）。
         """
         cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
         sig = (signer or "").lower()
@@ -614,10 +615,10 @@ class RuntimeState:
                 continue
             if sig and m["signer"] == sig:
                 by_signer.append(m["value"])
-            if slug_l:
-                if m["slug_l"] == slug_l:
+            if mid:
+                if m["mid"] == mid:
                     by_market.append(m["value"])
-            elif mid and m["mid"] == mid:
+            elif slug_l and m["slug_l"] == slug_l:
                 by_market.append(m["value"])
         by_signer.sort()
         by_market.sort()
@@ -676,7 +677,7 @@ class RuntimeState:
                             "paused": bool(info.get("paused", False)),
                             "name_display": info.get("name_display") if info.get("name_display") in {"name", "addr"} else "name",
                             "blocked_markets": {
-                                str(k): str(v)[:80]
+                                str(k): str(v)[:120]
                                 for k, v in info["blocked_markets"].items()
                             } if isinstance(info.get("blocked_markets"), dict) else {},
                         }
@@ -685,7 +686,7 @@ class RuntimeState:
                     state.subscribers = valid
                 if "blocked_markets" in saved and isinstance(saved["blocked_markets"], dict):
                     state.blocked_markets = {
-                        str(k): str(v)[:80] for k, v in saved["blocked_markets"].items()
+                        str(k): str(v)[:120] for k, v in saved["blocked_markets"].items()
                     }
                 if "address_labels" in saved and isinstance(saved["address_labels"], dict):
                     state.address_labels = {
@@ -965,7 +966,7 @@ class RuntimeState:
         """格式化卡片时把 token → 标题 记进内存缓存，供"屏蔽"回调取展示名。"""
         if not token:
             return
-        self.market_meta[token] = (title or token)[:80]
+        self.market_meta[token] = (title or token)[:120]
         while len(self.market_meta) > 2000:
             self.market_meta.popitem(last=False)
 
@@ -988,7 +989,7 @@ class RuntimeState:
         """把市场加入该 chat 的屏蔽表。主频道改全局，DM 改自己（兜底创建订阅条目）。"""
         if not token:
             return
-        display = (title or token)[:80]
+        display = (title or token)[:120]
         key = str(chat_id)
         if key == self.main_chat_id:
             self.blocked_markets[token] = display
@@ -3721,6 +3722,19 @@ def market_title_of(market: Dict[str, Any]) -> str:
     return title
 
 
+def market_name_of(market: Dict[str, Any]) -> str:
+    """一个盘口的完整名字，摘要和屏蔽列表用："比赛 / 问题 — 盘口"。同一场比赛有很多盘口，只写哪一半都分不清。
+    标题自己就写全了的不重复：涨跌盘（"Bitcoin Up or Down - December 8, 7:30AM-7:35AM ET"）、写了两队的。
+    """
+    title = market_title_of(market) or f"Market {market.get('id') or market.get('marketId') or '?'}"
+    variant = str(market.get("marketVariant") or "")
+    if variant.endswith("UP_DOWN") or (variant.startswith(_SPORTS_VARIANTS) and re.search(r"\bvs\b", title)):
+        return title
+    # slug 尾巴上的长数字是时间戳 / 内部编号，不是名字的一部分
+    parent = re.sub(r"\s+\d{9,}$", "", _infer_parent_title(_market_slug_of(market), title))
+    return f"{parent} — {title}" if parent else title
+
+
 def _team_key(name: Any) -> str:
     return re.sub(r"[\W_]+", "", str(name or "")).casefold()
 
@@ -3959,7 +3973,7 @@ def _blocked_list_keyboard(
     blocked = state.get_blocked_markets_for(chat_id)
     rows: List[List[Dict[str, str]]] = []
     for token, title in list(blocked.items())[:20]:
-        label = (title or token)[:40]
+        label = (title or token)[:64]
         rows.append([{"text": f"❌ {label}", "callback_data": f"ublk:{token}"}])
     if blocked:
         rows.append([{"text": t(view, "btn_blocked_clear"), "callback_data": "blk:clear"}])
@@ -6241,7 +6255,7 @@ def build_match_card(
     # 屏蔽 token 记进内存缓存，点「屏蔽该市场」按钮时回调能取到标题
     block_token = market_block_token(mid_str, slug)
     if block_token:
-        state.remember_market(block_token, (parent_clean or raw_title or "").strip())
+        state.remember_market(block_token, market_name_of(market) if market else raw_title)
 
     return MatchCard(
         market_block=market_block,
@@ -6370,7 +6384,7 @@ def _dispatch_match(
     if notional > 0:
         try:
             state.add_match_for_summary(
-                market_title=market_title_of(market),
+                market_title=market_name_of(market),
                 market_slug=slug,
                 market_id=mid,
                 value=notional,

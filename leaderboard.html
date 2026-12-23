@@ -691,6 +691,7 @@ details.table-view tr:hover { background: transparent; }
 .m-diff-v.lead-0 { color: var(--side-a); }
 .m-diff-v.lead-1 { color: var(--side-b); }
 .m-diff-sub { display: block; font-size: 11px; font-weight: 400; color: var(--ink-2); }
+.m-inc { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 6px; border: 1px solid var(--axis); background: var(--chip); color: var(--ink); font-size: 11px; font-weight: 600; white-space: nowrap; }
 .m-signals { display: grid; grid-template-columns: 1fr; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--grid); }
 .m-sig { background: var(--page); border: 1px solid var(--grid); border-radius: 8px; padding: 8px 10px; }
 .m-sig-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 8px; font-size: 12px; margin-bottom: 6px; }
@@ -1406,7 +1407,7 @@ details.table-view tr:hover { background: transparent; }
         <dt>两边持有者与份额</dt>
         <dd>先拉取该市场的成交记录（最多 12,000 笔）找出所有参与交易的钱包并按份额排序；对未结算市场，排在前面的持有者会再通过 Predict 官方持仓接口核对当前实际持有份额（自动修正链上拆分、合并、平仓），已结算市场保留结算前的成交推算份额。点击任意用户可立刻查看本市场持仓速览及最近 3 天交易详情。</dd>
         <dt>自定义盈亏周期（总盈亏 / 当天 / 近 N 小时 / 近 N 天）</dt>
-        <dd>均来自 Predict 官方的钱包累计盈亏曲线（predict.fun 个人主页同源）：总盈亏取最新累计值；当天盈亏取<span id="m-tz-name">北京时间</span>当天 0 点到现在的变动；1–24 小时取小时曲线滚动变动，2–30 天取 30 天日线滚动变动（零额外请求秒出），超过 30 天按需补拉全历史曲线。支持最多同时展示 6 项并自动记住配置，显示 — 表示该地址在 Predict 上无公开盈亏账户。</dd>
+        <dd>均来自 Predict 官方的钱包累计盈亏曲线（predict.fun 个人主页同源）：总盈亏取最新累计值；当天盈亏取<span id="m-tz-name">北京时间</span>当天 0 点到现在的变动；1–24 小时取小时曲线滚动变动，2–30 天取 30 天日线滚动变动（零额外请求秒出），超过 30 天按需补拉全历史曲线。支持最多同时展示 6 项并自动记住配置，显示 — 表示该地址在 Predict 上无公开盈亏账户；显示「没查到」表示接口重试后仍没给出结果，这时合计和「领先」会标「不完整」。</dd>
         <dt>聪明钱占比、资金加权与异常标签</dt>
         <dd>合计为当前筛选条件下已查到盈亏持有者之和，并同步提供「盈利玩家持仓占比」与「资金加权均盈亏」（按各自份额加权，防止小仓位巨鲸拉偏直觉），也可通过「≥$100 / ≥$500 / ≥$2K」过滤小额噪音。同时持有两边的标「双边」（悬停可联动高亮对侧同地址），历史总盈亏 ≥ $10,000 且近 7 天盈利的标「聪明钱」，近 2 天命中看板异常规则的标「提前下注 / 对倒」。</dd>
         <dt>盘前 / 盘中成交分布</dt>
@@ -2922,10 +2923,24 @@ details.table-view tr:hover { background: transparent; }
     syncUrl(true);
     loadMarket(false);
   }
-  function fmtPnlCell(v, ready) {
+  function fmtPnlCell(v, ready, missed) {
+    if (v == null && missed) return { text: '没查到', cls: 'muted', title: '接口没给出结果，不是没有盈亏记录。过一会儿点「刷新持有者」再查' };
     if (v == null) return { text: ready ? '—' : '…', cls: ready ? 'muted' : 'muted m-pending', title: ready ? '无公开盈亏记录' : '查询中…' };
     var full = signed(v);
     return { text: Math.abs(v) >= 10000 ? signedCompact(v) : full, cls: tone(v), title: full };
+  }
+  function isMissed(h, mk) { return Array.isArray(h.miss) && h.miss.indexOf(mk) >= 0; }
+  // 哪些数没拿到（接口出错，和"没有记录"是两回事）。有的话，排名、合计和「领先」都不能当真
+  function marketGapText(d) {
+    var parts = [];
+    if (d && d.partial_error) parts.push('成交没拉全（' + d.partial_error + '）');
+    if (d && d.progress && d.progress.failed) parts.push(fmtInt.format(d.progress.failed) + ' 位持有者的持仓或盈亏没查到');
+    return parts.join('，');
+  }
+  function incTag(title) {
+    var t = el('span', 'm-inc', '不完整');
+    t.title = title;
+    return t;
   }
   function fmtPnlBig(v) {
     if (v == null) return { text: '—', cls: 'muted', title: '' };
@@ -3011,8 +3026,12 @@ details.table-view tr:hover { background: transparent; }
           else if (v < -0.01) neg++;
         }
       });
-      stats.m[mk] = { n: vals.length, sum: vals.length ? sum : null, med: medianOf(vals), pos: pos, neg: neg };
+      stats.m[mk] = { n: vals.length, sum: vals.length ? sum : null, med: medianOf(vals), pos: pos, neg: neg,
+        miss: raw.filter(function (h) { return isMissed(h, mk); }).length };
     });
+    // 没查到的人数按这一边列出来的全部人算，不看筛选：筛「仅盈利」时没查到的已经被筛掉了，结论一样不完整
+    stats.missAll = raw.filter(function (h) { return h.pnl_all == null && Array.isArray(h.miss) && h.miss.length; }).length;
+    stats.missPos = raw.filter(function (h) { return h.pos_failed; }).length;
     var sk = state.msort;
     var dir = state.mdir === 'asc' ? 1 : -1;
     rows.sort(function (a, b) {
@@ -3048,6 +3067,7 @@ details.table-view tr:hover { background: transparent; }
     if (state.mmin > 0) flags.push('持仓≥$' + state.mmin);
     if (state.mfilter) flags.push('搜索:' + state.mfilter);
     var lines = ['【' + title + '】持有者盈亏分析（' + flags.join(' · ') + '）'];
+    if (marketGapText(d)) lines.push('⚠️ 不完整：' + marketGapText(d));
     sides.forEach(function (s, idx) {
       var st = views[idx].stats;
       var icon = idx === 0 ? '🔵' : '🔴';
@@ -3096,6 +3116,7 @@ details.table-view tr:hover { background: transparent; }
     if (/[",\r\n]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
     return s;
   }
+  function posLabel(h) { return h.verified ? '实时持仓' : (h.pos_failed ? '成交推算，持仓没查到' : '成交推算'); }
   function exportMarketCsv(d, sides, views) {
     var header = ['选项', '排名', '用户名', '钱包地址', '双边持仓', '异常标记', '份额', '持仓现值USD', '均价'];
     state.mmetrics.forEach(function (mk) { header.push(metricInfo(mk).label + 'USD'); });
@@ -3118,9 +3139,9 @@ details.table-view tr:hover { background: transparent; }
         ];
         state.mmetrics.forEach(function (mk) {
           var v = holderPnl(h, mk);
-          row.push(v == null ? '' : v);
+          row.push(v == null ? (isMissed(h, mk) ? '没查到' : '') : v);
         });
-        row.push(h.mkt_pnl == null ? '' : h.mkt_pnl, h.verified ? '实时持仓' : '成交推算');
+        row.push(h.mkt_pnl == null ? '' : h.mkt_pnl, posLabel(h));
         rows.push(row);
       });
     });
@@ -3164,7 +3185,7 @@ details.table-view tr:hover { background: transparent; }
       parts.push('排队中，稍后自动重试…');
     } else if (d.state === 'done') {
       var t = timeFmt(d.tz, { hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(new Date((d.fetched_at || Date.now() / 1000) * 1000));
-      parts.push('分析完成，' + t + ' 更新（' + tzLabel(d.tz) + '）');
+      parts.push((marketGapText(d) ? '分析完成但不完整，' : '分析完成，') + t + ' 更新（' + tzLabel(d.tz) + '）');
       if (d.progress) parts.push('扫描 ' + fmtInt.format(d.progress.matches_count || 0) + ' 笔成交');
     } else if (d.state === 'error') {
       parts.push('分析失败');
@@ -3177,7 +3198,7 @@ details.table-view tr:hover { background: transparent; }
     if (state.merror) msgs.push([state.merror, 'error']);
     if (d && d.state === 'error' && d.error) msgs.push([d.error, 'error']);
     if (d && d.state === 'busy' && d.error) msgs.push([d.error, '']);
-    if (d && d.partial_error) msgs.push(['部分成交拉取未完成（' + d.partial_error + '），结果基于已拉到的成交。', '']);
+    if (marketGapText(d)) msgs.push([marketGapText(d) + '。下面的排名、合计和「领先」都不完整，过一会儿点「刷新持有者」再查。', 'error']);
     if (d && d.progress && d.progress.matches_truncated) {
       msgs.push(['该市场成交超过 12,000 笔，仅统计了最近的 12,000 笔成交中出现过的钱包。', '']);
     }
@@ -3596,9 +3617,10 @@ details.table-view tr:hover { background: transparent; }
         var valEl = el('div', 'm-kpi-v ' + fv.cls, fv.text);
         if (fv.title) valEl.title = fv.title;
         cell.append(valEl);
-        var sub = ms.n ? (ms.pos + '盈 ' + ms.neg + '亏' + (ms.med != null ? ' · 中位 ' + signedCompact(ms.med) : '')) : (isRunning ? '等待数据' : '暂无数据');
+        var sub = ms.n ? (ms.pos + '盈 ' + ms.neg + '亏' + (ms.med != null ? ' · 中位 ' + signedCompact(ms.med) : '')) : (isRunning ? '等待数据' : (ms.miss ? '' : '暂无数据'));
+        if (ms.miss) sub = '缺 ' + ms.miss + ' 人' + (sub ? ' · ' + sub : '');
         var subEl = el('div', 'm-kpi-s', sub);
-        if (ms.n) subEl.title = '已查到 ' + ms.n + ' 位持有者的盈亏（' + ms.pos + ' 盈 / ' + ms.neg + ' 亏）';
+        if (ms.n) subEl.title = '已查到 ' + ms.n + ' 位持有者的盈亏（' + ms.pos + ' 盈 / ' + ms.neg + ' 亏）' + (ms.miss ? '，还有 ' + ms.miss + ' 位没查到' : '');
         cell.append(subEl);
         var bar = el('div', 'm-kpi-bar');
         var totWL = ms.pos + ms.neg;
@@ -3641,6 +3663,7 @@ details.table-view tr:hover { background: transparent; }
           }
           var r0 = a.n ? pct(a.pos / a.n) : '—';
           var r1 = b.n ? pct(b.pos / b.n) : '—';
+          if (a.miss || b.miss || d.partial_error) right.append(incTag(marketGapText(d)));
           right.append(el('span', 'm-diff-sub', '盈利占比 ' + r0 + ' vs ' + r1));
         } else {
           right.classList.add('muted');
@@ -3671,6 +3694,7 @@ details.table-view tr:hover { background: transparent; }
         sb1.textContent = isRunning ? '统计中' : '暂无数据';
       }
       sh1.append(sb1);
+      if (sr0 != null && sr1 != null && (v0.missAll || v1.missAll || d.partial_error)) sb1.append(incTag(marketGapText(d)));
       var tr1 = el('div', 'm-sig-track');
       var sSum = (sr0 || 0) + (sr1 || 0);
       if (sSum > 0) {
@@ -3719,6 +3743,7 @@ details.table-view tr:hover { background: transparent; }
         sb2.textContent = '—';
       }
       sh2.append(sb2);
+      if (mTot > 0 && (v0.missPos || v1.missPos || d.partial_error)) sb2.append(incTag(marketGapText(d)));
       var tr2 = el('div', 'm-sig-track');
       if (mTot > 0) {
         var mw0 = Math.max(4, Math.min(96, (m0 / mTot) * 100));
@@ -4553,7 +4578,7 @@ details.table-view tr:hover { background: transparent; }
         var pnlCells = [];
         var mobPnl = el('td', 'm-pnls-mob');
         mList.forEach(function (mi) {
-          var c = fmtPnlCell(holderPnl(h, mi.key), h.pnl_ready);
+          var c = fmtPnlCell(holderPnl(h, mi.key), h.pnl_ready, isMissed(h, mi.key));
           var td = el('td', 'm-pnl-cell ' + c.cls, c.text);
           if (c.title) td.title = c.title;
           pnlCells.push(td);
@@ -4579,7 +4604,7 @@ details.table-view tr:hover { background: transparent; }
         shWrap.append(bar);
         shTd.append(shWrap);
 
-        var shTips = [shFmt.title + (h.verified ? '（实时持仓）' : '（成交推算）')];
+        var shTips = [shFmt.title + '（' + posLabel(h) + '）'];
         if (h.value_usd != null) shTips.push('现值 ' + usd(h.value_usd));
         if (h.avg_buy != null) shTips.push('均价 ' + Math.round(h.avg_buy * 100) + '¢');
         if (h.mkt_pnl != null) shTips.push('本市场 ' + signed(h.mkt_pnl));
@@ -4610,7 +4635,8 @@ details.table-view tr:hover { background: transparent; }
       ftr.append(fEmpty, fTitle);
       mList.forEach(function (mi) {
         var ms = st.m[mi.key] || { sum: null };
-        var fv = fmtPnlCell(ms.sum, true);
+        var fv = fmtPnlCell(ms.sum, true, ms.miss);
+        if (ms.miss && ms.sum != null) fv.title += '（不含 ' + ms.miss + ' 个没查到的）';
         var ftd = el('td', fv.cls, fv.text);
         ftd.setAttribute('data-label', mi.colLabel);
         if (fv.title) ftd.title = fv.title;
@@ -4858,7 +4884,8 @@ details.table-view tr:hover { background: transparent; }
       if (d.state === 'done' && state.mpfToastOnDone) {
         state.mpfToastOnDone = false;
         // 数据时间比刷新前新才算刷新了（同时分析的市场太多时，服务器直接把旧结果给回来）
-        toast((d.fetched_at || 0) > (state.mrefreshBase || 0) ? '持有者数据已刷新' : '同时分析的市场太多，这次没刷新，过一会儿再点');
+        toast((d.fetched_at || 0) <= (state.mrefreshBase || 0) ? '同时分析的市场太多，这次没刷新，过一会儿再点'
+          : (marketGapText(d) ? '刷新了，但不完整：' + marketGapText(d) : '持有者数据已刷新'));
       }
       if (d.state === 'running' || d.state === 'busy') {
         var pr = d.progress || {};
@@ -5391,7 +5418,7 @@ details.table-view tr:hover { background: transparent; }
         right.append(fb);
       });
     }
-    right.append(document.createTextNode(h.verified ? '实时持仓' : '成交推算'));
+    right.append(document.createTextNode(posLabel(h)));
     head.append(left, right);
     box.append(head);
     var grid = el('div', 'd-ctx-grid');
@@ -5400,7 +5427,7 @@ details.table-view tr:hover { background: transparent; }
       var inf = metricInfo(mk);
       var cell = el('div', 'd-ctx-cell');
       cell.append(el('div', 'd-ctx-l', inf.label));
-      var f = fmtPnlCell(holderPnl(h, mk), h.pnl_ready);
+      var f = fmtPnlCell(holderPnl(h, mk), h.pnl_ready, isMissed(h, mk));
       var v = el('div', 'd-ctx-v ' + f.cls, f.text);
       if (f.title) v.title = f.title;
       cell.append(v);

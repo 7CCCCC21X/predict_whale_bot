@@ -65,7 +65,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Deque, Dict, Iterable, List, NamedTuple, Optional, Tuple
+from typing import Any, Awaitable, Callable, Deque, Dict, Iterable, List, NamedTuple, Optional, Tuple
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -1207,6 +1207,12 @@ def pnl_metric_tiers(metrics: Iterable[str]) -> "set[str]":
     return tiers
 
 
+def missed_metrics(pnls: Dict[str, Optional[float]], failed: "set[str]") -> List[str]:
+    """哪些周期没有数、而且是因为接口没给出结果（failed = 没查到的档位）。总盈亏哪个档位查到了都能给。"""
+    return [m for m, v in pnls.items()
+            if v is None and (failed - {"pos"} if m == "all" else failed & pnl_metric_tiers([m]))]
+
+
 def parse_pnl_points(points: Any) -> List[Tuple[int, float]]:
     """/v1/account/{addr}/pnl 的 points → 按时间升序、去重后的 [(unix_sec, cumulative_pnl), ...]。"""
     if not isinstance(points, list):
@@ -1904,6 +1910,11 @@ MARKET_PNL_TTL_SEC = 300.0    # 钱包总盈亏 / 近 7 天盈亏缓存 5 分钟
 MARKET_JOB_MAX = 2            # 最多同时跑 2 个市场分析任务
 MARKET_STARTS_PER_10MIN = 30  # 10 分钟内最多发起 30 次新市场分析
 MARKET_ENRICH_CONCURRENCY = 8 # 并发查持仓与官方盈亏
+MARKET_RETRY_DELAYS = (0.5, 1.5)   # 没应答 / 429 / 5xx：隔这么久再试（一共 3 次）
+MARKET_DOWN_RUN = 12          # 连着失败这么多次：多半是接口整个不通，先不重试了，免得一直耗着
+MARKET_SLOW_SEC = 5.0         # 一次就干等了这么久才失败（接口卡住了）：也不在原地重试
+MARKET_AGAIN_SEC = 15.0       # 全部查过一遍后再补查没查到的：连着这么久一个都没补上就算了
+MARKET_RETRY_AFTER_SEC = 10.0 # 做完但有没查到的：过这么久再打开，就把没查到的补查一遍
 MARKET_DUST_SHARES = 0.01     # 少于 0.01 份不计为持有者
 MARKET_ABANDON_SEC = 20.0     # 超过 20 秒没人轮询：分析任务不再派发新钱包，后台官方盈亏刷新也不再给它让路
 MARKET_RESOLVE_TIMEOUT_SEC = 12.0  # 解析市场链接（分类 + 市场详情）最多等 12 秒，免得被网页 20 秒连接超时直接掐断
@@ -1960,6 +1971,7 @@ class Board:
         # 市场分析：按需拉单个市场的成交、持仓与持有者盈亏，复用同一套限速保护不挤占告警
         self.pace_market_matches = _Pace(self.bucket_matches, 480, burst=4)
         self.pace_market_other = _Pace(self.bucket_other, 240, burst=6)
+        self._market_fail_run = 0         # 市场分析的请求连着失败了几次（成功一次就清零）
 
         # ---- 账 ----
         self.markets: Dict[int, Market] = {}
@@ -4287,6 +4299,27 @@ class Board:
             self.pace_market_matches.interval = 60.0 / rpm
         await self.pace_market_matches.wait()
 
+    async def _get_market(
+        self, path: str, params: Optional[Dict[str, Any]], bucket: _Bucket, wait: Callable[[], Awaitable[None]],
+    ) -> Optional[httpx.Response]:
+        """市场分析用的请求。接口偶尔没应答、429、5xx 是常事，不重试的话一次抖动就少一个人的数。"""
+        for delay in (*MARKET_RETRY_DELAYS, None):
+            await wait()
+            sent = time.monotonic()
+            resp = await self._get(path, params, bucket)
+            if resp is not None and resp.status_code != 429 and resp.status_code < 500:
+                self._market_fail_run = 0
+                return resp
+            self._market_fail_run += 1
+            if (delay is None or self._market_fail_run >= MARKET_DOWN_RUN
+                    or time.monotonic() - sent > MARKET_SLOW_SEC):
+                return resp
+            await asyncio.sleep(delay)
+        return None
+
+    async def _get_market_other(self, path: str, params: Optional[Dict[str, Any]]) -> Optional[httpx.Response]:
+        return await self._get_market(path, params, self.bucket_other, self._wait_market_other)
+
     @staticmethod
     def _outcome_price(o: Dict[str, Any]) -> Optional[float]:
         bid = _plain_float(o["bestBid"].get("price")) if isinstance(o.get("bestBid"), dict) else None
@@ -4327,8 +4360,7 @@ class Board:
                 self._market_cat_404_cache.pop(key, None)
         else:
             self._market_cat_404_cache.pop(key, None)
-        await self._wait_market_other()
-        resp = await self._get(f"/v1/categories/{quote(slug, safe='')}", {"includeStats": "true"}, self.bucket_other)
+        resp = await self._get_market_other(f"/v1/categories/{quote(slug, safe='')}", {"includeStats": "true"})
         if resp is None:
             return None, "Predict 接口没有应答，稍后再试"
         if resp.status_code == 404:
@@ -4425,8 +4457,7 @@ class Board:
                 self._market_detail_404_cache.pop(mid, None)
         else:
             self._market_detail_404_cache.pop(mid, None)
-        await self._wait_market_other()
-        resp = await self._get(f"/v1/markets/{mid}", {"includeStats": "true"}, self.bucket_other)
+        resp = await self._get_market_other(f"/v1/markets/{mid}", {"includeStats": "true"})
         if resp is None:
             return None, "Predict 接口没有应答，稍后再试"
         if resp.status_code == 404:
@@ -4879,6 +4910,8 @@ class Board:
         job = self._market_jobs.get(mid)
         if job is not None and not job.done():
             return True
+        if st.get("partial_error") and now - float(st.get("fetched_at") or 0.0) > MARKET_RETRY_AFTER_SEC:
+            return False                # 成交没拉全的：再打开就整份重来，不拿残缺的结果用满 5 分钟
         return now - float(st.get("ready_at") or st.get("created_at") or 0.0) < MARKET_TTL_SEC
 
     def _market_job_watched(self, now: float) -> bool:
@@ -4897,7 +4930,7 @@ class Board:
         self, mid: int, st: Dict[str, Any], q: str, top: int, m_list: List[str], now: float,
         cat_info: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
-        """复用 5 分钟内的分析状态：任务在跑就回快照；已完成但 top / 周期不够、或上次因没人轮询
+        """复用 5 分钟内的分析状态：任务在跑就回快照；已完成但 top / 周期不够、有人没查到、或上次因没人轮询
         中途停下（incomplete）就续跑补查（不重拉成交）。返回 None 表示这份状态没法复用。"""
         if cat_info is not None and st.get("category") is not cat_info:
             st["category"] = cat_info
@@ -4913,7 +4946,9 @@ class Board:
             return self._build_market_response(st, top, m_list)
         if st["state"] != "done":
             return None
-        if st["target_top"] >= top and not tier_need and not st.get("incomplete"):
+        # 有没查到的：过一会儿再打开就补查一遍（页面做完就不轮询了，不会因此一直查）
+        retry = bool(st.get("failed")) and now - st["fetched_at"] > MARKET_RETRY_AFTER_SEC
+        if st["target_top"] >= top and not tier_need and not st.get("incomplete") and not retry:
             return self._build_market_response(st, top, m_list)
         st["target_top"] = max(st["target_top"], top)
         st["state"] = "running"
@@ -4964,6 +4999,10 @@ class Board:
         # 轮询时前端带上已解析好的 market_id：直接走内存快照，不重查分类/市场详情
         if not refresh and market_id is not None and market_id > 0:
             st0 = self._market_states.get(int(market_id))
+            if st0 is not None and st0.pop("untold", False) and now - st0["updated_at"] < MARKET_ABANDON_SEC:
+                # 刚分析失败：把原因告诉网页，再点一次才重新分析。以前这里直接从头再来，接口不通时网页一直停在
+                # "已拉 0 笔"，后台一两秒就重开一轮，直到次数用完
+                return self._build_market_response(st0, top, m_list)
             if st0 is not None and self._market_state_fresh(int(market_id), st0, now):
                 reused = self._poll_market_state(int(market_id), st0, q, top, m_list, now)
                 if reused is not None:
@@ -5033,7 +5072,7 @@ class Board:
             "req_tiers": set(req_tiers), "need_1d_curve": any(m.endswith("h") for m in m_list),
             "req_ver": 0, "enriched_tiers": {"1d": set(), "30d": set(), "all": set()},
             "matches_pages": 0, "matches_count": 0, "volume_phase": None,
-            "matches_truncated": False, "rate_limited": False,
+            "matches_truncated": False, "rate_limited": False, "failed": {},
             # rank_ver：wallets / live_pos / 选项列表变了才 +1（排序缓存用）；enrich_ver：每补完一个钱包 +1；
             # cat_ver：分类信息换了 +1；incomplete：没人轮询时中途停下，下次轮询续跑
             "rank_ver": 0, "enrich_ver": 0, "cat_ver": 0, "incomplete": False,
@@ -5057,6 +5096,10 @@ class Board:
                 self._market_jobs.pop(mid, None)
 
         task.add_done_callback(_done)
+
+    @staticmethod
+    def _market_failed(st: Dict[str, Any], error: str) -> None:
+        st.update(state="error", phase="error", error=error, updated_at=time.time(), rate_limited=False, untold=True)
 
     async def _market_job(self, mid: int, st: Dict[str, Any], *, skip_matches: bool) -> None:
         try:
@@ -5087,9 +5130,7 @@ class Board:
         except Exception:
             # 以前是 DEBUG：线上日志里什么都看不到，网页只有一句"内部错误"，没法查
             LOG.warning("[board] 市场分析出错 (market=%s)", mid, exc_info=True)
-            st["state"] = "error"
-            st["phase"] = "error"
-            st["error"] = "分析过程发生内部错误"
+            self._market_failed(st, "分析过程发生内部错误")
 
     @staticmethod
     def _trim_market_match(ev: Dict[str, Any], keep_market: bool) -> Dict[str, Any]:
@@ -5128,12 +5169,11 @@ class Board:
                 truncated = True
                 break
             st["rate_limited"] = time.monotonic() < self.bucket_matches.pause_until
-            await self._wait_market_matches()
-            st["rate_limited"] = False
             params: Dict[str, Any] = {"marketId": mid, "first": MATCHES_PAGE_MAX}
             if after:
                 params["after"] = after
-            resp = await self._get("/v1/orders/matches", params, self.bucket_matches)
+            resp = await self._get_market("/v1/orders/matches", params, self.bucket_matches, self._wait_market_matches)
+            st["rate_limited"] = False
             if resp is None or resp.status_code != 200:
                 error = "成交接口没有应答" if resp is None else f"成交接口返回 HTTP {resp.status_code}"
                 break
@@ -5161,9 +5201,7 @@ class Board:
                 break
 
         if error and not rows:
-            st["state"] = "error"
-            st["phase"] = "error"
-            st["error"] = error
+            self._market_failed(st, f"{error}，请稍后再试")
             return False
 
         outcome_tokens = [o["token"] for o in st["market"]["outcomes"]]
@@ -5269,8 +5307,9 @@ class Board:
 
     async def _fetch_wallet_pnl30(
         self, wallet: str, addr: str, force_refresh: bool,
-    ) -> Tuple[Optional[float], bool]:
-        """拉官方 30d 日线 PnL 曲线并缓存（覆盖 2d..30d 全部周期；若接口不支持 30d 则降级 7d）。"""
+    ) -> Optional[Tuple[Optional[float], bool]]:
+        """拉官方 30d 日线 PnL 曲线并缓存（覆盖 2d..30d 全部周期；若接口不支持 30d 则降级 7d）。
+        返回 (总盈亏, 有没有记录)；接口没给出结果返回 None，不能当成"没有记录"。"""
         now = time.time()
         if not force_refresh:
             if self._is_pnl_404(wallet, now):
@@ -5279,16 +5318,14 @@ class Board:
             if hit is not None and now - hit[0] < MARKET_PNL_TTL_SEC:
                 self._pnl30_cache.move_to_end(wallet)
                 return hit[1], hit[1] is not None
-        await self._wait_market_other()
         win_days = 30
-        resp = await self._get(f"/v1/account/{addr}/pnl", {"period": "30d"}, self.bucket_other)
+        resp = await self._get_market_other(f"/v1/account/{addr}/pnl", {"period": "30d"})
         if resp is not None and resp.status_code == 400:
             win_days = 7
-            await self._wait_market_other()
-            resp = await self._get(f"/v1/account/{addr}/pnl", {"period": "7d"}, self.bucket_other)
+            resp = await self._get_market_other(f"/v1/account/{addr}/pnl", {"period": "7d"})
         fetched_at = time.time()
         if resp is None or resp.status_code not in (200, 404):
-            return None, False
+            return None
         if resp.status_code == 404:
             self._cache_lru(self._pnl_404_cache, wallet, fetched_at, 5000)
             self._cache_lru(self._pnl30_cache, wallet, (fetched_at, None, [], win_days), 5000)
@@ -5298,7 +5335,7 @@ class Board:
         try:
             points = ((resp.json() or {}).get("data") or {}).get("points") or []
         except (ValueError, AttributeError):
-            return None, False
+            return None
         pts = parse_pnl_points(points)
         total_pnl = pts[-1][1] if pts else None
         self._cache_lru(self._pnl30_cache, wallet, (fetched_at, total_pnl, pts, win_days), 5000)
@@ -5307,8 +5344,8 @@ class Board:
 
     async def _fetch_wallet_pnl_all(
         self, wallet: str, addr: str, force_refresh: bool,
-    ) -> Tuple[Optional[float], bool]:
-        """按需拉官方全历史 PnL 曲线（用户自定义 > 30 天周期时才触发）。"""
+    ) -> Optional[Tuple[Optional[float], bool]]:
+        """按需拉官方全历史 PnL 曲线（用户自定义 > 30 天周期时才触发）。返回值同 _fetch_wallet_pnl30。"""
         now = time.time()
         if not force_refresh:
             if self._is_pnl_404(wallet, now):
@@ -5317,11 +5354,10 @@ class Board:
             if hit is not None and now - hit[0] < MARKET_PNL_TTL_SEC:
                 self._pnl_all_cache.move_to_end(wallet)
                 return hit[1], hit[1] is not None
-        await self._wait_market_other()
-        resp = await self._get(f"/v1/account/{addr}/pnl", {"period": "all"}, self.bucket_other)
+        resp = await self._get_market_other(f"/v1/account/{addr}/pnl", {"period": "all"})
         fetched_at = time.time()
         if resp is None or resp.status_code not in (200, 404):
-            return None, False
+            return None
         if resp.status_code == 404:
             self._cache_lru(self._pnl_404_cache, wallet, fetched_at, 5000)
             self._cache_lru(self._pnl_all_cache, wallet, (fetched_at, None, []), 5000)
@@ -5331,7 +5367,7 @@ class Board:
         try:
             points = ((resp.json() or {}).get("data") or {}).get("points") or []
         except (ValueError, AttributeError):
-            return None, False
+            return None
         pts = parse_pnl_points(points)
         total_pnl = pts[-1][1] if pts else None
         self._cache_lru(self._pnl_all_cache, wallet, (fetched_at, total_pnl, pts), 5000)
@@ -5340,7 +5376,8 @@ class Board:
 
     async def _fetch_wallet_pnl1(
         self, wallet: str, addr: str, force_refresh: bool, *, need_curve: bool = False,
-    ) -> Tuple[Optional[float], Optional[float], bool]:
+    ) -> Optional[Tuple[Optional[float], Optional[float], bool]]:
+        """拉官方 1d 小时 PnL 曲线。返回 (总盈亏, 今天的盈亏, 有没有记录)；接口没给出结果返回 None。"""
         now = time.time()
         today = self.today()
         if not force_refresh:
@@ -5357,11 +5394,10 @@ class Board:
                     cur = self.off_curve.get(wallet)
                     tot = cur[1][-1][1] if (cur is not None and cur[1]) else None
                     return tot, off[0], True
-        await self._wait_market_other()
-        resp = await self._get(f"/v1/account/{addr}/pnl", {"period": "1d"}, self.bucket_other)
+        resp = await self._get_market_other(f"/v1/account/{addr}/pnl", {"period": "1d"})
         fetched_at = time.time()
         if resp is None or resp.status_code not in (200, 404):
-            return None, None, False
+            return None
         if resp.status_code == 404:
             self._cache_lru(self._pnl_404_cache, wallet, fetched_at, 5000)
             self._cache_lru(self._pnl1_cache, wallet, (fetched_at, None, None, []), 5000)
@@ -5371,7 +5407,7 @@ class Board:
         try:
             points = ((resp.json() or {}).get("data") or {}).get("points") or []
         except (ValueError, AttributeError):
-            return None, None, False
+            return None
         if isinstance(points, list) and points:
             while self._frozen:
                 await asyncio.sleep(0.05)
@@ -5386,7 +5422,7 @@ class Board:
     async def _fetch_wallet_market_pos(
         self, mid: int, wallet: str, addr: str, market_tokens: "set[str]", force_refresh: bool,
     ) -> Tuple[Optional[Dict[str, Dict[str, Any]]], bool]:
-        """拉单个钱包在该市场的实时持仓；返回 (pos_map_or_none, ok_http)。"""
+        """拉单个钱包在该市场的实时持仓；返回 (持仓, 查没查到)。没查到的不能当成没有持仓。"""
         key = (mid, wallet)
         now = time.time()
         if not force_refresh:
@@ -5394,12 +5430,8 @@ class Board:
             if hit is not None and now - hit[0] < MARKET_TTL_SEC:
                 self._pos_cache.move_to_end(key)
                 return hit[1], hit[2]
-        await self._wait_market_other()
-        resp = await self._get(
-            f"/v1/positions/{addr}",
-            {"marketId": mid, "first": 100, "includeLost": "true"},
-            self.bucket_other,
-        )
+        resp = await self._get_market_other(
+            f"/v1/positions/{addr}", {"marketId": mid, "first": 100, "includeLost": "true"})
         if resp is None or resp.status_code != 200:
             return None, False
         try:
@@ -5477,29 +5509,28 @@ class Board:
                 phase1_tasks.append((missing_tiers[0], _tier_coro(missing_tiers[0])))
                 rest_tiers = missing_tiers[1:]
 
+        failed: "set[str]" = set()      # 重试后还是没查到的："pos" 或盈亏档位。不算查完，见 _enrich_market_holders
         results1 = await asyncio.gather(*(coro for _, coro in phase1_tasks)) if phase1_tasks else []
         for (kind, _), res in zip(phase1_tasks, results1):
-            if kind == "1d":
-                st["enriched_tiers"]["1d"].add(wallet)
-                if res[2]:
-                    has_account = True
-            elif kind == "30d":
-                st["enriched_tiers"]["30d"].add(wallet)
-                if res[1]:
-                    has_account = True
-            elif kind == "all":
-                st["enriched_tiers"]["all"].add(wallet)
-                if res[1]:
-                    has_account = True
-            elif kind == "pos":
-                st["pos_attempted"].add(wallet)
+            if kind == "pos":
                 pos_res = res
+            elif res is None:
+                failed.add(kind)
+            else:
+                st["enriched_tiers"][kind].add(wallet)
+                if res[-1]:
+                    has_account = True
 
         closed_zero = False
         if pos_res is not None:
             pos_map, pos_ok = pos_res
             if not has_account:
                 has_account = self._wallet_has_cached_account(wallet)
+            if not pos_ok or (not pos_map and not has_account and failed):
+                # 没查到；或者查到是空的，但盈亏没查到、不知道有没有账户，空的能不能信也就不知道
+                failed.add("pos")
+            else:
+                st["pos_attempted"].add(wallet)
             # 有实际持仓一定可信；空列表且确认有 Predict 账户说明已合并/平仓（确为 0）；
             # 没有 Predict 账户的地址（如代理签名 EOA）不把成交推算的份额抹零
             if pos_ok and pos_map is not None and (bool(pos_map) or has_account):
@@ -5521,8 +5552,15 @@ class Board:
                 phase2_tasks = [(t, _tier_coro(t)) for t in rest_tiers]
                 results2 = await asyncio.gather(*(coro for _, coro in phase2_tasks))
                 for (kind, _), res in zip(phase2_tasks, results2):
-                    st["enriched_tiers"][kind].add(wallet)
+                    if res is None:
+                        failed.add(kind)
+                    else:
+                        st["enriched_tiers"][kind].add(wallet)
 
+        if failed and not closed_zero:
+            st["failed"][wallet] = failed
+        else:
+            st["failed"].pop(wallet, None)
         if not closed_zero and all(wallet in st["enriched_tiers"][t] for t in st["req_tiers"]) and (
             st["market"]["resolved"] or wallet in st["pos_attempted"]
         ):
@@ -5571,10 +5609,11 @@ class Board:
         scanned_per_side: List[int] = [0] * len(st["market"]["outcomes"])
         in_flight: Dict["asyncio.Task[None]", str] = {}
         in_flight_wallets: "set[str]" = set()
-        abandoned = False
+        abandoned = again = False
+        again_until = 0.0
 
         def _fill_slots() -> None:
-            nonlocal seen_ver, attempted, scanned_per_side, abandoned
+            nonlocal seen_ver, attempted, scanned_per_side, abandoned, again
             # 网页关了 / 切走了：不再排新钱包，省下额度；在途的让它跑完
             last_poll = float(st.get("last_polled_at") or st.get("created_at") or 0.0)
             if time.time() - last_poll > MARKET_ABANDON_SEC:
@@ -5586,6 +5625,9 @@ class Board:
                 seen_ver = cur_ver
                 attempted = set(st["enriched_wallets"]) | in_flight_wallets
                 scanned_per_side = [0] * len(st["market"]["outcomes"])
+                again = False                   # 又多要了几个周期：从头算一轮
+            elif again and time.monotonic() > again_until:
+                attempted |= set(st["failed"])  # 还是不通：剩下的照实写"没查到"（新调大的人数照样接着查）
             if len(in_flight) >= MARKET_ENRICH_CONCURRENCY:
                 return
             target = st["target_top"]
@@ -5634,8 +5676,16 @@ class Board:
                     exc = t.exception()
                     if exc is not None:
                         LOG.warning("[board] 市场分析补查钱包 %s 出错（%s），跳过", w, type(exc).__name__, exc_info=exc)
+                        st["failed"][w] = set(st["req_tiers"]) | (set() if st["market"]["resolved"] else {"pos"})
                         st["enrich_ver"] = int(st.get("enrich_ver") or 0) + 1
+                    elif w not in st["failed"]:
+                        again_until = time.monotonic() + MARKET_AGAIN_SEC
                 _fill_slots()
+                if not in_flight and not again and st["failed"]:
+                    again = True                # 都查过一遍了，没查到的再来一轮（隔了一会儿，多半已经恢复）
+                    again_until = time.monotonic() + MARKET_AGAIN_SEC
+                    attempted -= set(st["failed"])
+                    _fill_slots()
         finally:
             if in_flight:
                 for t in list(in_flight):
@@ -5759,6 +5809,9 @@ class Board:
         live_pos = st["live_pos"]
         enriched_set = st["enriched_wallets"]
         verified_set = st["verified_wallets"]
+        # 还在跑的时候，没查到的后面还会再查一轮，先当成"查询中"；做完了才说"没查到"
+        failed_map: Dict[str, "set[str]"] = {} if st["state"] == "running" else (st.get("failed") or {})
+        failed_shown: "set[str]" = set()
 
         sides_out: List[Dict[str, Any]] = []
         shown_items: List[Dict[str, Any]] = []
@@ -5778,6 +5831,10 @@ class Board:
                 pnls_map, p_all, p_1d, p_7d = self._wallet_pnl_values(w, m_list, today)
                 lp = (live_pos.get(w) or {}).get(tok)
                 w_meta = wallets.get(w) or {}
+                failed = failed_map.get(w) or set()
+                miss = missed_metrics(pnls_map, failed)
+                if miss or "pos" in failed:
+                    failed_shown.add(w)
                 item = {
                     "rank": rank,
                     "addr": disp,
@@ -5796,7 +5853,9 @@ class Board:
                     "pnl_1d": None if p_1d is None else round(p_1d, 2),
                     "pnl_7d": None if p_7d is None else round(p_7d, 2),
                     "pnls": pnls_map,
-                    "pnl_ready": w in enriched_set,
+                    "pnl_ready": w in enriched_set or w in failed_map,
+                    "miss": miss,                       # 接口没给出结果的周期：不是"没有盈亏记录"
+                    "pos_failed": "pos" in failed,
                     "flags": self._wallet_anomaly_flags(w, today),
                 }
                 holders_out.append(item)
@@ -5855,6 +5914,7 @@ class Board:
                 "matches_truncated": st["matches_truncated"],
                 "enriched": enriched_shown,
                 "target": len(shown_wallets),
+                "failed": len(failed_shown),
                 "rate_limited": st["rate_limited"],
             },
             "fetched_at": st["fetched_at"] or st["updated_at"],

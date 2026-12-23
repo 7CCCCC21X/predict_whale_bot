@@ -5,7 +5,8 @@ Predict.fun 大额成交 Telegram 监控机器人。
 Railway 部署：
   startCommand = "python -u predict_whale_bot.py"
 
-轮询 /v1/orders/matches，成交额超过阈值就推到主告警频道 + 各私聊订阅者。
+轮询 /v1/orders/matches，成交额超过阈值就推到主告警频道 + 各私聊订阅者。一张单拆成很多笔成交、
+没有哪一笔单独过阈值，合起来过了的，等整张单成交完也推一条。
 """
 
 from __future__ import annotations
@@ -299,6 +300,8 @@ class Config:
     health_alert_sec: float = 600.0
     # 外部监控给的心跳地址（可选）：告警正常时每分钟访问一次。地址本身绝不进日志 / 消息。
     heartbeat_url: str = ""
+    # 一张单拆成很多笔成交时，最后一笔之后安静这么久（秒）才按整单合计推送；0 = 不看整单。
+    split_order_wait_sec: float = 1.5
 
     @property
     def threshold_usdt_wei(self) -> int:
@@ -408,6 +411,50 @@ class Config:
             bad_user_ids=bad_admins,
             health_alert_sec=max(0.0, env_float("HEALTH_ALERT_MINUTES", 10.0)) * 60,
             heartbeat_url=parse_heartbeat_url(os.getenv("HEARTBEAT_URL", "")),
+            # 接口把一张单的各笔成交分几次给出来，太早推金额不全。实测 270 张不止一笔的单，
+            # 相邻两笔到达最多隔 0.94 秒。再长没有用：最多等 SPLIT_MAX_WAIT_SEC。
+            split_order_wait_sec=min(SPLIT_MAX_WAIT_SEC, max(0.0, env_float("SPLIT_ORDER_WAIT_SEC", 1.5))),
+        )
+
+
+# 单笔成交没有"下限"：over < 门槛 对任何门槛都成立。
+NOT_SPLIT = Decimal("-Infinity")
+
+
+@dataclass(frozen=True)
+class SplitInfo:
+    """一张单拆成很多笔成交、按整单推送时，随事件带着的附加信息（见 _MatchMonitor._note_fill）。"""
+    fills: int         # 拆成了几笔
+    largest: Decimal   # 最大的一笔
+    # 门槛不高于它的接收方不推：这张单里已经有单笔成交、或者上一次按整单推的那条，单独过了他们的门槛
+    over: Decimal
+
+    @staticmethod
+    def of(event: Dict[str, Any]) -> "Optional[SplitInfo]":
+        info = event.get("splitOrder")
+        return info if isinstance(info, SplitInfo) else None
+
+
+@dataclass
+class RecentValues:
+    """近 1 小时里相关的成交额，升序。count(门槛) = 这个门槛的接收方收到过其中几条。
+
+    按整单推的那条只有 over < 门槛 <= 整单合计 的接收方收到过（over 恒 <= 合计）：
+    合计放进 values、over 放进 overs，两边"≥ 门槛"的个数一减，正好就是它们。"""
+    values: List[Decimal] = field(default_factory=list)
+    overs: List[Decimal] = field(default_factory=list)
+
+    def add(self, entry: Dict[str, Any]) -> None:
+        self.values.append(entry["value"])
+        if entry["over"] is not NOT_SPLIT:
+            self.overs.append(entry["over"])
+
+    def count(self, threshold: Optional[Decimal]) -> int:
+        if threshold is None:
+            return len(self.values) - len(self.overs)
+        return (
+            len(self.values) - bisect.bisect_left(self.values, threshold)
+            - len(self.overs) + bisect.bisect_left(self.overs, threshold)
         )
 
 
@@ -481,8 +528,10 @@ class RuntimeState:
         value: Decimal,
         signer: str,
         timestamp: datetime,
+        over: Decimal = NOT_SPLIT,
     ) -> None:
-        """每笔进入分发的成交都记进滚动窗口；摘要 / 卡片计数读它，读时再按门槛过滤。"""
+        """每笔进入分发的成交都记进滚动窗口；摘要 / 卡片计数读它，读时再按门槛过滤：
+        over < 门槛 <= value 的接收方才收到过这一条（over 见 SplitInfo，单笔成交没有下限）。"""
         slug = market_slug or ""
         mid = market_id or ""
         entry = {
@@ -490,6 +539,7 @@ class RuntimeState:
             "slug": slug,
             "mid": mid,
             "value": value,
+            "over": over,
             "signer": (signer or "").lower(),
             "ts": timestamp,
             # 预先算好的比对键：之后扫窗口时不用每条再 lower() / 再算屏蔽 token
@@ -549,7 +599,7 @@ class RuntimeState:
         within = [
             m for m in chain(self.recent_matches, self.recent_minor)
             if m["ts"] >= cutoff
-            and m["value"] >= floor
+            and m["over"] < floor <= m["value"]
             and not (blocked and m["tok"] in blocked)
         ]
         if not within:
@@ -597,31 +647,32 @@ class RuntimeState:
 
     def recent_values_for(
         self, signer: str, slug: str = "", market_id: str = "", hours: int = 1,
-    ) -> Tuple[List[Decimal], List[Decimal]]:
-        """扫一遍滚动窗口，返回近 N 小时内 (同一 signer 的成交额, 同一盘口的成交额)，升序。
+    ) -> "Tuple[RecentValues, RecentValues]":
+        """扫一遍滚动窗口，返回近 N 小时内 (同一 signer 的成交额, 同一盘口的成交额)。
 
         卡片上的"近 1H 次数"要按每个接收方自己的门槛数。这里不直接给次数，而是给
-        排好序的金额列表：每个接收方 bisect 一下就知道 ≥ 自己门槛的有几笔，
+        排好序的金额列表：每个接收方 bisect 一下就知道自己收到过几条（RecentValues.count），
         fanout 时不用每人再扫一遍窗口。盘口按 market_id 比对，没有 id 才按 slug（整场比赛共用一个）。
         """
         cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
         sig = (signer or "").lower()
         slug_l = (slug or "").lower()
         mid = str(market_id or "")
-        by_signer: List[Decimal] = []
-        by_market: List[Decimal] = []
+        by_signer = RecentValues()
+        by_market = RecentValues()
         for m in chain(self.recent_matches, self.recent_minor):
             if m["ts"] < cutoff:
                 continue
             if sig and m["signer"] == sig:
-                by_signer.append(m["value"])
+                by_signer.add(m)
             if mid:
                 if m["mid"] == mid:
-                    by_market.append(m["value"])
+                    by_market.add(m)
             elif slug_l and m["slug_l"] == slug_l:
-                by_market.append(m["value"])
-        by_signer.sort()
-        by_market.sort()
+                by_market.add(m)
+        for found in (by_signer, by_market):
+            found.values.sort()
+            found.overs.sort()
         return by_signer, by_market
 
     @property
@@ -1251,7 +1302,7 @@ class AlertTrace:
     # executedAt → 拉到它的那次轮询应答，秒。executedAt 只精确到秒，所以平均虚高约 0.5s。
     executed_lag: Optional[float]
     seen_at: float                 # 拉到它的时刻
-    source: str = "api"            # 谁先看到的：api = Predict 接口，chain = 链上直连
+    source: str = "api"            # api = Predict 接口，chain = 链上直连先看到，split = 按整单推的
     late: bool = False             # 接口里入库晚、排到第一页后面，是深拉补到的（以前会漏）
     name_wait: float = 0.0         # 为等钱包显示名停了多久
     enqueued_at: float = 0.0       # 渲染完、进出站队列的时刻；0 = 没有接收方，没发
@@ -1761,6 +1812,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "test_caption": "🧪 <b>测试推送</b>（不是真实成交）",
         "card_delay_fmt": "延迟 {n}s",
         "card_anon_wallet": "匿名钱包",
+        "split_order_fmt": "🧩 整单拆成 {n} 笔成交，最大一笔 {largest}",
         "count_signer_fmt": "👤 钱包出现次数：近 {window} {n} 次",
         "count_market_fmt": "📊 市场大额次数：近 {window} {n} 笔",
         "window_1h": "1H",
@@ -1783,7 +1835,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "stopped": "🛑 <b>Predict 大额监控已停止</b>",
         "help_text": (
             "🐋 <b>Predict Whale Bot</b>\n"
-            "盯 predict.fun 大单成交，超过你设的阈值就推给你。\n\n"
+            "盯 predict.fun 大单成交，超过你设的阈值就推给你；拆成很多笔成交的单，合起来过了也推。\n\n"
             "👉 <b>直接点 /menu 就够了</b>，里面能改阈值、汇总频率、语言、暂停。\n\n"
             "<b>常用</b>\n"
             "<code>/menu</code>  打开主菜单\n"
@@ -1874,6 +1926,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "test_caption": "🧪 <b>Test alert</b> (not a real trade)",
         "card_delay_fmt": "delay {n}s",
         "card_anon_wallet": "Anon wallet",
+        "split_order_fmt": "🧩 One order filled in {n} trades, largest {largest}",
         "count_signer_fmt": "👤 Wallet hits last {window}: {n}",
         "count_market_fmt": "📊 Market hits last {window}: {n}",
         "window_1h": "1H",
@@ -1896,7 +1949,8 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "stopped": "🛑 <b>Predict whale-bot stopped</b>",
         "help_text": (
             "🐋 <b>Predict Whale Bot</b>\n"
-            "Watches large trades on predict.fun and pings you when they cross your threshold.\n\n"
+            "Watches large trades on predict.fun and pings you when they cross your threshold;"
+            " an order filled in many small trades is added up.\n\n"
             "👉 <b>Just tap /menu</b> — it covers threshold, digest freq, language, pause.\n\n"
             "<b>Common</b>\n"
             "<code>/menu</code>  open main menu\n"
@@ -4232,6 +4286,12 @@ def format_speed_report(lang: str, snap: Dict[str, Any]) -> str:
                 f"Fan-out to all subscribers: slowest run took {sec(alerts['fanout'])}",
             ))
 
+    if snap.get("split"):
+        lines.append(L(
+            f"另有 {snap['split']} 条是拆单按整单推的：最后一笔成交后再等 {snap['split_wait']:g}s 才发，上面的耗时不含它们",
+            f"{snap['split']} more were split orders alerted as a whole, sent {snap['split_wait']:g}s after the last"
+            " fill; the timings above exclude them",
+        ))
     if snap.get("failed"):
         lines.append(L(
             f"⚠️ 近 1 小时有 <b>{snap['failed']}</b> 条告警没发出去（连不上 Telegram、被限流或对方拒收，原因见日志），"
@@ -5442,11 +5502,15 @@ class TelegramBot:
         via_chain = 0
         late = 0
         failed = 0
+        split = 0
         for trace in list(tperf.alerts):
             if now - trace.seen_at > 3600:
                 continue
             failed += bool(trace.failed)
             if not trace.first_sent_at:
+                continue
+            if trace.source == "split":
+                split += 1   # 特意等整张单成交完才发的，不算进耗时
                 continue
             took = trace.first_sent_at - trace.seen_at
             bot_side.append(took)
@@ -5474,6 +5538,8 @@ class TelegramBot:
             }
 
         snap["failed"] = failed
+        snap["split"] = split
+        snap["split_wait"] = cfg.split_order_wait_sec
 
         # 轮询节拍和限速
         floor = predict.poll_interval_floor()
@@ -6048,18 +6114,12 @@ class MatchCard:
     user_link: str
     tx_link: str
     block_token: str
-    signer_values: List[Decimal]  # 近 1H 同一钱包的历史成交额，升序（不含本笔）
-    market_values: List[Decimal]  # 近 1H 同一市场的历史成交额，升序（不含本笔）
+    signer_values: RecentValues   # 近 1H 同一钱包的历史成交额（不含本笔）
+    market_values: RecentValues   # 近 1H 同一市场的历史成交额（不含本笔）
+    split: Optional[SplitInfo] = None   # 按整单推的：拆成了几笔、最大一笔多少
     _rendered: Dict[Tuple[Any, ...], Tuple[str, Optional[Dict[str, Any]]]] = field(
         default_factory=dict, repr=False,
     )
-
-    @staticmethod
-    def _count(values: List[Decimal], threshold: Optional[Decimal]) -> int:
-        """历史里 ≥ 门槛的笔数，再 +1 算上当前这笔（它此刻还没进滚动窗口）。"""
-        if threshold is None:
-            return len(values) + 1
-        return len(values) - bisect.bisect_left(values, threshold) + 1
 
     def render(
         self,
@@ -6083,12 +6143,14 @@ class MatchCard:
             📊 市场大额次数：近 1H 5 笔
             <i>20:14:15 · 延迟 1.4s</i>
 
+        按整单推的，动作行下面多一行"🧩 整单拆成 48 笔成交，最大一笔 $150.00"。
         底部按钮：查看市场 / 查看钱包 / 交易哈希，第二行屏蔽该市场。
         threshold：接收方自己的门槛，"近 1H 次数"只数 ≥ 它的成交（即它实际收到过的）。
         返回的 markup 会被多个接收方共用，调用方不要原地修改。
         """
-        signer_n = self._count(self.signer_values, threshold)
-        market_n = self._count(self.market_values, threshold)
+        # +1 是当前这笔：它此刻还没进滚动窗口
+        signer_n = self.signer_values.count(threshold) + 1
+        market_n = self.market_values.count(threshold) + 1
         key = (lang, name_mode, signer_n, market_n, blocked)
         cached = self._rendered.get(key)
         if cached is not None:
@@ -6130,6 +6192,10 @@ class MatchCard:
             "",
             action_line,
         ]
+        if self.split is not None:
+            lines.append(tr(lang, "split_order_fmt").format(
+                n=self.split.fills, largest=fmt_money_full(self.split.largest),
+            ))
         if self.has_signer:
             lines.append(
                 tr(lang, "count_signer_fmt").format(window=window_label, n=signer_n)
@@ -6275,6 +6341,7 @@ def build_match_card(
         block_token=block_token,
         signer_values=signer_values,
         market_values=market_values,
+        split=SplitInfo.of(event),
     )
 
 
@@ -6313,6 +6380,7 @@ def _dispatch_match(
     Telegram.enqueue 的每 chat 后台 worker 完成，所以这里不会被任何一个慢 / 被限流
     的 chat 拖住，监控循环可以马上回去拉下一轮。
     notional 由调用方在过滤阶段算好传入，避免重复解析。
+    按整单推的（事件带着 SplitInfo）只给 over < 门槛 <= 整单合计 的接收方，别人已经收到过单笔的。
     trace：这笔成交的计时记录（可选），有接收方时记下入队时刻，随消息一路带到发完。
     返回 (是否入了主频道的队, 入了几个订阅者的队)。
     """
@@ -6322,10 +6390,12 @@ def _dispatch_match(
     slug = _market_slug_of(market)
     # 市场屏蔽 token：主频道和每个订阅者各自判断是否屏蔽了这个市场。
     block_token = market_block_token(mid, slug)
+    split = SplitInfo.of(ev)
+    over = split.over if split is not None else NOT_SPLIT
 
     # 主告警频道：过全局阈值才发；state.paused 时全局静默；屏蔽的市场跳过
     to_main = (
-        notional >= state.threshold_usdt
+        over < state.threshold_usdt <= notional
         and not state.paused
         and not state.is_token_blocked_for(state.main_chat_id, block_token)
     )
@@ -6343,7 +6413,7 @@ def _dispatch_match(
             sub_threshold = Decimal(str(info.get("threshold_usdt", "0")))
         except (InvalidOperation, ValueError, TypeError):
             continue
-        if notional < sub_threshold:
+        if not over < sub_threshold <= notional:
             continue
         sub_blocked = info.get("blocked_markets")
         if block_token and isinstance(sub_blocked, dict) and block_token in sub_blocked:
@@ -6393,6 +6463,7 @@ def _dispatch_match(
                     parse_iso_ts(ev.get("executedAt") or ev.get("createdAt"))
                     or datetime.now(timezone.utc)
                 ),
+                over=over,
             )
         except Exception:
             LOG.exception("[summary] add_match_for_summary 异常（忽略）")
@@ -6421,6 +6492,31 @@ REST_SWEEP_WINDOW_SEC = 10.0
 POLL_MAX_BACKOFF_SEC = 30.0
 # 收到停止信号后，给还在途的轮询请求多久跑完（秒）。
 POLL_STOP_GRACE_SEC = 2.0
+# 拆单：一张吃单吃掉很多个挂单时，会拆成很多笔成交，接口里它们带着同一个订单哈希（taker.hash）。
+# 等整张单安静 SPLIT_ORDER_WAIT_SEC 秒再按合计推；一直有新的成交进来，也最多等这么久（秒）。
+SPLIT_MAX_WAIT_SEC = 5.0
+# 一张单最后一笔成交之后，账再留这么久（秒）：深拉还会往回捞 REST_SWEEP_WINDOW_SEC 秒里晚入库的成交。
+SPLIT_KEEP_SEC = 60.0
+# 整单合计抹到这一位再比门槛：每笔金额各自抹过零头（USDT_DUST），几十笔加起来会差最后几位，
+# 正好 $1,000 的单不能因此算成没过。
+SPLIT_DUST = Decimal("0.000001")
+
+
+@dataclass
+class _TakerOrder:
+    """一张吃单到现在为止拉到的各笔成交，见 _MatchMonitor._note_fill。"""
+    fills: int = 0
+    total: Decimal = Decimal(0)
+    shares: Decimal = Decimal(0)
+    largest: Decimal = Decimal(0)    # 最大的一笔
+    settled: Decimal = Decimal(0)    # 上一次按整单算到多少：门槛不高于它的接收方，该推的已经推过
+    seen_at: float = 0.0             # 最近一笔拉到的时刻
+    # 成交时间最新的那一笔，卡片用它的时间和交易哈希。只有一笔的单不留：绝大多数单都是，留着白占内存
+    event: Optional[Dict[str, Any]] = None
+    executed: Optional[datetime] = None
+    lag: Optional[float] = None
+    timer: Optional[asyncio.TimerHandle] = None   # 在等它安静下来；None = 没有要推的
+    deadline: float = 0.0
 
 
 async def _sleep_or_stop(stop: asyncio.Event, seconds: float) -> None:
@@ -6499,7 +6595,7 @@ class _MatchMonitor:
         self.last_seen_save = time.monotonic()
         self.heartbeat = dict.fromkeys(
             (
-                "polls", "new", "late", "filtered", "main", "subs",
+                "polls", "new", "late", "filtered", "main", "subs", "split",
                 "chain_logs", "chain_alerts", "chain_unknown", "chain_stale",
             ),
             0,
@@ -6513,6 +6609,9 @@ class _MatchMonitor:
         self.slow_interval_logged = float("-inf")
         self.polls: "set[asyncio.Task[bool]]" = set()
         self.dispatches: "set[asyncio.Task[None]]" = set()
+        # 订单哈希 → 这张单的账，按最近一笔拉到的先后排着
+        self.orders: "OrderedDict[str, _TakerOrder]" = OrderedDict()
+        self.no_hash_logged = False
 
     # ---------- 主流程 ----------
 
@@ -6525,6 +6624,7 @@ class _MatchMonitor:
             await self._tick_loop()
             await self._wind_down()
         finally:
+            self._flush_orders()   # 被取消时；正常收尾在 _wind_down 里已经推完了
             # 正常收尾走到这里时两个集合都已经空了；被取消（收尾超时 / 任务被重启）时把
             # 子任务一并带走。等名字的那些告警在被取消时会先按短地址入队，不会丢。
             leftovers = [*self.polls, *self.dispatches]
@@ -6609,6 +6709,7 @@ class _MatchMonitor:
                 task.cancel()
             if late:
                 await asyncio.gather(*late, return_exceptions=True)
+        self._flush_orders()   # 放在等 seen 写完之前：它推了告警也要落盘
         if self.dispatches:
             await asyncio.gather(*set(self.dispatches), return_exceptions=True)
         # 正在线程池里写的那一次等它写完，再决定要不要补写：线程里的写取消不掉，不等的话
@@ -6826,6 +6927,13 @@ class _MatchMonitor:
         while len(seen) > self.seen_cap:
             seen.popitem(last=False)
 
+        # 决定本轮要不要真发告警：
+        # - 不是第一轮（已经跑过）→ 永远发
+        # - 第一轮 + 有 seen 文件（重启续跑）→ "fresh" 是上次保存后的新单 → 发
+        # - 第一轮 + 无 seen 文件（首次部署 / 状态丢失）→ 默认静默 seed，
+        #   除非显式 ALERT_ON_STARTUP=true 让用户主动选择补推历史
+        should_alert = (not seeding) or cfg.alert_on_startup
+
         # 客户端按 notional value 过滤。门槛取"全局 + 所有订阅者中最低值"，
         # 让每个订阅者都能拿到 ≥ 自己门槛的成交。后续在分发处再按各自门槛二次筛。
         # notional 在这里算一次，随事件一路传到 _dispatch_match，不再重复解析。
@@ -6849,8 +6957,7 @@ class _MatchMonitor:
                 if late:
                     late_n += 1
                     self.perf.late_rows.append(received_mono)
-                if chained and self._chain_handled(ev, received_mono):
-                    continue  # 这笔交易的告警已经由链上通道发过了
+                chain_sent = chained and self._chain_handled(ev, received_mono)
                 try:
                     notional = event_value_usdt(ev, cfg)
                 except Exception:
@@ -6860,6 +6967,17 @@ class _MatchMonitor:
                     continue
                 if notional > 0:
                     health.valued_at = received_mono
+                    if cfg.split_order_wait_sec > 0:
+                        realtime_fill = lag is None or not 0 < cfg.max_alert_age_sec < lag
+                        try:
+                            self._note_fill(
+                                ev, notional, ts, lag, received_mono, min_threshold,
+                                live=should_alert and realtime_fill,
+                            )
+                        except Exception:
+                            LOG.exception("[orders] 按整单算账出错，这一笔只看单笔")
+                if chain_sent:
+                    continue  # 这笔交易的告警已经由链上通道发过了
                 if notional >= min_threshold:
                     fresh.append((ev, notional, lag, late))
         filtered_n = len(fresh)
@@ -6878,13 +6996,6 @@ class _MatchMonitor:
                     stale_n, limit_sec, len(realtime),
                 )
             fresh = realtime
-
-        # 决定本轮要不要真发告警：
-        # - 不是第一轮（已经跑过）→ 永远发
-        # - 第一轮 + 有 seen 文件（重启续跑）→ "fresh" 是上次保存后的新单 → 发
-        # - 第一轮 + 无 seen 文件（首次部署 / 状态丢失）→ 默认静默 seed，
-        #   除非显式 ALERT_ON_STARTUP=true 让用户主动选择补推历史
-        should_alert = (not seeding) or cfg.alert_on_startup
 
         # 每轮统计存进 state.last_iter_stats 便于排障（入队了多少条见日志和心跳）。
         state.last_iter_stats = {
@@ -6969,11 +7080,10 @@ class _MatchMonitor:
         for ev in events:
             board.ingest_live(ev)
 
-    def _min_threshold(self) -> Decimal:
-        """全局阈值和所有订阅者各自的阈值里最低的那个。成交额过了它才值得往下走，
-        到分发时再按每个接收方自己的门槛筛一遍。"""
+    def _thresholds(self) -> Iterable[Decimal]:
+        """所有可能收到告警的接收方的门槛：全局阈值，加上每个订阅者自己的。"""
         state = self.state
-        min_threshold = state.threshold_usdt
+        yield state.threshold_usdt
         for _cid, _info in state.subscribers.items():
             # Telegram 已拒收的订阅者、主频道残留的订阅条目都不会被分发，
             # 不参与拉低门槛
@@ -6981,11 +7091,109 @@ class _MatchMonitor:
                 continue
             try:
                 sub_th = Decimal(str(_info.get("threshold_usdt", "0")))
-                if sub_th > 0 and sub_th < min_threshold:
-                    min_threshold = sub_th
+                if not sub_th > 0:
+                    continue
             except (InvalidOperation, ValueError, TypeError):
                 continue
-        return min_threshold
+            yield sub_th
+
+    def _min_threshold(self) -> Decimal:
+        """这些门槛里最低的那个。成交额过了它才值得往下走，到分发时再按每个接收方自己的门槛筛一遍。"""
+        return min(self._thresholds())
+
+    # ---------- 拆单：按整单合计再看一遍 ----------
+
+    def _note_fill(
+        self,
+        ev: Dict[str, Any],
+        notional: Decimal,
+        executed: Optional[datetime],
+        lag: Optional[float],
+        now: float,
+        min_threshold: Decimal,
+        *,
+        live: bool,
+    ) -> None:
+        """把一笔成交记到它那张单上。一张大单吃掉很多个小挂单时，每一笔都可能过不了门槛，只看单笔
+        就漏了（24 小时里这样的单：$1,000 门槛 209 张，$100 门槛 4867 张）。合计过了线，就等这张单
+        安静下来再按整单推一条；已经收到过单笔告警的接收方不会再收到（见 SplitInfo.over）。
+
+        live=False：首次启动的历史成交、过了告警时效的，只记账，不为它们推。"""
+        taker = ev.get("taker")
+        key = taker.get("hash") if isinstance(taker, dict) else None
+        if not isinstance(taker, dict) or not isinstance(key, str) or not key:
+            if not self.no_hash_logged:
+                self.no_hash_logged = True
+                LOG.warning("[orders] 接口返回的成交不带订单哈希（taker.hash），拆开的单没法合起来算，只看单笔")
+            return
+        orders = self.orders
+        order = orders.get(key)
+        if order is None:
+            while orders and now - next(iter(orders.values())).seen_at > SPLIT_KEEP_SEC:
+                orders.popitem(last=False)
+            order = orders[key] = _TakerOrder()
+        else:
+            orders.move_to_end(key)
+        order.fills += 1
+        order.total += notional
+        order.shares += to_decimal(
+            ev.get("amountFilled") or taker.get("amount"), self.cfg.shares_wei_decimals,
+            wei_floor=SHARES_WEI_FLOOR,
+        )
+        order.largest = max(order.largest, notional)
+        order.seen_at = now
+        if order.fills == 1:
+            return
+        if order.event is None or (
+            executed is not None and (order.executed is None or executed >= order.executed)
+        ):
+            order.event, order.executed, order.lag = ev, executed, lag
+        if not live or order.total.quantize(SPLIT_DUST) < min_threshold:
+            return
+        if order.timer is None:
+            order.deadline = now + SPLIT_MAX_WAIT_SEC
+            # 反正要等，顺便先把名字查好
+            self.predict.start_username_lookups({extract_signer(ev)})
+        else:
+            order.timer.cancel()
+        order.timer = asyncio.get_running_loop().call_later(
+            max(0.0, min(self.cfg.split_order_wait_sec, order.deadline - now)), self._order_quiet, order,
+        )
+
+    def _order_quiet(self, order: _TakerOrder, closing: bool = False) -> None:
+        """一张单安静下来了：整单合计过了谁的门槛、又没有哪一笔单独过，就给谁推一条。
+        之后再有晚到的成交，只推给这一次合计还没过线的接收方，不会给同一个人推两遍。"""
+        order.timer = None
+        try:
+            total = order.total.quantize(SPLIT_DUST)
+            over = max(order.largest, order.settled)
+            order.settled = total
+            if order.event is None or not any(over < th <= total for th in self._thresholds()):
+                return
+            event = {
+                **order.event,
+                "amountFilled": order.shares,
+                "valueUsdt": total,
+                "splitOrder": SplitInfo(fills=order.fills, largest=order.largest, over=over),
+            }
+            batch = [(event, total, AlertTrace(executed_lag=order.lag, seen_at=order.seen_at, source="split"))]
+            info = f"[orders] 一张单拆成 {order.fills} 笔成交，合计 ${total:.2f}，最大一笔 ${order.largest:.2f}"
+            self.heartbeat["split"] += 1
+            if closing:
+                self._dispatch_group(batch, info)   # 要退出了，名字不等了
+            else:
+                self._alert(batch, info)
+            self._request_seen_save()   # 和单笔告警一样立刻落盘，重启后不会再推一遍
+        except Exception:
+            self.perf.health.note_lost()
+            LOG.exception("[orders] 按整单推送出错")
+
+    def _flush_orders(self) -> None:
+        """要停了：还在等安静的那些单不再等，按现在攒到的合计推。"""
+        for order in list(self.orders.values()):
+            if order.timer is not None:
+                order.timer.cancel()
+                self._order_quiet(order, closing=True)
 
     def _log_heartbeat(self, now: float) -> None:
         hb = self.heartbeat
@@ -6994,13 +7202,13 @@ class _MatchMonitor:
         lag = self.perf.summarize(self.perf.feed_lag, span, now)
         LOG.info(
             "[matches] 心跳：近 %.0fs 轮询 %d 次%s，新成交 %d 条%s%s，"
-            "过阈值 %d 条 → 入队 main=%d subs=%d；待发 %d 条%s",
+            "过阈值 %d 条%s → 入队 main=%d subs=%d；待发 %d 条%s",
             span, hb["polls"],
             f"（往返中位 {rtt['p50'] * 1000:.0f}ms）" if rtt else "",
             hb["new"],
             f"（成交→拉到 中位 {lag['p50']:.2f}s）" if lag else "",
             f"，其中 {hb['late']} 条入库晚、排到了第一页后面，靠深拉补到" if hb["late"] else "",
-            hb["filtered"], hb["main"], hb["subs"],
+            hb["filtered"], f"、按整单推 {hb['split']} 张" if hb["split"] else "", hb["main"], hb["subs"],
             self.tg.pending_alerts(),
             self._chain_heartbeat(span, now) if self.feed is not None else "",
         )
@@ -7066,7 +7274,7 @@ class _MatchMonitor:
         round_info: Any,
         name_wait: float = 0.0,
     ) -> None:
-        """round_info 只用来写日志：接口那一轮的统计（元组），或者链上那一批的描述（字符串）。"""
+        """round_info 只用来写日志：接口那一轮的统计（元组），或者一句描述（字符串：链上那一批、按整单推的）。"""
         sent_main = 0
         sent_subs = 0
         worst_lag: Optional[float] = None
@@ -7090,8 +7298,9 @@ class _MatchMonitor:
         self.heartbeat["subs"] += sent_subs
         if isinstance(round_info, str):
             LOG.info(
-                "[chain] %s → 入队 main=%d subs=%d/%d｜出块→读到 %s，等名字 %.0fms",
+                "%s → 入队 main=%d subs=%d/%d｜%s %s，等名字 %.0fms",
                 round_info, sent_main, sent_subs, len(self.state.subscribers),
+                "出块→读到" if group and group[0][2].source == "chain" else "成交→拉到",
                 f"{worst_lag:.2f}s" if worst_lag is not None else "?",
                 name_wait * 1000,
             )
@@ -7305,7 +7514,7 @@ class _MatchMonitor:
         self.seen_dirty = True
         hb["filtered"] += len(batch)
         hb["chain_alerts"] += len(batch)
-        self._alert(batch, f"日志 {len(logs)} 条，过阈值 {len(batch)} 笔(min_th=${min_threshold})")
+        self._alert(batch, f"[chain] 日志 {len(logs)} 条，过阈值 {len(batch)} 笔(min_th=${min_threshold})")
         self._request_seen_save()  # 有告警发出去 → 立刻落盘，重启后接口那边才不会补发一遍
 
     def _chain_pick(

@@ -105,18 +105,33 @@ def env_float(name: str, default: float) -> float:
     return value
 
 
-def parse_user_id_list(raw: str) -> "frozenset[int]":
-    """解析逗号分隔的 Telegram user_id 列表。空字符串/无效项被忽略。"""
-    out: "set[int]" = set()
-    for token in (raw or "").split(","):
-        token = token.strip()
-        if not token:
-            continue
-        try:
-            out.add(int(token))
-        except ValueError:
-            LOG.warning("ALLOWED_USER_IDS 里有非整数项已忽略: %r", token)
-    return frozenset(out)
+def parse_user_id_list(raw: str) -> "Tuple[frozenset[int], Tuple[str, ...]]":
+    """解析管理员的 Telegram 数字 ID，返回 (认出来的 ID, 认不出来的项)。
+
+    逗号、分号、空格、换行、中文标点隔开都行，两边的引号 / 括号去掉。认不出来的（@用户名、群的负数 ID…）
+    单独交出去，由 main() 大声报错：以前只是跳过，写成 "111;222" 就一个都认不出来，名单成了空的，
+    而空名单又等于所有人都是管理员。
+    """
+    ids: "set[int]" = set()
+    bad: List[str] = []
+    for token in re.split(r"[\s,;，；、|]+", raw or ""):
+        token = token.strip("\"'“”‘’「」[](){}<>")
+        if token.isdecimal() and int(token) > 0:
+            ids.add(int(token))
+        elif token:
+            bad.append(token)
+    return frozenset(ids), tuple(bad)
+
+
+def admin_ids_of(cfg: "Config") -> "frozenset[int]":
+    """bot 命令的管理员（能改主频道的阈值 / 暂停 / 屏蔽、摘要间隔、地址别名的人）。
+
+    就是 ALLOWED_USER_IDS；一个能用的 ID 都没有时，告警发到私聊（TG_CHAT_ID 是正数，就是那个人的
+    user_id）的，这个人是唯一的管理员；发到群 / 频道的，谁都不是。绝不会因为没写、写错就人人都是。
+    """
+    if cfg.allowed_user_ids:
+        return cfg.allowed_user_ids
+    return frozenset({int(cfg.tg_chat_id)}) if cfg.tg_chat_id.isdecimal() else frozenset()
 
 
 def parse_rpc_url(raw: str) -> str:
@@ -227,7 +242,7 @@ class Config:
     market_url_template: str
     tx_url_template: str
 
-    # 仅这些 user.id 才能改阈值。空集合 = 沿用旧行为（只看 chat_id）。
+    # ALLOWED_USER_IDS 里认出来的 user_id。bot 命令的管理员看 admin_ids_of，网页看板只认这里的人。
     allowed_user_ids: frozenset
 
     # 默认语言：zh / en。运行期可用 /lang 切换。
@@ -266,6 +281,8 @@ class Config:
     # 钱包显示名缓存的存盘位置（重启后告警卡片和看板马上有名字，不用再一个个查）。
     # 默认跟 SEEN_STATE_PATH 放同一个目录；空 = 不存盘。
     username_state_path: str = ""
+    # ALLOWED_USER_IDS 里认不出来的项（写错了），启动时报错用。
+    bad_user_ids: Tuple[str, ...] = ()
 
     @property
     def threshold_usdt_wei(self) -> int:
@@ -284,6 +301,7 @@ class Config:
         if not chat_id:
             raise RuntimeError("缺少 TG_CHAT_ID。请在 Railway Variables 里填写。")
 
+        admins, bad_admins = parse_user_id_list(os.getenv("ALLOWED_USER_IDS", ""))
         return cls(
             predict_api_base=os.getenv("PREDICT_API_BASE", "https://api.predict.fun").rstrip("/"),
             predict_api_key=os.getenv("PREDICT_API_KEY", "").strip(),
@@ -338,7 +356,7 @@ class Config:
                 "TX_URL_TEMPLATE", "https://bscscan.com/tx/{hash}"
             ).strip(),
 
-            allowed_user_ids=parse_user_id_list(os.getenv("ALLOWED_USER_IDS", "")),
+            allowed_user_ids=admins,
 
             default_lang=(os.getenv("LANG_BOT") or os.getenv("LANG", "zh")).strip().lower() or "zh",
             # 用户链接：默认指向 predict.fun 自家的 portfolio 页（带 ref）。
@@ -371,6 +389,7 @@ class Config:
             board_password=os.getenv("BOARD_PASSWORD", "").strip(),
             board_public_url=board_public_url_from_env(),
             username_state_path=username_state_path_from_env(),
+            bad_user_ids=bad_admins,
         )
 
 
@@ -4201,9 +4220,8 @@ class TelegramBot:
         # 命令可以来自任何 chat（私聊 / 群 / 主告警频道）；回复就地。
         # 主告警频道（cfg.tg_chat_id）只用作告警目的地。
         self._main_chat_id = str(cfg.tg_chat_id)
-        # 写入类命令（改阈值/测试推送/改摘要间隔）只有这些 user_id 能用。
-        # 空集合 = 不限制（兼容老部署，但强烈建议设置 ALLOWED_USER_IDS）。
-        self._admin_user_ids = cfg.allowed_user_ids
+        # 写入类命令（改主频道的阈值 / 暂停 / 屏蔽、测试推送、摘要间隔、地址别名）只有这些 user_id 能用
+        self._admins = admin_ids_of(cfg)
         # /speed 测速：放后台任务里跑（要发好几个探测请求，不能占着命令循环）。
         self._speed_lock = asyncio.Lock()         # 同一时刻只跑一轮探测，免得读数互相干扰
         self._speed_last: Dict[str, float] = {}   # chat → 上次测速的时刻（防连点）
@@ -4213,13 +4231,18 @@ class TelegramBot:
         self._update_locks: Dict[str, List[Any]] = {}
 
     def _is_admin(self, user_id: Any) -> bool:
-        """是否允许执行写操作。空白名单时回退为"所有人都可"（main() 启动时会打 WARNING）。"""
-        if not self._admin_user_ids:
-            return True
+        """是否允许执行写操作（见 admin_ids_of）。"""
         try:
-            return int(user_id) in self._admin_user_ids
+            return int(user_id) in self._admins
         except (TypeError, ValueError):
             return False
+
+    def _admin_only(self, text: str) -> str:
+        """拒绝非管理员时的提示。一个管理员都没有的话，顺带说怎么设，不然部署的人不知道为什么改不了。
+        （按钮的应答最多 200 个字，这里要短。）"""
+        if self._admins:
+            return text
+        return text + "\n还没有管理员：在 Railway 变量 ALLOWED_USER_IDS 里填你的数字 ID（发 /whoami 可查），重新部署后生效。"
 
     def _t(self, chat_id: Any, key: str) -> str:
         """按"这个 chat 自己的语言"取翻译：主频道 = 全局语言，私聊 = 订阅者各自的语言。"""
@@ -4464,7 +4487,7 @@ class TelegramBot:
         ):
             # 主频道：要 admin（改全局）；私聊：用户改自己的（无需 admin）
             if is_main and not is_admin:
-                await self.tg.send("⛔ 仅管理员可改全局阈值。", chat_id=src)
+                await self.tg.send(self._admin_only("⛔ 仅管理员可改全局阈值。"), chat_id=src)
                 return
             await self._set_threshold(text, reply_chat_id=src, target_chat_id=chat_id)
             LOG.info(
@@ -4497,14 +4520,14 @@ class TelegramBot:
         main_chat_admin_cmds = {"/set_match", "/pause", "/resume"}
         if cmd in admin_only_cmds and not is_admin:
             await self.tg.send(
-                f"⛔ 仅管理员可执行此命令。当前 user_id=<code>{user_id}</code>。",
+                self._admin_only(f"⛔ 仅管理员可执行此命令。当前 user_id=<code>{user_id}</code>。"),
                 chat_id=src,
             )
             LOG.warning("非管理员尝试 %s: user=%s id=%s", cmd, user_label, user_id)
             return
         if cmd in main_chat_admin_cmds and is_main and not is_admin:
             await self.tg.send(
-                f"⛔ 仅管理员可在主频道执行此命令。私聊 bot 调你自己的不需要管理员权限。",
+                self._admin_only("⛔ 仅管理员可在主频道执行此命令。私聊 bot 调你自己的不需要管理员权限。"),
                 chat_id=src,
             )
             return
@@ -4533,7 +4556,7 @@ class TelegramBot:
             await self.tg.send(
                 f"你的 Telegram user_id：<code>{user_id}</code>\n"
                 f"用户名：<code>{html.escape(str(user_label))}</code>\n"
-                f"管理员权限：<b>{'✅ 是' if is_admin else '❌ 否'}</b>\n"
+                f"管理员权限：<b>{'✅ 是' if is_admin else self._admin_only('❌ 否')}</b>\n"
                 f"当前 chat 类型：{scope}\n"
                 f"chat 阈值：<b>${fmt_decimal(my_threshold, 2)} USDT</b>",
                 chat_id=src,
@@ -4593,7 +4616,7 @@ class TelegramBot:
         elif cmd == "/subscribers":
             # admin 才能查看订阅列表
             if not is_admin:
-                await self.tg.send("⛔ 仅管理员", chat_id=src)
+                await self.tg.send(self._admin_only("⛔ 仅管理员"), chat_id=src)
                 return
             await self._send_subscriber_list(reply_chat_id=src)
         elif cmd in ("/label", "/unlabel"):
@@ -4601,7 +4624,9 @@ class TelegramBot:
             # 免得陌生人私聊 bot 就能把大户改名成 "SCAM" 或冒充身份。/labels 查看不受限。
             if not is_admin:
                 await self.tg.send(
-                    self._t(chat_id, "label_admin_only_fmt").format(user_id=html.escape(str(user_id))),
+                    self._admin_only(
+                        self._t(chat_id, "label_admin_only_fmt").format(user_id=html.escape(str(user_id))),
+                    ),
                     chat_id=src,
                 )
                 LOG.warning("非管理员尝试 %s: user=%s id=%s", cmd, user_label, user_id)
@@ -4713,7 +4738,7 @@ class TelegramBot:
         # 测试推送：仅 admin
         if data == "test":
             if not self._is_admin(user_id):
-                await self.tg.answer_callback_query(cb_id, "⛔ admin only")
+                await self.tg.answer_callback_query(cb_id, self._admin_only("⛔ admin only"))
                 return
             await self.tg.answer_callback_query(cb_id, "✓")
             await self._send_test_alert(reply_chat_id=src)
@@ -4743,7 +4768,7 @@ class TelegramBot:
         if data.startswith("dfreq:set:"):
             # 全局设置 → 任意 chat 改都需要 admin（保持跟 /set_summary 一致）
             if not self._is_admin(user_id):
-                await self.tg.answer_callback_query(cb_id, "⛔ 仅管理员可改汇总频率")
+                await self.tg.answer_callback_query(cb_id, self._admin_only("⛔ 仅管理员可改汇总频率"))
                 return
             try:
                 secs = int(data.split(":", 2)[2])
@@ -4782,7 +4807,7 @@ class TelegramBot:
         # 切换交易者展示模式：主频道改全局（要 admin），DM 改自己（不要 admin）
         if data == "namedisp:toggle":
             if is_main and not self._is_admin(user_id):
-                await self.tg.answer_callback_query(cb_id, "⛔ 仅管理员可改全局显示")
+                await self.tg.answer_callback_query(cb_id, self._admin_only("⛔ 仅管理员可改全局显示"))
                 return
             cur = self.state.get_name_display_for(chat_id)
             new_mode = "addr" if cur == "name" else "name"
@@ -4802,7 +4827,7 @@ class TelegramBot:
         # 暂停 / 恢复推送：主频道改全局（要 admin），DM 改自己（不要 admin）
         if data == "pause:toggle":
             if is_main and not self._is_admin(user_id):
-                await self.tg.answer_callback_query(cb_id, "⛔ 仅管理员可暂停全局推送")
+                await self.tg.answer_callback_query(cb_id, self._admin_only("⛔ 仅管理员可暂停全局推送"))
                 return
             cur = self.state.is_paused_for(chat_id)
             self.state.set_paused_for(chat_id, not cur)
@@ -4847,7 +4872,7 @@ class TelegramBot:
         if data == "blk:clear":
             # 主频道清空全局屏蔽要 admin；DM 清自己的不需要
             if is_main and not self._is_admin(user_id):
-                await self.tg.answer_callback_query(cb_id, "⛔ 仅管理员可改全局屏蔽")
+                await self.tg.answer_callback_query(cb_id, self._admin_only("⛔ 仅管理员可改全局屏蔽"))
                 return
             self.state.clear_blocked_for(chat_id)
             self.state.persist()
@@ -4863,7 +4888,7 @@ class TelegramBot:
         if data.startswith("ublk:"):
             # 从列表里取消屏蔽某市场
             if is_main and not self._is_admin(user_id):
-                await self.tg.answer_callback_query(cb_id, "⛔ 仅管理员可改全局屏蔽")
+                await self.tg.answer_callback_query(cb_id, self._admin_only("⛔ 仅管理员可改全局屏蔽"))
                 return
             token = data.split(":", 1)[1]
             self.state.unblock_token_for(chat_id, token)
@@ -4880,7 +4905,7 @@ class TelegramBot:
         if data.startswith("blk:"):
             # 巨鲸卡片上的「屏蔽 / 取消屏蔽该市场」开关
             if is_main and not self._is_admin(user_id):
-                await self.tg.answer_callback_query(cb_id, "⛔ 仅管理员可改全局屏蔽")
+                await self.tg.answer_callback_query(cb_id, self._admin_only("⛔ 仅管理员可改全局屏蔽"))
                 return
             token = data.split(":", 1)[1]
             if self.state.is_token_blocked_for(chat_id, token):
@@ -4919,7 +4944,7 @@ class TelegramBot:
                 "非管理员尝试改全局阈值（callback）user=%s id=%s data=%r",
                 user_label, user_id, data,
             )
-            await self.tg.answer_callback_query(cb_id, "⛔ 仅管理员可改全局阈值")
+            await self.tg.answer_callback_query(cb_id, self._admin_only("⛔ 仅管理员可改全局阈值"))
             return
 
         if data == "custom:match":
@@ -4966,12 +4991,9 @@ class TelegramBot:
     # ---------- /board 盈亏榜 ----------
 
     def _is_board_admin(self, user_id: Any) -> bool:
-        """网页看板的管理员：必须在 ALLOWED_USER_IDS 里。和 _is_admin 不同，名单为空时谁都不算
-        （空名单下 bot 命令谁都能用，是为了兼容老部署；网页里有全站的盈亏和异常地址，不能这样放开）。"""
-        if not self._admin_user_ids:
-            return False
+        """网页看板的管理员：必须明写在 ALLOWED_USER_IDS 里（bot 命令的管理员见 admin_ids_of）。"""
         try:
-            return int(user_id) in self._admin_user_ids
+            return int(user_id) in self.cfg.allowed_user_ids
         except (TypeError, ValueError):
             return False
 
@@ -5010,8 +5032,9 @@ class TelegramBot:
                 text += "\n\n" + self._t(chat_id, "board_login").format(
                     url=html.escape(url, quote=True), home=html.escape(self.cfg.board_public_url))
                 LOG.info("[board] 给管理员 %s 发了网页登录链接", user_id)
-        elif not self._admin_user_ids and self._is_admin(user_id) and private:
-            # 没设管理员名单（老部署）：开了密码登录就给网址，没开就告诉能用命令的人怎么开网页
+        elif not self.cfg.allowed_user_ids and private and (self._is_admin(user_id) or not self._admins):
+            # 没设管理员名单：开了密码登录就给网址，没开就说怎么开网页。一个管理员都没有时谁问都说，
+            # 不然部署的人自己也看不到
             if not self.board_password_on:
                 text += "\n\n" + self._t(chat_id, "board_need_admins")
             elif self.cfg.board_public_url:
@@ -7323,6 +7346,27 @@ def _make_board(
     return board, server
 
 
+def _log_admins(cfg: Config) -> None:
+    """启动时说清楚谁是管理员；名单写错、或者一个管理员都没有，大声报错（bot 照常跑，告警不受影响）。"""
+    if cfg.bad_user_ids:
+        LOG.error(
+            "⚠️ ALLOWED_USER_IDS 里有 %d 项认不出来，已忽略：%s。要填 Telegram 的数字 user_id"
+            "（私聊 bot 发 /whoami 可查），多个用逗号隔开，不能填 @用户名 或群的 ID。",
+            len(cfg.bad_user_ids),
+            "、".join(repr(x if len(x) <= 16 else x[:12] + "…") for x in cfg.bad_user_ids[:5]),
+        )
+    admins = admin_ids_of(cfg)
+    if not admins:
+        LOG.error(
+            "⚠️ 还没有管理员：主频道的阈值 / 暂停 / 屏蔽、摘要间隔、地址别名现在谁都改不了。"
+            "在 Railway Variables 里设 ALLOWED_USER_IDS（管理员的 Telegram 数字 ID，多个用逗号隔开），重新部署后生效。"
+        )
+    elif not cfg.allowed_user_ids:
+        LOG.warning("ALLOWED_USER_IDS 里没有能用的 ID：告警发到私聊（TG_CHAT_ID），就只有这个人是管理员")
+    else:
+        LOG.info("管理员 %d 个（ALLOWED_USER_IDS）", len(admins))
+
+
 async def main() -> None:
     # 先读 .env、配好日志，再加载 Config / RuntimeState：LOG_LEVEL 可能就写在 .env 里；
     # 而加载阶段打的 INFO 日志（从磁盘恢复了哪些订阅者、各自阈值多少）在 basicConfig
@@ -7340,14 +7384,7 @@ async def main() -> None:
 
     cfg = Config.from_env()
     state = RuntimeState.from_config(cfg)
-    if not cfg.allowed_user_ids:
-        # 兼容老部署：名单为空时仍然人人都算管理员，但这意味着任何人私聊 bot 都能改全局阈值、
-        # 摘要频率、地址别名（别名会显示在主频道告警卡片上）。启动时大声提醒一次。
-        LOG.warning(
-            "⚠️ ALLOWED_USER_IDS 没有设置：所有人都被当成管理员，任何人都能改全局阈值 / 摘要间隔 / "
-            "地址别名。强烈建议在 Railway Variables 里填上管理员的 Telegram 数字 ID（逗号分隔，"
-            "私聊 bot 发 /whoami 可查）。"
-        )
+    _log_admins(cfg)
 
     LOG.info(
         "启动配置: threshold=%s poll=%ss subscribers=%d",

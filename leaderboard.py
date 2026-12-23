@@ -4296,14 +4296,11 @@ class Board:
         return round(bid, 4) if bid is not None else (round(ask, 4) if ask is not None else None)
 
     @staticmethod
-    def _pick_default_market(markets: List[Dict[str, Any]], preferred_id: Optional[int]) -> Optional[Dict[str, Any]]:
+    def _pick_default_market(markets: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """没点名要哪个盘口时，默认看哪个（赛事先看胜负盘）。点名了的不能走这里，见 _resolve_market_query。"""
         valid = [m for m in markets if isinstance(m, dict) and m.get("id") is not None]
         if not valid:
             return None
-        if preferred_id is not None:
-            for m in valid:
-                if int(m["id"]) == preferred_id:
-                    return m
         visible = [m for m in valid if m.get("isVisible", True)] or valid
         for m in visible:
             if str(m.get("marketType") or "").upper() == "SPORTS_MONEYLINE":
@@ -4443,7 +4440,7 @@ class Board:
             data = (resp.json() or {}).get("data")
         except (ValueError, AttributeError):
             return None, "接口返回的不是合法 JSON"
-        if not isinstance(data, dict) or data.get("id") is None:
+        if not isinstance(data, dict) or str(data.get("id")) != str(mid):
             return None, f"未找到市场 #{mid}"
         self._market_detail_404_cache.pop(mid, None)
         self._cache_lru(self._market_detail_cache, mid, (time.time(), data), 128)
@@ -4635,16 +4632,15 @@ class Board:
                     return None, None, err
             else:
                 cat_mkts = cat.get("markets") or []
-                pre_mid: Optional[int] = None
-                if want_mid is not None:
-                    pre_mid = want_mid
-                else:
-                    pre_pick = self._pick_default_market(cat_mkts, None)
+                pre_mid = want_mid
+                if pre_mid is None:
+                    pre_pick = self._pick_default_market(cat_mkts)
                     if pre_pick is not None:
                         pre_mid = int(pre_pick["id"])
                 pre_detail: Optional[Dict[str, Any]] = None
+                pre_err = ""
                 if pre_mid is not None:
-                    (parent_cat, all_cats), (pre_detail, _) = await asyncio.gather(
+                    (parent_cat, all_cats), (pre_detail, pre_err) = await asyncio.gather(
                         self._fetch_sports_siblings(cat, refresh=refresh),
                         self._fetch_market_detail(pre_mid, refresh=refresh),
                     )
@@ -4660,49 +4656,35 @@ class Board:
                                 seen_mids.add(imid)
                                 merged_mkts.append(item)
                 if want_mid is not None:
-                    chosen = self._pick_default_market(merged_mkts, want_mid)
-                else:
-                    chosen = self._pick_default_market(cat_mkts or merged_mkts, None)
-                if chosen is None:
-                    return None, None, "该页面下没有可分析的子市场"
-                chosen_id = int(chosen["id"])
-                if pre_detail is not None and int(pre_detail.get("id") or 0) == chosen_id:
+                    # 点名要的盘口：给不了就报错，绝不换成别的。它所在的子分类（让分、大小球……）没查到时，
+                    # 列表里就没有它，以前会落到默认的胜负盘上，页面还当成查成功了
                     mkt = pre_detail
+                    if mkt is None:
+                        mkt = next((m for m in merged_mkts if int(m["id"]) == want_mid), None)
+                    if mkt is None:
+                        return None, None, pre_err or f"未找到市场 #{want_mid}"
+                    own = str(mkt.get("categorySlug") or "").strip()
+                    if want_mid not in seen_mids and own and (
+                        _parent_slug_of_cat({"slug": own}).lower() != _parent_slug_of_cat(parent_cat or cat).lower()
+                    ):
+                        kind = "id"          # 盘口不属于链接里的那场：以点名的盘口为准，按它自己那场来
                 else:
-                    detail, _ = await self._fetch_market_detail(chosen_id, refresh=refresh)
-                    mkt = detail if detail is not None else chosen
+                    chosen = self._pick_default_market(cat_mkts or merged_mkts)
+                    if chosen is None:
+                        return None, None, "该页面下没有可分析的子市场"
+                    mkt = pre_detail
+                    if mkt is None or int(mkt["id"]) != int(chosen["id"]):
+                        mkt = (await self._fetch_market_detail(int(chosen["id"]), refresh=refresh))[0] or chosen
         if kind != "slug":
-            mkt, err = await self._fetch_market_detail(int(val), refresh=refresh)
+            mkt, err = await self._fetch_market_detail(want_mid or int(val), refresh=refresh)
             if mkt is None:
                 return None, None, err or "未找到该市场"
+            cat, parent_cat, all_cats = None, None, []
             cslug = str(mkt.get("categorySlug") or "").strip()
             if cslug:
                 cat, _ = await self._fetch_category_data(cslug, refresh=refresh)
                 if cat is not None:
-                    if want_mid is not None and int(mkt["id"]) != want_mid:
-                        (parent_cat, all_cats), (pre_detail2, _) = await asyncio.gather(
-                            self._fetch_sports_siblings(cat, refresh=refresh),
-                            self._fetch_market_detail(want_mid, refresh=refresh),
-                        )
-                        merged_mkts = []
-                        seen_mids = set()
-                        for c_obj in all_cats:
-                            for item in (c_obj.get("markets") or []):
-                                if isinstance(item, dict) and item.get("id") is not None:
-                                    imid = int(item["id"])
-                                    if imid not in seen_mids:
-                                        seen_mids.add(imid)
-                                        merged_mkts.append(item)
-                        chosen = self._pick_default_market(merged_mkts, want_mid)
-                        if chosen is not None:
-                            chosen_id = int(chosen["id"])
-                            if pre_detail2 is not None and int(pre_detail2.get("id") or 0) == chosen_id:
-                                mkt = pre_detail2
-                            else:
-                                detail, _ = await self._fetch_market_detail(chosen_id, refresh=refresh)
-                                mkt = detail if detail is not None else chosen
-                    else:
-                        parent_cat, all_cats = await self._fetch_sports_siblings(cat, refresh=refresh)
+                    parent_cat, all_cats = await self._fetch_sports_siblings(cat, refresh=refresh)
 
         assert mkt is not None
         mid = int(mkt["id"])

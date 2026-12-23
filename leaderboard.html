@@ -2764,6 +2764,7 @@ details.table-view tr:hover { background: transparent; }
     state.mrefreshWanted = true;
     state.mrefreshKey = state.mq + '|' + state.mmid;
     state.mrefreshBase = (state.mdata && state.mdata.fetched_at) || 0;
+    state.mrefreshPrev = (state.mdata && state.mdata.state === 'done') ? state.mdata : null;
     renderHoldersBar(state.mdata);
     loadMarket(true);
   }
@@ -4800,6 +4801,10 @@ details.table-view tr:hover { background: transparent; }
     if (refresh || state.mrefreshWanted) query.refresh = '1';
     api('/api/market_holders', query).then(function (d) {
       if (seq !== state.mseq || state.view !== 'market') return;
+      if (query.market_id && d.market && d.market.id && +d.market.id !== +query.market_id) {
+        // 点的是这个盘口，回来的是另一个：不能拿来显示，持有者和「领先」全是别的盘口的
+        d = { state: 'error', error: '没拿到你选的盘口，请重试', query: d.query, tz: d.tz };
+      }
       state.mretry = 0;
       var prevData = state.mdata;
       var wasPending = !!state.mpfPending;
@@ -4818,6 +4823,16 @@ details.table-view tr:hover { background: transparent; }
         return;
       }
       if (d.state === 'error') state.mpfToastOnDone = false;
+      var before = state.mrefreshPrev;
+      if (d.state === 'done' || d.state === 'error') state.mrefreshPrev = null;
+      if (d.state === 'error' && before && state.mrefreshKey === state.mq + '|' + state.mmid) {
+        // 刷新没成功（盘口查不到，或者查到一半出错）：留着刷新前的结果，说清楚就行，不把整页清掉
+        state.mrefreshWanted = false;
+        state.mdata = before;
+        state.merror = '这次没刷新成功（' + d.error + '），下面还是刷新前的数据';
+        renderMarket(before);
+        return;
+      }
       // 回了 running：新一轮已经开始，之后不能再带 refresh（带了会把这一轮取消重来）；回 busy 是还没轮到，
       // 下一次接着带；直接回了结果（done / error）就到此为止
       if (d.state !== 'busy') state.mrefreshWanted = false;

@@ -485,7 +485,7 @@ def _wash_round_trips(legs: List[Tuple[float, int, str, str, float, float]]) -> 
 
 
 def wash_flag(w: Dict[str, Any]) -> Optional[Dict[str, str]]:
-    """查地址的对倒结论。w = profile_matches 返回的 "wash"。对手带上看板记的账（partners[i]["board"]，
+    """查地址的对倒结论。w = WalletProfile.result 返回的 "wash"。对手带上看板记的账（partners[i]["board"]，
     对手自己的成交里对倒占多少）以后，才分得清"互相对倒"和"对着做市商来回做短线"。"""
     if w["total"] < WASH_MIN_VOL or w["share"] < WASH_SHARE:
         return None
@@ -514,229 +514,299 @@ def wash_flag(w: Dict[str, Any]) -> Optional[Dict[str, str]]:
             "detail": detail + "。看板上没有对手今天和昨天的账，分不清是互相对倒还是对着做市商来回做短线"}
 
 
-def profile_matches(wallet: str, rows: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
+def _went_short(steps: List[Tuple[float, str, float]]) -> bool:
+    """按时间先后累计份额（成交时间只精确到秒，同一秒的合在一起看），有没有哪一刻卖出的比看得到的买进多。"""
+    net: Dict[str, float] = {}
+    steps = sorted(steps, key=lambda x: x[0])
+    for i, (ts, token, d) in enumerate(steps):
+        net[token] = net.get(token, 0.0) + d
+        if (i + 1 == len(steps) or steps[i + 1][0] != ts) and min(net.values()) < -0.01:
+            return True
+    return False
+
+
+class WalletProfile:
     """一个钱包最近的成交（/v1/orders/matches?signerAddress= 的原始记录）→ 逐个市场的账和异常特征。
+    先 add 记账，再 result 出结果；中间可以看 need、补查更早的成交再 add，每笔成交只解析一次。
 
-    结算结果直接用成交记录里各选项的状态（WON / LOST）：拉的时候已经结算的市场才有。"""
-    wallet = wallet.lower()
-    markets: Dict[int, Dict[str, Any]] = {}
-    counter: Dict[str, float] = {}
-    counter_disp: Dict[str, str] = {}
-    taker_fills: List[Tuple[int, float]] = []
-    wash_legs: List[Tuple[float, int, str, str, float, float]] = []
-    wash_disp: Dict[str, str] = {}
-    self_wash = 0.0
-    vol = taker_vol = 0.0
-    n = 0
-    seen: "set[str]" = set()
-    first_ts = last_ts = None
-    for ev in rows:
-        if not isinstance(ev, dict):
-            continue
-        key = row_key(ev)
-        if key:
-            if key in seen:
+    结算结果直接用成交记录里各选项的状态（WON / LOST）：拉的时候已经结算的市场才有。
+
+    窗口之前就有的仓位，只看窗口里的成交会把盈亏算反（0.40 买的在窗口里 0.90 卖掉，该方赢了：现金 +0.90、
+    份额 -1，算出来是亏）。所以早于窗口建的市场要把更早的买卖补回来（add(earlier=True)）；补不到、又看得出
+    卖出的比买进的多的，成本不知道，标 partial，不算盈亏和胜负。历史全的市场里卖得多是拆分了份额再卖的，
+    公式本来就对，照算。"""
+
+    def __init__(self, wallet: str) -> None:
+        self.wallet = wallet.lower()
+        self.markets: Dict[int, Dict[str, Any]] = {}
+        self.counter: Dict[str, float] = {}
+        self.counter_disp: Dict[str, str] = {}
+        self.taker_fills: List[Tuple[int, float]] = []
+        self.wash_legs: List[Tuple[float, int, str, str, float, float]] = []
+        self.wash_disp: Dict[str, str] = {}
+        self.self_wash = self.vol = self.taker_vol = 0.0
+        self.n = 0
+        self.seen: "set[str]" = set()
+        self.first_ts: Optional[float] = None
+        self.last_ts: Optional[float] = None
+
+    @staticmethod
+    def _leg(x: Dict[str, Any], ts: float, fill: Fill, is_taker: bool) -> None:
+        """一腿记进这个市场的账：现金、份额、买入均价、提前多久。"""
+        _, _, token, d_shares, d_cash, v = fill
+        x["cash"] += d_cash
+        x["shares"][token] = x["shares"].get(token, 0.0) + d_shares
+        x["steps"].append((ts, token, d_shares))
+        if d_shares > 0:
+            b = x["buy"].setdefault(token, [0.0, 0.0])
+            b[0] += d_shares
+            b[1] += v
+            if is_taker and x["window"]:
+                lead = x["window"][0] - ts
+                x["lead"] = lead if x["lead"] is None else max(x["lead"], lead)
+
+    def _incomplete(self, known_from: float, full: Iterable[int]) -> List[Tuple[bool, float, int]]:
+        """已结算、但 known_from 之前可能还有没看到的买卖的市场：(看得出缺成本, 成交额, 市场)。"""
+        full = set(full)
+        return [(_went_short(x["steps"]), x["vol"], mid) for mid, x in self.markets.items()
+                if x["created"] < known_from and mid not in full and "WON" in x["status"].values()]
+
+    def need(self, known_from: float) -> List[int]:
+        """该去补查的市场：看得出缺成本的在前，成交额大的在前。"""
+        return [mid for short, vol, mid in sorted(self._incomplete(known_from, ()), reverse=True)]
+
+    def add(self, rows: Iterable[Dict[str, Any]], earlier: bool = False) -> None:
+        """记账。earlier：窗口之前的成交，只用来补已有市场的成本，不算进笔数、成交额、下单节奏和对倒。"""
+        wallet, markets, seen = self.wallet, self.markets, self.seen
+        counter, counter_disp = self.counter, self.counter_disp
+        taker_fills, wash_legs, wash_disp = self.taker_fills, self.wash_legs, self.wash_disp
+        for ev in rows:
+            if not isinstance(ev, dict):
                 continue
-            seen.add(key)
-        ts = epoch_of(ev.get("executedAt"))
-        market = ev.get("market") if isinstance(ev.get("market"), dict) else None
-        fills = match_fills(ev)
-        if ts is None or market is None or market.get("id") is None or fills is None:
-            continue
-        mine = [i for i, f in enumerate(fills) if f[0] == wallet]
-        if not mine:
-            continue
-        n += 1
-        first_ts = ts if first_ts is None else min(first_ts, ts)
-        last_ts = ts if last_ts is None else max(last_ts, ts)
-        mid = int(market["id"])
-        x = markets.get(mid)
-        if x is None:
-            group, sub, _ = classify_market(market)
-            x = markets[mid] = {
-                "title": _clean_title(market), "slug": str(market.get("categorySlug") or ""),
-                "window": series_window(market), "group": group, "sub": sub or GROUP_NAMES.get(group, "其它"),
-                "cash": 0.0, "shares": {}, "names": {}, "status": {}, "vol": 0.0, "first": ts, "last": ts,
-                "buy": {}, "lead": None, "taker": 0, "maker": 0, "self": 0.0,
-            }
-        # 结算状态只认市场对象里的（两个选项都有）。不能拿这个钱包自己那一腿的状态凑：只买了输的那边的
-        # 市场会看不到"WON"，被当成没结算，名单里就只剩赢的了
-        outcomes = [o for o in (market.get("outcomes") or []) if isinstance(o, dict) and _token_of(o)]
-        if outcomes and all(o.get("status") for o in outcomes):
-            x["status"] = {_token_of(o): str(o["status"]).upper() for o in outcomes}
-        for o in outcomes:
-            x["names"][_token_of(o)] = str(o.get("name") or "")
-        x["first"], x["last"] = min(x["first"], ts), max(x["last"], ts)
-        makers = ev.get("makers") if isinstance(ev.get("makers"), list) else []
-        taker = ev.get("taker") if isinstance(ev.get("taker"), dict) else {}
-        parts = [*makers, taker]            # 和 match_fills 的顺序一样：挂单方…，吃单方
-        taker_at = len(fills) - 1
-        for i in mine:
-            _, _, token, d_shares, d_cash, v = fills[i]
-            outcome = parts[i].get("outcome") if isinstance(parts[i].get("outcome"), dict) else {}
-            if outcome.get("name") and token not in x["names"]:
-                x["names"][token] = str(outcome["name"])
-            x["cash"] += d_cash
-            x["shares"][token] = x["shares"].get(token, 0.0) + d_shares
-            x["vol"] += v
-            vol += v
-            if d_shares > 0:
-                b = x["buy"].setdefault(token, [0.0, 0.0])
-                b[0] += d_shares
-                b[1] += v
-            if i == taker_at:
-                x["taker"] += 1
-                taker_vol += v
-                taker_fills.append((mid, ts))
-                if d_shares > 0 and x["window"]:
-                    lead = x["window"][0] - ts
-                    x["lead"] = lead if x["lead"] is None else max(x["lead"], lead)
-                for mk in makers:
-                    other = str(mk.get("signer") or "")
-                    if other and other.lower() != wallet:
-                        counter[other.lower()] = counter.get(other.lower(), 0.0) + num(mk.get("amount")) * num(mk.get("price"))
-                        counter_disp[other.lower()] = other
-            else:
-                x["maker"] += 1
-                other = str(taker.get("signer") or "")
-                if other and other.lower() != wallet:
-                    counter[other.lower()] = counter.get(other.lower(), 0.0) + v
-                    counter_disp[other.lower()] = other
-        # 对倒的腿：吃单方和每个挂单方之间，只看和这个钱包有关的（同 Board._wash_legs）
-        t_wallet, t_disp, t_token, t_d, _, _ = fills[taker_at]
-        if taker_at >= 1 and t_wallet and t_token:
-            for j in range(taker_at):
-                mk_wallet, mk_disp, mk_token, mk_d, _, mk_vol = fills[j]
-                shares = abs(mk_d)
-                if shares <= 0.0 or not mk_wallet or wallet not in (mk_wallet, t_wallet):
+            key = row_key(ev)
+            if key:
+                if key in seen:
                     continue
-                t_cash = mk_vol if mk_token == t_token else max(0.0, shares - mk_vol)
-                if mk_wallet == t_wallet:
-                    self_wash += t_cash + mk_vol
-                    x["self"] += t_cash + mk_vol
-                elif mk_wallet == wallet:
-                    wash_legs.append((ts, mid, t_wallet, mk_token, mk_d, mk_vol))
-                    wash_disp[t_wallet] = t_disp
+                seen.add(key)
+            ts = epoch_of(ev.get("executedAt"))
+            market = ev.get("market") if isinstance(ev.get("market"), dict) else None
+            fills = match_fills(ev)
+            if ts is None or market is None or market.get("id") is None or fills is None:
+                continue
+            mine = [i for i, f in enumerate(fills) if f[0] == wallet]
+            if not mine:
+                continue
+            mid = int(market["id"])
+            x = markets.get(mid)
+            if earlier:
+                if x is not None:
+                    for i in mine:
+                        self._leg(x, ts, fills[i], i == len(fills) - 1)
+                continue
+            self.n += 1
+            self.first_ts = ts if self.first_ts is None else min(self.first_ts, ts)
+            self.last_ts = ts if self.last_ts is None else max(self.last_ts, ts)
+            if x is None:
+                group, sub, _ = classify_market(market)
+                x = markets[mid] = {
+                    "title": _clean_title(market), "slug": str(market.get("categorySlug") or ""),
+                    "window": series_window(market), "group": group, "sub": sub or GROUP_NAMES.get(group, "其它"),
+                    "cash": 0.0, "shares": {}, "names": {}, "status": {}, "vol": 0.0, "first": ts, "last": ts,
+                    "buy": {}, "lead": None, "taker": 0, "maker": 0, "self": 0.0, "steps": [],
+                    "created": epoch_of(market.get("createdAt")) or 0.0,
+                }
+            # 结算状态只认市场对象里的（两个选项都有）。不能拿这个钱包自己那一腿的状态凑：只买了输的那边的
+            # 市场会看不到"WON"，被当成没结算，名单里就只剩赢的了
+            outcomes = [o for o in (market.get("outcomes") or []) if isinstance(o, dict) and _token_of(o)]
+            if outcomes and all(o.get("status") for o in outcomes):
+                x["status"] = {_token_of(o): str(o["status"]).upper() for o in outcomes}
+            for o in outcomes:
+                x["names"][_token_of(o)] = str(o.get("name") or "")
+            x["first"], x["last"] = min(x["first"], ts), max(x["last"], ts)
+            makers = ev.get("makers") if isinstance(ev.get("makers"), list) else []
+            taker = ev.get("taker") if isinstance(ev.get("taker"), dict) else {}
+            parts = [*makers, taker]            # 和 match_fills 的顺序一样：挂单方…，吃单方
+            taker_at = len(fills) - 1
+            for i in mine:
+                token, v = fills[i][2], fills[i][5]
+                outcome = parts[i].get("outcome") if isinstance(parts[i].get("outcome"), dict) else {}
+                if outcome.get("name") and token not in x["names"]:
+                    x["names"][token] = str(outcome["name"])
+                self._leg(x, ts, fills[i], i == taker_at)
+                x["vol"] += v
+                self.vol += v
+                if i == taker_at:
+                    x["taker"] += 1
+                    self.taker_vol += v
+                    taker_fills.append((mid, ts))
+                    for mk in makers:
+                        other = str(mk.get("signer") or "")
+                        if other and other.lower() != wallet:
+                            counter[other.lower()] = counter.get(other.lower(), 0.0) + num(mk.get("amount")) * num(mk.get("price"))
+                            counter_disp[other.lower()] = other
                 else:
-                    wash_legs.append((ts, mid, mk_wallet, t_token, shares if t_d > 0 else -shares, t_cash))
-                    wash_disp[mk_wallet] = mk_disp
+                    x["maker"] += 1
+                    other = str(taker.get("signer") or "")
+                    if other and other.lower() != wallet:
+                        counter[other.lower()] = counter.get(other.lower(), 0.0) + v
+                        counter_disp[other.lower()] = other
+            # 对倒的腿：吃单方和每个挂单方之间，只看和这个钱包有关的（同 Board._wash_legs）
+            t_wallet, t_disp, t_token, t_d, _, _ = fills[taker_at]
+            if taker_at >= 1 and t_wallet and t_token:
+                for j in range(taker_at):
+                    mk_wallet, mk_disp, mk_token, mk_d, _, mk_vol = fills[j]
+                    shares = abs(mk_d)
+                    if shares <= 0.0 or not mk_wallet or wallet not in (mk_wallet, t_wallet):
+                        continue
+                    t_cash = mk_vol if mk_token == t_token else max(0.0, shares - mk_vol)
+                    if mk_wallet == t_wallet:
+                        self.self_wash += t_cash + mk_vol
+                        x["self"] += t_cash + mk_vol
+                    elif mk_wallet == wallet:
+                        wash_legs.append((ts, mid, t_wallet, mk_token, mk_d, mk_vol))
+                        wash_disp[t_wallet] = t_disp
+                    else:
+                        wash_legs.append((ts, mid, mk_wallet, t_token, shares if t_d > 0 else -shares, t_cash))
+                        wash_disp[mk_wallet] = mk_disp
 
-    w_part, w_market = _wash_round_trips(wash_legs)
-    pair_wash = sum((p[0] for p in w_part.values()), 0.0)
-    wash_total = pair_wash + self_wash
-    cycles = [c for p in w_part.values() for c in p[2]]
-    wash = {
-        "total": round(wash_total, 2), "share": round(min(1.0, wash_total / vol), 4) if vol > 0 else 0.0,
-        "self": round(self_wash, 2), "pairs": round(pair_wash, 2), "trips": sum(p[1] for p in w_part.values()),
-        "cycle_sec": round(_median(cycles)) if cycles else None, "partner_count": len(w_part),
-        "rules": {"share": WASH_SHARE, "min_vol": WASH_MIN_VOL},
-        "markets": sum(1 for mid, x in markets.items() if w_market.get(mid, 0.0) + x["self"] > 0.0),
-        "partners": [{"addr": wash_disp.get(q, q), "wash": round(p[0], 2), "trips": p[1], "cycle_sec": round(_median(p[2])),
-                      "markets": len(p[3]), "share": round(p[0] / pair_wash, 4) if pair_wash > 0 else 0.0}
-                     for q, p in sorted(w_part.items(), key=lambda kv: -kv[1][0])[:WASH_PARTNERS_SHOW]],
-    }
+    def result(self, known_from: float = 0.0, full: Iterable[int] = ()) -> Dict[str, Any]:
+        """known_from：从这个时刻起的成交是全的（0 = 历史是全的）；full：单独把历史查全了的市场。"""
+        markets, counter, counter_disp = self.markets, self.counter, self.counter_disp
+        taker_fills, wash_legs, wash_disp = self.taker_fills, self.wash_legs, self.wash_disp
+        n, vol, taker_vol, self_wash = self.n, self.vol, self.taker_vol, self.self_wash
+        first_ts, last_ts = self.first_ts, self.last_ts
+        w_part, w_market = _wash_round_trips(wash_legs)
+        pair_wash = sum((p[0] for p in w_part.values()), 0.0)
+        wash_total = pair_wash + self_wash
+        cycles = [c for p in w_part.values() for c in p[2]]
+        wash = {
+            "total": round(wash_total, 2), "share": round(min(1.0, wash_total / vol), 4) if vol > 0 else 0.0,
+            "self": round(self_wash, 2), "pairs": round(pair_wash, 2), "trips": sum(p[1] for p in w_part.values()),
+            "cycle_sec": round(_median(cycles)) if cycles else None, "partner_count": len(w_part),
+            "rules": {"share": WASH_SHARE, "min_vol": WASH_MIN_VOL},
+            "markets": sum(1 for mid, x in markets.items() if w_market.get(mid, 0.0) + x["self"] > 0.0),
+            "partners": [{"addr": wash_disp.get(q, q), "wash": round(p[0], 2), "trips": p[1], "cycle_sec": round(_median(p[2])),
+                          "markets": len(p[3]), "share": round(p[0] / pair_wash, 4) if pair_wash > 0 else 0.0}
+                         for q, p in sorted(w_part.items(), key=lambda kv: -kv[1][0])[:WASH_PARTNERS_SHOW]],
+        }
 
-    # 逐个市场结账
-    windows: List[Dict[str, Any]] = []
-    wins = losses = 0
-    pnl = 0.0
-    early_leads: List[float] = []
-    e_n = e_rn = e_rw = 0
-    e_pnl = e_p = e_cost = e_sh = 0.0
-    series_vol: Dict[str, float] = {}
-    for mid, x in markets.items():
-        series_vol[x["sub"]] = series_vol.get(x["sub"], 0.0) + x["vol"]
-        won = [t for t, st in x["status"].items() if st == "WON"]
-        result: Optional[float] = None
-        if won:
-            share = 1.0 / len(won)
-            result = x["cash"] + sum(q * (share if t in won else 0.0) for t, q in x["shares"].items())
-            if result > RESULT_FLAT:
-                wins += 1
-            elif result < -RESULT_FLAT:
-                losses += 1
-            pnl += result
-        w = x["window"]
-        early = (w is not None and x["lead"] is not None and x["lead"] >= EARLY_LEAD_SEC
-                 and w[1] - w[0] <= EARLY_MAX_WINDOW_SEC)
-        if early:
-            e_n += 1
-            early_leads.append(x["lead"])
-            for b in x["buy"].values():
-                e_sh += b[0]
-                e_cost += b[1]
-            if result is not None:
-                tokens = set(x["status"]) | set(x["shares"]) | set(x["names"])
-                p_win = null_win_prob(x["cash"], x["shares"], sorted(tokens))
-                if p_win is not None:
-                    e_rn += 1
-                    e_p += p_win
-                    e_pnl += result
-                    if result > RESULT_FLAT:
-                        e_rw += 1
-        held = [x["names"].get(t) or "?" for t, q in x["shares"].items() if q > 0.01]
-        buys = [b for b in x["buy"].values() if b[0] > 0]
-        windows.append({
-            "mid": mid, "title": x["title"], "slug": x["slug"], "s": x["sub"], "g": x["group"],
-            "start": w[0] if w else None, "end": w[1] if w else None,
-            "lead": round(x["lead"]) if x["lead"] is not None else None, "early": early,
-            "first": x["first"], "last": x["last"], "held": held,
-            "avg_buy": round(sum(b[1] for b in buys) / sum(b[0] for b in buys), 4) if buys else None,
-            "vol": round(x["vol"], 2), "status": "WON" if result is not None and result > RESULT_FLAT else
-            ("LOST" if result is not None and result < -RESULT_FLAT else ("FLAT" if result is not None else None)),
-            "pnl": None if result is None else round(result, 2),
-            "role": "taker" if not x["maker"] else ("maker" if not x["taker"] else "both"),
-            "wash": round(w_market.get(mid, 0.0) + x["self"], 2),
-        })
-    windows.sort(key=lambda r: -r["first"])
+        # 逐个市场结账
+        windows: List[Dict[str, Any]] = []
+        wins = losses = 0
+        unknown = {mid for short, _, mid in self._incomplete(known_from, full) if short}
+        pnl = 0.0
+        early_leads: List[float] = []
+        e_n = e_rn = e_rw = 0
+        e_pnl = e_p = e_cost = e_sh = 0.0
+        series_vol: Dict[str, float] = {}
+        for mid, x in markets.items():
+            series_vol[x["sub"]] = series_vol.get(x["sub"], 0.0) + x["vol"]
+            won = [t for t, st in x["status"].items() if st == "WON"]
+            result: Optional[float] = None
+            if won and mid not in unknown:
+                share = 1.0 / len(won)
+                result = x["cash"] + sum(q * (share if t in won else 0.0) for t, q in x["shares"].items())
+                if result > RESULT_FLAT:
+                    wins += 1
+                elif result < -RESULT_FLAT:
+                    losses += 1
+                pnl += result
+            w = x["window"]
+            early = (w is not None and x["lead"] is not None and x["lead"] >= EARLY_LEAD_SEC
+                     and w[1] - w[0] <= EARLY_MAX_WINDOW_SEC)
+            if early:
+                e_n += 1
+                early_leads.append(x["lead"])
+                for b in x["buy"].values():
+                    e_sh += b[0]
+                    e_cost += b[1]
+                if result is not None:
+                    tokens = set(x["status"]) | set(x["shares"]) | set(x["names"])
+                    p_win = null_win_prob(x["cash"], x["shares"], sorted(tokens))
+                    if p_win is not None:
+                        e_rn += 1
+                        e_p += p_win
+                        e_pnl += result
+                        if result > RESULT_FLAT:
+                            e_rw += 1
+            held = [x["names"].get(t) or "?" for t, q in x["shares"].items() if q > 0.01]
+            buys = [b for b in x["buy"].values() if b[0] > 0]
+            windows.append({
+                "mid": mid, "title": x["title"], "slug": x["slug"], "s": x["sub"], "g": x["group"],
+                "start": w[0] if w else None, "end": w[1] if w else None,
+                "lead": round(x["lead"]) if x["lead"] is not None else None, "early": early,
+                "first": x["first"], "last": x["last"], "held": held,
+                "avg_buy": round(sum(b[1] for b in buys) / sum(b[0] for b in buys), 4) if buys else None,
+                "vol": round(x["vol"], 2), "status": "WON" if result is not None and result > RESULT_FLAT else
+                ("LOST" if result is not None and result < -RESULT_FLAT else ("FLAT" if result is not None else None)),
+                "pnl": None if result is None else round(result, 2), "partial": mid in unknown,
+                "role": "taker" if not x["maker"] else ("maker" if not x["taker"] else "both"),
+                "wash": round(w_market.get(mid, 0.0) + x["self"], 2),
+            })
+        windows.sort(key=lambda r: -r["first"])
 
-    # 下单节奏：同一个市场里相隔不到 BURST_GAP_SEC 的吃单算一次下单，看开始的时刻
-    bursts = clock = 0
-    last_fill: Dict[int, float] = {}
-    for mid, ts in sorted(taker_fills, key=lambda t: t[1]):
-        prev = last_fill.get(mid)
-        if prev is None or ts - prev > BURST_GAP_SEC:
-            bursts += 1
-            if ts % CLOCK_GRID_SEC <= CLOCK_SEC:
-                clock += 1
-        last_fill[mid] = ts
+        # 下单节奏：同一个市场里相隔不到 BURST_GAP_SEC 的吃单算一次下单，看开始的时刻
+        bursts = clock = 0
+        last_fill: Dict[int, float] = {}
+        for mid, ts in sorted(taker_fills, key=lambda t: t[1]):
+            prev = last_fill.get(mid)
+            if prev is None or ts - prev > BURST_GAP_SEC:
+                bursts += 1
+                if ts % CLOCK_GRID_SEC <= CLOCK_SEC:
+                    clock += 1
+            last_fill[mid] = ts
 
-    flags: List[Dict[str, str]] = []
-    luck = binom_tail(e_rn, e_p / e_rn, e_rw) if e_rn else 1.0
-    if e_n >= EARLY_MIN_WINDOWS:
-        detail = (f"{e_n} 个短涨跌盘在开盘前就主动买进（中位提前 {_median(early_leads) / 3600:.1f} 小时）"
-                  f"；已结算 {e_rn} 个，赢 {e_rw} 个，估算盈亏 {'+' if e_pnl >= 0 else '-'}${abs(e_pnl):,.0f}")
-        if e_rn and luck <= LUCK_FLAG:
-            detail += f"；按买入价算预期只赢 {e_p:.1f} 个，这么走运的概率不到 {_odds(luck)}"
-        flags.append({"code": "early", "title": "提前下注", "detail": detail})
-    if bursts >= 5 and clock / bursts >= 0.8:
-        flags.append({"code": "clock", "title": "定时下单",
-                      "detail": f"{bursts} 次主动下单里 {clock} 次在整 5 分钟后 {CLOCK_SEC:.0f} 秒内开始（多半是程序）"})
-    w_flag = wash_flag(wash)
-    if w_flag:
-        flags.append(w_flag)
-    top_cp = max(counter.items(), key=lambda kv: kv[1]) if counter else None
-    cp_total = sum(counter.values())
-    one_cp = None
-    if top_cp and cp_total > 0:
-        one_cp = {"addr": counter_disp.get(top_cp[0], top_cp[0]), "share": round(top_cp[1] / cp_total, 4),
-                  "vol": round(top_cp[1], 2)}
-        if n >= 10 and one_cp["share"] >= ONE_CP_SHARE:
-            flags.append({"code": "one_cp", "title": "几乎只和一个对手成交",
-                          "detail": f"{one_cp['share'] * 100:.0f}% 的成交对手是同一个钱包"
-                                    "（远期窗口里常常只有一家做市商挂单，单看这一条不说明问题）"})
-    top_series = sorted(series_vol.items(), key=lambda kv: -kv[1])[:4]
-    return {
-        "n": n, "from": first_ts, "to": last_ts, "vol": round(vol, 2),
-        "taker_share": round(taker_vol / vol, 4) if vol > 0 else 0.0,
-        "markets": len(markets), "wins": wins, "losses": losses, "pnl": round(pnl, 2),
-        "early": {"n": e_n, "settled": e_rn, "wins": e_rw, "pnl": round(e_pnl, 2), "expected": round(e_p, 2),
-                  "luck": luck, "median_lead": round(_median(early_leads)),
-                  "avg_price": round(e_cost / e_sh, 4) if e_sh > 0 else None},
-        "bursts": bursts, "clock": clock, "counterparty": one_cp,
-        "series": [{"s": k, "vol": round(v, 2), "share": round(v / vol, 4) if vol > 0 else 0.0} for k, v in top_series],
-        "flags": flags, "windows": windows[:80], "wash": wash,
-    }
+        flags: List[Dict[str, str]] = []
+        luck = binom_tail(e_rn, e_p / e_rn, e_rw) if e_rn else 1.0
+        if e_n >= EARLY_MIN_WINDOWS:
+            detail = (f"{e_n} 个短涨跌盘在开盘前就主动买进（中位提前 {_median(early_leads) / 3600:.1f} 小时）"
+                      f"；已结算 {e_rn} 个，赢 {e_rw} 个，估算盈亏 {'+' if e_pnl >= 0 else '-'}${abs(e_pnl):,.0f}")
+            if e_rn and luck <= LUCK_FLAG:
+                detail += f"；按买入价算预期只赢 {e_p:.1f} 个，这么走运的概率不到 {_odds(luck)}"
+            flags.append({"code": "early", "title": "提前下注", "detail": detail})
+        if bursts >= 5 and clock / bursts >= 0.8:
+            flags.append({"code": "clock", "title": "定时下单",
+                          "detail": f"{bursts} 次主动下单里 {clock} 次在整 5 分钟后 {CLOCK_SEC:.0f} 秒内开始（多半是程序）"})
+        w_flag = wash_flag(wash)
+        if w_flag:
+            flags.append(w_flag)
+        top_cp = max(counter.items(), key=lambda kv: kv[1]) if counter else None
+        cp_total = sum(counter.values())
+        one_cp = None
+        if top_cp and cp_total > 0:
+            one_cp = {"addr": counter_disp.get(top_cp[0], top_cp[0]), "share": round(top_cp[1] / cp_total, 4),
+                      "vol": round(top_cp[1], 2)}
+            if n >= 10 and one_cp["share"] >= ONE_CP_SHARE:
+                flags.append({"code": "one_cp", "title": "几乎只和一个对手成交",
+                              "detail": f"{one_cp['share'] * 100:.0f}% 的成交对手是同一个钱包"
+                                        "（远期窗口里常常只有一家做市商挂单，单看这一条不说明问题）"})
+        top_series = sorted(series_vol.items(), key=lambda kv: -kv[1])[:4]
+        return {
+            "n": n, "from": first_ts, "to": last_ts, "vol": round(vol, 2),
+            "taker_share": round(taker_vol / vol, 4) if vol > 0 else 0.0,
+            "markets": len(markets), "wins": wins, "losses": losses, "pnl": round(pnl, 2),
+            "partial": len(unknown),
+            "early": {"n": e_n, "settled": e_rn, "wins": e_rw, "pnl": round(e_pnl, 2), "expected": round(e_p, 2),
+                      "luck": luck, "median_lead": round(_median(early_leads)),
+                      "avg_price": round(e_cost / e_sh, 4) if e_sh > 0 else None},
+            "bursts": bursts, "clock": clock, "counterparty": one_cp,
+            "series": [{"s": k, "vol": round(v, 2), "share": round(v / vol, 4) if vol > 0 else 0.0} for k, v in top_series],
+            "flags": flags, "windows": windows[:80], "wash": wash,
+        }
+
+
+def _back_to(created: List[float], known: float, per_sec: float) -> Optional[float]:
+    """补窗口之前的买卖，整段往前翻到哪个时刻最省请求（None = 直接一个市场查一次更省）。
+    created 是要补的市场的创建时间：翻到那时就补齐了；翻得越早补齐的越多，但按这个钱包的成交密度，页数也越多。"""
+    created = sorted(created, reverse=True)
+    cost, back = min((1 + per_sec * (known - t) / MATCHES_PAGE_MAX + len(created) - 1 - i, t) for i, t in enumerate(created))
+    return back if cost < len(created) else None
+
+
+def profile_matches(wallet: str, rows: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
+    prof = WalletProfile(wallet)
+    prof.add(rows)
+    return prof.result()
 
 
 def _odds(p: float) -> str:
@@ -1510,6 +1580,10 @@ EARLY_MIN_VOL = 50.0             # 而且提前下注的金额合计至少这么
 LUCK_FLAG = 1e-3                 # 按买入价算，这么走运的概率低于这个就在证据里点出来
 INSPECT_HOURS = 72.0             # 查地址拉最近多少小时的成交
 INSPECT_PAGES = 20               # 最多拉多少页（一页 150 条）；做市商一天能有上万条，拉不全就标出来
+# 窗口之前就买了的仓位，只看窗口里的成交算出来的盈亏是错的（正负都能反过来）。所以已结算、又早于窗口的市场，
+# 要把窗口之前的买卖补回来：整段往前翻几页（市场多的时候省请求），还缺的再一个市场查一次
+INSPECT_BACK_PAGES = 6
+INSPECT_BACK_MARKETS = 40
 INSPECT_TTL_SEC = 300.0
 INSPECT_PER_10MIN = 30           # 10 分钟里最多查这么多个地址
 # 钱包一天的统计里第 9 项（有提前下注才有）：
@@ -1882,7 +1956,7 @@ class Board:
         self.pace_resolve = _Pace(self.bucket_other, cfg.resolve_rpm)
         self.pace_tags = _Pace(self.bucket_other, 20)
         # 查地址：管理员在网页上点开或搜一个地址时现拉它最近 3 天的成交，几秒内拉完
-        self.pace_inspect = _Pace(self.bucket_matches, 300)
+        self.pace_inspect = _Pace(self.bucket_matches, 300, burst=6)
         # 市场分析：按需拉单个市场的成交、持仓与持有者盈亏，复用同一套限速保护不挤占告警
         self.pace_market_matches = _Pace(self.bucket_matches, 480, burst=4)
         self.pace_market_other = _Pace(self.bucket_other, 240, burst=6)
@@ -4080,42 +4154,75 @@ class Board:
             LOG.debug("[board] 查地址出错", exc_info=True)
             self._inspect_cache[addr.lower()] = (time.time(), {"state": "error", "addr": addr, "error": "内部错误"})
 
+    async def _inspect_page(self, addr: str, **params: Any) -> Tuple[List[Dict[str, Any]], Optional[str], str]:
+        """这个钱包的一页成交：(成交, 下一页的游标, 出错原因)。"""
+        await self.pace_inspect.wait()
+        resp = await self._get("/v1/orders/matches", {"first": MATCHES_PAGE_MAX, "signerAddress": addr, **params},
+                               self.bucket_matches)
+        if resp is None or resp.status_code != 200:
+            return [], None, "接口没有应答" if resp is None else f"接口返回 {resp.status_code}"
+        try:
+            body = await asyncio.to_thread(json.loads, resp.content)
+        except ValueError:
+            return [], None, "接口返回的不是 JSON"
+        data = body.get("data") if isinstance(body, dict) else None
+        if not isinstance(data, list):
+            return [], None, "接口返回的格式不对"
+        cursor = body.get("cursor") if len(data) >= MATCHES_PAGE_MAX else None
+        return [x for x in data if isinstance(x, dict)], cursor or None, ""
+
+    async def _inspect_span(
+        self, addr: str, since: float, before: Optional[float], pages: int,
+    ) -> Tuple[List[Dict[str, Any]], float, bool, str]:
+        """从新到旧拉这个钱包 [since, before) 的成交，最多 pages 页。
+        返回 (成交, 从哪个时刻起是全的, 是不是页数用完了, 出错原因)。"""
+        rows: List[Dict[str, Any]] = []
+        params: Dict[str, Any] = {"executedAfter": int(since * 1000)}
+        if before is not None:
+            params["executedBefore"] = int(before * 1000)
+        error = ""
+        more = True
+        for _ in range(pages):
+            part, cursor, error = await self._inspect_page(addr, **params)
+            rows.extend(part)
+            more = cursor is not None
+            if error or not more:
+                break
+            params["after"] = cursor
+        if not error and not more:
+            return rows, since, False, ""
+        # 没拉到头：最旧那一秒可能只拉到一部分，从下一秒起才算全
+        oldest = min((t for t in (epoch_of(x.get("executedAt")) for x in rows) if t is not None), default=None)
+        return rows, (before or time.time()) if oldest is None else oldest + 1.0, not error, error
+
+    async def _inspect_profile(self, addr: str, rows: List[Dict[str, Any]], known: float) -> Dict[str, Any]:
+        """算账；有已结算的市场早于拉到的范围，就把更早的买卖补回来再算（见 WalletProfile）。
+        补查出错不影响结果：没补到、又看得出缺成本的，标"成本不全"。"""
+        prof = WalletProfile(addr)
+        await asyncio.to_thread(prof.add, rows)
+        full: List[int] = []
+        mids = prof.need(known)
+        if mids:
+            back = _back_to([prof.markets[m]["created"] for m in mids], known, prof.n / max(1.0, time.time() - known))
+            if back is not None:
+                earlier, known, _, _ = await self._inspect_span(addr, back, known, INSPECT_BACK_PAGES)
+                await asyncio.to_thread(prof.add, earlier, True)
+                mids = prof.need(known)
+            mids = mids[:INSPECT_BACK_MARKETS]
+            pages = await asyncio.gather(
+                *(self._inspect_page(addr, marketId=mid, executedBefore=int(known * 1000)) for mid in mids))
+            full = [mid for mid, (_, cursor, error) in zip(mids, pages) if not error and cursor is None]
+            await asyncio.to_thread(prof.add, [x for part, _, _ in pages for x in part], True)
+        return await asyncio.to_thread(prof.result, known, full)
+
     async def _inspect_fetch(self, addr: str) -> None:
         wallet = addr.lower()
         since = time.time() - INSPECT_HOURS * 3600
-        rows: List[Dict[str, Any]] = []
-        after: Optional[str] = None
-        truncated = False
-        error = ""
-        for page in range(INSPECT_PAGES + 1):
-            if page == INSPECT_PAGES:
-                truncated = True
-                break
-            await self.pace_inspect.wait()
-            params: Dict[str, Any] = {"first": MATCHES_PAGE_MAX, "signerAddress": addr, "executedAfter": int(since * 1000)}
-            if after:
-                params["after"] = after
-            resp = await self._get("/v1/orders/matches", params, self.bucket_matches)
-            if resp is None or resp.status_code != 200:
-                error = "接口没有应答" if resp is None else f"接口返回 {resp.status_code}"
-                break
-            try:
-                body = await asyncio.to_thread(json.loads, resp.content)
-            except ValueError:
-                error = "接口返回的不是 JSON"
-                break
-            data = body.get("data") if isinstance(body, dict) else None
-            if not isinstance(data, list):
-                error = "接口返回的格式不对"
-                break
-            rows.extend(x for x in data if isinstance(x, dict))
-            after = body.get("cursor")
-            if not after or len(data) < MATCHES_PAGE_MAX:
-                break
+        rows, known, truncated, error = await self._inspect_span(addr, since, None, INSPECT_PAGES)
         if error and not rows:
             out: Dict[str, Any] = {"state": "error", "addr": addr, "error": error}
         else:
-            prof = await asyncio.to_thread(profile_matches, wallet, rows)
+            prof = await self._inspect_profile(addr, rows, known)
             for w in prof["windows"]:
                 w["url"] = self._market_url(w.get("slug") or "")
             cp = prof.get("counterparty")

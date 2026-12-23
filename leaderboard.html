@@ -5499,8 +5499,8 @@ details.table-view tr:hover { background: transparent; }
     k.append(
       tile('成交额', compactUsd(r.vol), fmtInt.format(r.markets) + ' 个市场'),
       tile('主动吃单', pct(r.taker_share), r.bursts + ' 次主动下单'),
-      tile('已结算', settled ? r.wins + ' 胜 ' + r.losses + ' 负' : '—', settled ? '胜率 ' + pct(r.wins / settled) : '还没结算'),
-      tile('估算盈亏', settled ? '≈' + signed(r.pnl) : '—', '已结算的市场', settled ? tone(r.pnl) : '')
+      tile('已结算', settled ? r.wins + ' 胜 ' + r.losses + ' 负' : '—', settled ? '胜率 ' + pct(r.wins / settled) : (r.partial ? '成本不全，算不了' : '还没结算')),
+      tile('估算盈亏', settled ? '≈' + signed(r.pnl) : '—', r.partial ? '不含 ' + fmtInt.format(r.partial) + ' 个成本不全的' : '已结算的市场', settled ? tone(r.pnl) : '')
     );
     body.append(k);
     if (r.early && r.early.n) {
@@ -5596,13 +5596,14 @@ details.table-view tr:hover { background: transparent; }
           right.append(el('span', w.status === 'WON' ? 'st-won' : w.status === 'LOST' ? 'st-lost' : '', w.status === 'WON' ? '赢 ' : w.status === 'LOST' ? '输 ' : '平 '));
           right.append(el('span', tone(w.pnl), signed(w.pnl)));
         } else {
-          right.append(el('span', 'muted', '未结算'));
+          right.append(el('span', 'muted', w.partial ? '成本不全' : '未结算'));
         }
         li.append(left, right);
         wl.append(li);
       });
       body.append(wl);
-      body.append(el('p', 'hint', '一个市场的结果 = 现金进出（含手续费）+ 结算时手里份额的兑付；按成交算的估算值。'));
+      body.append(el('p', 'hint', '一个市场的结果 = 现金进出（含手续费）+ 结算时手里份额的兑付；按成交算的估算值。'
+        + (r.partial ? '「成本不全」：卖出的比查得到的买进多，多半是更早买的，不知道成本，所以不算盈亏和胜负。' : '')));
     }
   }
 

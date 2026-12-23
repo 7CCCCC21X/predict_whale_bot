@@ -1329,7 +1329,7 @@ HEALTH_PULL_STALE_SEC = 75.0
 HEALTH_TG_STALE_SEC = 90.0
 # "拉得到、但一直没有新成交 / 金额都解不出来"的时限（秒）：通知关掉时也按它判断 /readyz。
 HEALTH_LIMIT_SEC = 600.0
-# 主频道连着被 Telegram 拒收这么多次才算发不进去（被踢 / 被拉黑这种一次就算）。
+# 连着这么多条告警出同样的事才算故障：被 Telegram 拒收（被踢 / 被拉黑这种一次就算）、发不出去、拼不出来。
 HEALTH_CHAT_REJECTS = 3
 
 
@@ -1350,11 +1350,20 @@ class Health:
         self.chat_rejected_at = 0.0    # 主频道从什么时候起一直被 Telegram 拒收；0 = 没有
         self.chat_rejects = 0
         self.chat_error = ""
+        self.unsent = 0                # 主频道的告警接连没发出去的条数；主频道收到一条消息就清零
+        self.unsent_since = 0.0
+        self.send_error = ("", "")
+        self.crashes = 0               # 过了阈值的成交接连拼不出告警的次数；拼成一条就清零
+        self.crashed_at = 0.0
         self.lost = 0                  # 启动以来主频道没发出去的告警
         self.lost_at: Deque[float] = deque(maxlen=5000)
 
     def note_tg_ok(self, to_main: bool = False) -> None:
-        self.tg_ok_at = time.monotonic()
+        now = time.monotonic()
+        # 刚才是 Telegram 整个不通（另算 "telegram"）、现在通了：那期间没发出去的不说明主频道有问题
+        if to_main or now - self.tg_ok_at > HEALTH_TG_STALE_SEC:
+            self.unsent = 0
+        self.tg_ok_at = now
         if to_main and self.chat_rejects:
             self.chat_rejects = 0
             self.chat_rejected_at = 0.0
@@ -1370,6 +1379,24 @@ class Health:
         self.lost += 1
         self.lost_at.append(time.monotonic())
 
+    def note_unsent(self, since: float) -> None:
+        """一条告警试到最后也没发进主频道（限速、5xx、连不上）。since = 从什么时候开始发它的。
+        不能只看 tg_ok_at：收命令的长轮询一直正常、只有发消息失败时，那个时刻照样在刷新。"""
+        if not self.unsent:
+            self.unsent_since = since
+        self.unsent += 1
+        self.note_lost()
+
+    def note_crash(self) -> None:
+        """一笔过了阈值的成交，拼告警的时候出错了。"""
+        if not self.crashes:
+            self.crashed_at = time.monotonic()
+        self.crashes += 1
+        self.note_lost()
+
+    def note_built(self) -> None:
+        self.crashes = 0
+
     def issues(self, now: float, limit: float = HEALTH_LIMIT_SEC) -> List[Tuple[str, float]]:
         """现在哪些环节不通：[(代号, 从什么时候起)]。代号的说明文字见 health_issue_text。"""
         found: List[Tuple[str, float]] = []
@@ -1379,10 +1406,14 @@ class Health:
             found.append(("quiet", self.trade_at))
         elif now - self.valued_at >= limit:
             found.append(("value", self.valued_at))
+        if self.crashes >= HEALTH_CHAT_REJECTS:
+            found.append(("build", self.crashed_at))
         if now - self.tg_ok_at > HEALTH_TG_STALE_SEC:
             found.append(("telegram", self.tg_ok_at))
         elif self.chat_rejects >= HEALTH_CHAT_REJECTS:
             found.append(("chat", self.chat_rejected_at))
+        elif self.unsent >= HEALTH_CHAT_REJECTS:
+            found.append(("send", self.unsent_since))
         return found
 
 
@@ -1400,9 +1431,16 @@ def health_issue_text(code: str, health: Health, lang: str = "zh") -> str:
         reason = "多半是 Predict 改了接口格式，要改代码" if zh else (
             "Predict probably changed its API format; the code needs an update")
         text = "拉到的成交算不出金额" if zh else "trades arrive but their value can't be decoded"
+    elif code == "build":
+        reason = "多半是 Predict 改了接口格式，看日志里的报错" if zh else (
+            "Predict probably changed its API format; see the errors in the log")
+        text = "告警内容拼不出来" if zh else "alert messages can't be built"
     elif code == "telegram":
         reason = health.tg_error[0 if zh else 1]
         text = "连不上 Telegram" if zh else "can't reach Telegram"
+    elif code == "send":
+        reason = health.send_error[0 if zh else 1]
+        text = "告警接连发不出去" if zh else "alerts keep failing to send"
     else:
         reason = health.chat_error[:160]
         text = "告警发不进主频道" if zh else "Telegram rejects alerts to the main chat"
@@ -2259,6 +2297,7 @@ class Telegram:
         try:
             while queue:
                 text, reply_markup, silent, trace = queue.popleft()
+                began = time.monotonic()
                 message_id: Optional[int] = None
                 try:
                     # 显式按告警的等待上限发：worker 可能是在命令处理的上下文里被拉起来的，
@@ -2276,7 +2315,7 @@ class Telegram:
                 if trace is not None:
                     trace.note_result(message_id is not None)
                     if message_id is None and target == self.cfg.tg_chat_id:
-                        self.perf.health.note_lost()
+                        self.perf.health.note_unsent(began)
         finally:
             # 从"队列空了"到这里之间没有 await，enqueue 不会插进来，不会漏起 worker
             self._outbox_workers.pop(target, None)
@@ -2417,6 +2456,11 @@ class Telegram:
         attempts = 0  # 连接失败 / 5xx 的次数；429 和限速排队不计
         first_try = time.monotonic()
         dropped_conn_retried = False
+
+        def failed(zh: str, en: str) -> None:
+            if target == self.cfg.tg_chat_id:
+                self.perf.health.send_error = (zh, en)
+
         while True:
             # 1) 这个 chat 自己的节奏 + 上一次 429 要求的冷却
             wait = pacer.wait_needed(time.monotonic(), alert)
@@ -2444,6 +2488,7 @@ class Telegram:
                     timeout=self.cfg.request_timeout_sec + 3,
                 )
             except _TG_NOT_SENT_ERRORS as exc:
+                failed(f"网络异常 {type(exc).__name__}", f"network error {type(exc).__name__}")
                 attempts += 1
                 if attempts & (attempts - 1) == 0:  # 1、2、4、8… 次时各记一行，断得久也不刷屏
                     LOG.warning("Telegram sendMessage 连接失败（请求没发出去，第 %d 次）: %r", attempts, exc)
@@ -2451,6 +2496,7 @@ class Telegram:
                     break
                 continue
             except (httpx.RemoteProtocolError, httpx.ReadError) as exc:
+                failed(f"网络异常 {type(exc).__name__}", f"network error {type(exc).__name__}")
                 if dropped_conn_retried:
                     LOG.warning("Telegram sendMessage 连接又被断开，放弃这条（避免重复推送）: %r", exc)
                     return None
@@ -2458,6 +2504,7 @@ class Telegram:
                 LOG.warning("Telegram sendMessage 连接被断开、没有应答，重发一次: %r", exc)
                 continue
             except Exception as exc:
+                failed(f"应答超时 {type(exc).__name__}", f"no answer {type(exc).__name__}")
                 # ReadTimeout / 外层 wait_for 到点 等：请求可能已经送达，重发会重复推送
                 LOG.warning(
                     "Telegram sendMessage 应答超时 / 异常，请求可能已送达，为免重复不重发: %r", exc,
@@ -2471,6 +2518,7 @@ class Telegram:
 
             if resp.status_code == 429:
                 retry_after = _tg_retry_after(resp)
+                failed(f"被 Telegram 限速 {span_text(retry_after)}", f"rate limited by Telegram for {span_text(retry_after, 'en')}")
                 pacer.retry_until = max(pacer.retry_until, time.monotonic() + retry_after + 0.5)
                 remaining = deadline - time.monotonic()
                 if retry_after + 0.5 > remaining:
@@ -2483,6 +2531,7 @@ class Telegram:
                 continue  # 回到循环开头，由 pacer.retry_until 负责等
 
             if 500 <= resp.status_code < 600:
+                failed(f"HTTP {resp.status_code}", f"HTTP {resp.status_code}")
                 attempts += 1
                 if attempts & (attempts - 1) == 0:
                     LOG.warning("Telegram sendMessage 返回 %s，稍后重试（第 %d 次）", resp.status_code, attempts)
@@ -2520,6 +2569,7 @@ class Telegram:
                     return None
 
                 # 4xx 一般是请求本身的问题（比如格式错误），重试也修不了。
+                failed(_tg_error_text(resp), _tg_error_text(resp))
                 LOG.error("Telegram sendMessage 失败: %s %s", resp.status_code, body)
                 if target == self.cfg.tg_chat_id and resp.status_code != 401:  # 401 = token 失效，算 Telegram 不通
                     self.perf.health.note_chat_rejected(_tg_error_text(resp), permanent=False)
@@ -7185,7 +7235,7 @@ class _MatchMonitor:
                 self._alert(batch, info)
             self._request_seen_save()   # 和单笔告警一样立刻落盘，重启后不会再推一遍
         except Exception:
-            self.perf.health.note_lost()
+            self.perf.health.note_crash()
             LOG.exception("[orders] 按整单推送出错")
 
     def _flush_orders(self) -> None:
@@ -7288,8 +7338,9 @@ class _MatchMonitor:
                 )
                 sent_main += int(to_main)
                 sent_subs += to_subs
+                self.perf.health.note_built()
             except Exception:
-                self.perf.health.note_lost()
+                self.perf.health.note_crash()
                 LOG.exception(
                     "[matches] 单笔事件分发异常 tx=%s — 继续下一笔",
                     extract_tx_hash(ev)[:16],

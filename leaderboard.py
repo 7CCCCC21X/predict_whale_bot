@@ -65,7 +65,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Deque, Dict, Iterable, List, NamedTuple, Optional, Tuple
+from typing import Any, Awaitable, Callable, Deque, Dict, Iterable, List, NamedTuple, Optional, Tuple
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -485,7 +485,7 @@ def _wash_round_trips(legs: List[Tuple[float, int, str, str, float, float]]) -> 
 
 
 def wash_flag(w: Dict[str, Any]) -> Optional[Dict[str, str]]:
-    """查地址的对倒结论。w = profile_matches 返回的 "wash"。对手带上看板记的账（partners[i]["board"]，
+    """查地址的对倒结论。w = WalletProfile.result 返回的 "wash"。对手带上看板记的账（partners[i]["board"]，
     对手自己的成交里对倒占多少）以后，才分得清"互相对倒"和"对着做市商来回做短线"。"""
     if w["total"] < WASH_MIN_VOL or w["share"] < WASH_SHARE:
         return None
@@ -514,229 +514,299 @@ def wash_flag(w: Dict[str, Any]) -> Optional[Dict[str, str]]:
             "detail": detail + "。看板上没有对手今天和昨天的账，分不清是互相对倒还是对着做市商来回做短线"}
 
 
-def profile_matches(wallet: str, rows: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
+def _went_short(steps: List[Tuple[float, str, float]]) -> bool:
+    """按时间先后累计份额（成交时间只精确到秒，同一秒的合在一起看），有没有哪一刻卖出的比看得到的买进多。"""
+    net: Dict[str, float] = {}
+    steps = sorted(steps, key=lambda x: x[0])
+    for i, (ts, token, d) in enumerate(steps):
+        net[token] = net.get(token, 0.0) + d
+        if (i + 1 == len(steps) or steps[i + 1][0] != ts) and min(net.values()) < -0.01:
+            return True
+    return False
+
+
+class WalletProfile:
     """一个钱包最近的成交（/v1/orders/matches?signerAddress= 的原始记录）→ 逐个市场的账和异常特征。
+    先 add 记账，再 result 出结果；中间可以看 need、补查更早的成交再 add，每笔成交只解析一次。
 
-    结算结果直接用成交记录里各选项的状态（WON / LOST）：拉的时候已经结算的市场才有。"""
-    wallet = wallet.lower()
-    markets: Dict[int, Dict[str, Any]] = {}
-    counter: Dict[str, float] = {}
-    counter_disp: Dict[str, str] = {}
-    taker_fills: List[Tuple[int, float]] = []
-    wash_legs: List[Tuple[float, int, str, str, float, float]] = []
-    wash_disp: Dict[str, str] = {}
-    self_wash = 0.0
-    vol = taker_vol = 0.0
-    n = 0
-    seen: "set[str]" = set()
-    first_ts = last_ts = None
-    for ev in rows:
-        if not isinstance(ev, dict):
-            continue
-        key = row_key(ev)
-        if key:
-            if key in seen:
+    结算结果直接用成交记录里各选项的状态（WON / LOST）：拉的时候已经结算的市场才有。
+
+    窗口之前就有的仓位，只看窗口里的成交会把盈亏算反（0.40 买的在窗口里 0.90 卖掉，该方赢了：现金 +0.90、
+    份额 -1，算出来是亏）。所以早于窗口建的市场要把更早的买卖补回来（add(earlier=True)）；补不到、又看得出
+    卖出的比买进的多的，成本不知道，标 partial，不算盈亏和胜负。历史全的市场里卖得多是拆分了份额再卖的，
+    公式本来就对，照算。"""
+
+    def __init__(self, wallet: str) -> None:
+        self.wallet = wallet.lower()
+        self.markets: Dict[int, Dict[str, Any]] = {}
+        self.counter: Dict[str, float] = {}
+        self.counter_disp: Dict[str, str] = {}
+        self.taker_fills: List[Tuple[int, float]] = []
+        self.wash_legs: List[Tuple[float, int, str, str, float, float]] = []
+        self.wash_disp: Dict[str, str] = {}
+        self.self_wash = self.vol = self.taker_vol = 0.0
+        self.n = 0
+        self.seen: "set[str]" = set()
+        self.first_ts: Optional[float] = None
+        self.last_ts: Optional[float] = None
+
+    @staticmethod
+    def _leg(x: Dict[str, Any], ts: float, fill: Fill, is_taker: bool) -> None:
+        """一腿记进这个市场的账：现金、份额、买入均价、提前多久。"""
+        _, _, token, d_shares, d_cash, v = fill
+        x["cash"] += d_cash
+        x["shares"][token] = x["shares"].get(token, 0.0) + d_shares
+        x["steps"].append((ts, token, d_shares))
+        if d_shares > 0:
+            b = x["buy"].setdefault(token, [0.0, 0.0])
+            b[0] += d_shares
+            b[1] += v
+            if is_taker and x["window"]:
+                lead = x["window"][0] - ts
+                x["lead"] = lead if x["lead"] is None else max(x["lead"], lead)
+
+    def _incomplete(self, known_from: float, full: Iterable[int]) -> List[Tuple[bool, float, int]]:
+        """已结算、但 known_from 之前可能还有没看到的买卖的市场：(看得出缺成本, 成交额, 市场)。"""
+        full = set(full)
+        return [(_went_short(x["steps"]), x["vol"], mid) for mid, x in self.markets.items()
+                if x["created"] < known_from and mid not in full and "WON" in x["status"].values()]
+
+    def need(self, known_from: float) -> List[int]:
+        """该去补查的市场：看得出缺成本的在前，成交额大的在前。"""
+        return [mid for short, vol, mid in sorted(self._incomplete(known_from, ()), reverse=True)]
+
+    def add(self, rows: Iterable[Dict[str, Any]], earlier: bool = False) -> None:
+        """记账。earlier：窗口之前的成交，只用来补已有市场的成本，不算进笔数、成交额、下单节奏和对倒。"""
+        wallet, markets, seen = self.wallet, self.markets, self.seen
+        counter, counter_disp = self.counter, self.counter_disp
+        taker_fills, wash_legs, wash_disp = self.taker_fills, self.wash_legs, self.wash_disp
+        for ev in rows:
+            if not isinstance(ev, dict):
                 continue
-            seen.add(key)
-        ts = epoch_of(ev.get("executedAt"))
-        market = ev.get("market") if isinstance(ev.get("market"), dict) else None
-        fills = match_fills(ev)
-        if ts is None or market is None or market.get("id") is None or fills is None:
-            continue
-        mine = [i for i, f in enumerate(fills) if f[0] == wallet]
-        if not mine:
-            continue
-        n += 1
-        first_ts = ts if first_ts is None else min(first_ts, ts)
-        last_ts = ts if last_ts is None else max(last_ts, ts)
-        mid = int(market["id"])
-        x = markets.get(mid)
-        if x is None:
-            group, sub, _ = classify_market(market)
-            x = markets[mid] = {
-                "title": _clean_title(market), "slug": str(market.get("categorySlug") or ""),
-                "window": series_window(market), "group": group, "sub": sub or GROUP_NAMES.get(group, "其它"),
-                "cash": 0.0, "shares": {}, "names": {}, "status": {}, "vol": 0.0, "first": ts, "last": ts,
-                "buy": {}, "lead": None, "taker": 0, "maker": 0, "self": 0.0,
-            }
-        # 结算状态只认市场对象里的（两个选项都有）。不能拿这个钱包自己那一腿的状态凑：只买了输的那边的
-        # 市场会看不到"WON"，被当成没结算，名单里就只剩赢的了
-        outcomes = [o for o in (market.get("outcomes") or []) if isinstance(o, dict) and _token_of(o)]
-        if outcomes and all(o.get("status") for o in outcomes):
-            x["status"] = {_token_of(o): str(o["status"]).upper() for o in outcomes}
-        for o in outcomes:
-            x["names"][_token_of(o)] = str(o.get("name") or "")
-        x["first"], x["last"] = min(x["first"], ts), max(x["last"], ts)
-        makers = ev.get("makers") if isinstance(ev.get("makers"), list) else []
-        taker = ev.get("taker") if isinstance(ev.get("taker"), dict) else {}
-        parts = [*makers, taker]            # 和 match_fills 的顺序一样：挂单方…，吃单方
-        taker_at = len(fills) - 1
-        for i in mine:
-            _, _, token, d_shares, d_cash, v = fills[i]
-            outcome = parts[i].get("outcome") if isinstance(parts[i].get("outcome"), dict) else {}
-            if outcome.get("name") and token not in x["names"]:
-                x["names"][token] = str(outcome["name"])
-            x["cash"] += d_cash
-            x["shares"][token] = x["shares"].get(token, 0.0) + d_shares
-            x["vol"] += v
-            vol += v
-            if d_shares > 0:
-                b = x["buy"].setdefault(token, [0.0, 0.0])
-                b[0] += d_shares
-                b[1] += v
-            if i == taker_at:
-                x["taker"] += 1
-                taker_vol += v
-                taker_fills.append((mid, ts))
-                if d_shares > 0 and x["window"]:
-                    lead = x["window"][0] - ts
-                    x["lead"] = lead if x["lead"] is None else max(x["lead"], lead)
-                for mk in makers:
-                    other = str(mk.get("signer") or "")
-                    if other and other.lower() != wallet:
-                        counter[other.lower()] = counter.get(other.lower(), 0.0) + num(mk.get("amount")) * num(mk.get("price"))
-                        counter_disp[other.lower()] = other
-            else:
-                x["maker"] += 1
-                other = str(taker.get("signer") or "")
-                if other and other.lower() != wallet:
-                    counter[other.lower()] = counter.get(other.lower(), 0.0) + v
-                    counter_disp[other.lower()] = other
-        # 对倒的腿：吃单方和每个挂单方之间，只看和这个钱包有关的（同 Board._wash_legs）
-        t_wallet, t_disp, t_token, t_d, _, _ = fills[taker_at]
-        if taker_at >= 1 and t_wallet and t_token:
-            for j in range(taker_at):
-                mk_wallet, mk_disp, mk_token, mk_d, _, mk_vol = fills[j]
-                shares = abs(mk_d)
-                if shares <= 0.0 or not mk_wallet or wallet not in (mk_wallet, t_wallet):
+            key = row_key(ev)
+            if key:
+                if key in seen:
                     continue
-                t_cash = mk_vol if mk_token == t_token else max(0.0, shares - mk_vol)
-                if mk_wallet == t_wallet:
-                    self_wash += t_cash + mk_vol
-                    x["self"] += t_cash + mk_vol
-                elif mk_wallet == wallet:
-                    wash_legs.append((ts, mid, t_wallet, mk_token, mk_d, mk_vol))
-                    wash_disp[t_wallet] = t_disp
+                seen.add(key)
+            ts = epoch_of(ev.get("executedAt"))
+            market = ev.get("market") if isinstance(ev.get("market"), dict) else None
+            fills = match_fills(ev)
+            if ts is None or market is None or market.get("id") is None or fills is None:
+                continue
+            mine = [i for i, f in enumerate(fills) if f[0] == wallet]
+            if not mine:
+                continue
+            mid = int(market["id"])
+            x = markets.get(mid)
+            if earlier:
+                if x is not None:
+                    for i in mine:
+                        self._leg(x, ts, fills[i], i == len(fills) - 1)
+                continue
+            self.n += 1
+            self.first_ts = ts if self.first_ts is None else min(self.first_ts, ts)
+            self.last_ts = ts if self.last_ts is None else max(self.last_ts, ts)
+            if x is None:
+                group, sub, _ = classify_market(market)
+                x = markets[mid] = {
+                    "title": _clean_title(market), "slug": str(market.get("categorySlug") or ""),
+                    "window": series_window(market), "group": group, "sub": sub or GROUP_NAMES.get(group, "其它"),
+                    "cash": 0.0, "shares": {}, "names": {}, "status": {}, "vol": 0.0, "first": ts, "last": ts,
+                    "buy": {}, "lead": None, "taker": 0, "maker": 0, "self": 0.0, "steps": [],
+                    "created": epoch_of(market.get("createdAt")) or 0.0,
+                }
+            # 结算状态只认市场对象里的（两个选项都有）。不能拿这个钱包自己那一腿的状态凑：只买了输的那边的
+            # 市场会看不到"WON"，被当成没结算，名单里就只剩赢的了
+            outcomes = [o for o in (market.get("outcomes") or []) if isinstance(o, dict) and _token_of(o)]
+            if outcomes and all(o.get("status") for o in outcomes):
+                x["status"] = {_token_of(o): str(o["status"]).upper() for o in outcomes}
+            for o in outcomes:
+                x["names"][_token_of(o)] = str(o.get("name") or "")
+            x["first"], x["last"] = min(x["first"], ts), max(x["last"], ts)
+            makers = ev.get("makers") if isinstance(ev.get("makers"), list) else []
+            taker = ev.get("taker") if isinstance(ev.get("taker"), dict) else {}
+            parts = [*makers, taker]            # 和 match_fills 的顺序一样：挂单方…，吃单方
+            taker_at = len(fills) - 1
+            for i in mine:
+                token, v = fills[i][2], fills[i][5]
+                outcome = parts[i].get("outcome") if isinstance(parts[i].get("outcome"), dict) else {}
+                if outcome.get("name") and token not in x["names"]:
+                    x["names"][token] = str(outcome["name"])
+                self._leg(x, ts, fills[i], i == taker_at)
+                x["vol"] += v
+                self.vol += v
+                if i == taker_at:
+                    x["taker"] += 1
+                    self.taker_vol += v
+                    taker_fills.append((mid, ts))
+                    for mk in makers:
+                        other = str(mk.get("signer") or "")
+                        if other and other.lower() != wallet:
+                            counter[other.lower()] = counter.get(other.lower(), 0.0) + num(mk.get("amount")) * num(mk.get("price"))
+                            counter_disp[other.lower()] = other
                 else:
-                    wash_legs.append((ts, mid, mk_wallet, t_token, shares if t_d > 0 else -shares, t_cash))
-                    wash_disp[mk_wallet] = mk_disp
+                    x["maker"] += 1
+                    other = str(taker.get("signer") or "")
+                    if other and other.lower() != wallet:
+                        counter[other.lower()] = counter.get(other.lower(), 0.0) + v
+                        counter_disp[other.lower()] = other
+            # 对倒的腿：吃单方和每个挂单方之间，只看和这个钱包有关的（同 Board._wash_legs）
+            t_wallet, t_disp, t_token, t_d, _, _ = fills[taker_at]
+            if taker_at >= 1 and t_wallet and t_token:
+                for j in range(taker_at):
+                    mk_wallet, mk_disp, mk_token, mk_d, _, mk_vol = fills[j]
+                    shares = abs(mk_d)
+                    if shares <= 0.0 or not mk_wallet or wallet not in (mk_wallet, t_wallet):
+                        continue
+                    t_cash = mk_vol if mk_token == t_token else max(0.0, shares - mk_vol)
+                    if mk_wallet == t_wallet:
+                        self.self_wash += t_cash + mk_vol
+                        x["self"] += t_cash + mk_vol
+                    elif mk_wallet == wallet:
+                        wash_legs.append((ts, mid, t_wallet, mk_token, mk_d, mk_vol))
+                        wash_disp[t_wallet] = t_disp
+                    else:
+                        wash_legs.append((ts, mid, mk_wallet, t_token, shares if t_d > 0 else -shares, t_cash))
+                        wash_disp[mk_wallet] = mk_disp
 
-    w_part, w_market = _wash_round_trips(wash_legs)
-    pair_wash = sum((p[0] for p in w_part.values()), 0.0)
-    wash_total = pair_wash + self_wash
-    cycles = [c for p in w_part.values() for c in p[2]]
-    wash = {
-        "total": round(wash_total, 2), "share": round(min(1.0, wash_total / vol), 4) if vol > 0 else 0.0,
-        "self": round(self_wash, 2), "pairs": round(pair_wash, 2), "trips": sum(p[1] for p in w_part.values()),
-        "cycle_sec": round(_median(cycles)) if cycles else None, "partner_count": len(w_part),
-        "rules": {"share": WASH_SHARE, "min_vol": WASH_MIN_VOL},
-        "markets": sum(1 for mid, x in markets.items() if w_market.get(mid, 0.0) + x["self"] > 0.0),
-        "partners": [{"addr": wash_disp.get(q, q), "wash": round(p[0], 2), "trips": p[1], "cycle_sec": round(_median(p[2])),
-                      "markets": len(p[3]), "share": round(p[0] / pair_wash, 4) if pair_wash > 0 else 0.0}
-                     for q, p in sorted(w_part.items(), key=lambda kv: -kv[1][0])[:WASH_PARTNERS_SHOW]],
-    }
+    def result(self, known_from: float = 0.0, full: Iterable[int] = ()) -> Dict[str, Any]:
+        """known_from：从这个时刻起的成交是全的（0 = 历史是全的）；full：单独把历史查全了的市场。"""
+        markets, counter, counter_disp = self.markets, self.counter, self.counter_disp
+        taker_fills, wash_legs, wash_disp = self.taker_fills, self.wash_legs, self.wash_disp
+        n, vol, taker_vol, self_wash = self.n, self.vol, self.taker_vol, self.self_wash
+        first_ts, last_ts = self.first_ts, self.last_ts
+        w_part, w_market = _wash_round_trips(wash_legs)
+        pair_wash = sum((p[0] for p in w_part.values()), 0.0)
+        wash_total = pair_wash + self_wash
+        cycles = [c for p in w_part.values() for c in p[2]]
+        wash = {
+            "total": round(wash_total, 2), "share": round(min(1.0, wash_total / vol), 4) if vol > 0 else 0.0,
+            "self": round(self_wash, 2), "pairs": round(pair_wash, 2), "trips": sum(p[1] for p in w_part.values()),
+            "cycle_sec": round(_median(cycles)) if cycles else None, "partner_count": len(w_part),
+            "rules": {"share": WASH_SHARE, "min_vol": WASH_MIN_VOL},
+            "markets": sum(1 for mid, x in markets.items() if w_market.get(mid, 0.0) + x["self"] > 0.0),
+            "partners": [{"addr": wash_disp.get(q, q), "wash": round(p[0], 2), "trips": p[1], "cycle_sec": round(_median(p[2])),
+                          "markets": len(p[3]), "share": round(p[0] / pair_wash, 4) if pair_wash > 0 else 0.0}
+                         for q, p in sorted(w_part.items(), key=lambda kv: -kv[1][0])[:WASH_PARTNERS_SHOW]],
+        }
 
-    # 逐个市场结账
-    windows: List[Dict[str, Any]] = []
-    wins = losses = 0
-    pnl = 0.0
-    early_leads: List[float] = []
-    e_n = e_rn = e_rw = 0
-    e_pnl = e_p = e_cost = e_sh = 0.0
-    series_vol: Dict[str, float] = {}
-    for mid, x in markets.items():
-        series_vol[x["sub"]] = series_vol.get(x["sub"], 0.0) + x["vol"]
-        won = [t for t, st in x["status"].items() if st == "WON"]
-        result: Optional[float] = None
-        if won:
-            share = 1.0 / len(won)
-            result = x["cash"] + sum(q * (share if t in won else 0.0) for t, q in x["shares"].items())
-            if result > RESULT_FLAT:
-                wins += 1
-            elif result < -RESULT_FLAT:
-                losses += 1
-            pnl += result
-        w = x["window"]
-        early = (w is not None and x["lead"] is not None and x["lead"] >= EARLY_LEAD_SEC
-                 and w[1] - w[0] <= EARLY_MAX_WINDOW_SEC)
-        if early:
-            e_n += 1
-            early_leads.append(x["lead"])
-            for b in x["buy"].values():
-                e_sh += b[0]
-                e_cost += b[1]
-            if result is not None:
-                tokens = set(x["status"]) | set(x["shares"]) | set(x["names"])
-                p_win = null_win_prob(x["cash"], x["shares"], sorted(tokens))
-                if p_win is not None:
-                    e_rn += 1
-                    e_p += p_win
-                    e_pnl += result
-                    if result > RESULT_FLAT:
-                        e_rw += 1
-        held = [x["names"].get(t) or "?" for t, q in x["shares"].items() if q > 0.01]
-        buys = [b for b in x["buy"].values() if b[0] > 0]
-        windows.append({
-            "mid": mid, "title": x["title"], "slug": x["slug"], "s": x["sub"], "g": x["group"],
-            "start": w[0] if w else None, "end": w[1] if w else None,
-            "lead": round(x["lead"]) if x["lead"] is not None else None, "early": early,
-            "first": x["first"], "last": x["last"], "held": held,
-            "avg_buy": round(sum(b[1] for b in buys) / sum(b[0] for b in buys), 4) if buys else None,
-            "vol": round(x["vol"], 2), "status": "WON" if result is not None and result > RESULT_FLAT else
-            ("LOST" if result is not None and result < -RESULT_FLAT else ("FLAT" if result is not None else None)),
-            "pnl": None if result is None else round(result, 2),
-            "role": "taker" if not x["maker"] else ("maker" if not x["taker"] else "both"),
-            "wash": round(w_market.get(mid, 0.0) + x["self"], 2),
-        })
-    windows.sort(key=lambda r: -r["first"])
+        # 逐个市场结账
+        windows: List[Dict[str, Any]] = []
+        wins = losses = 0
+        unknown = {mid for short, _, mid in self._incomplete(known_from, full) if short}
+        pnl = 0.0
+        early_leads: List[float] = []
+        e_n = e_rn = e_rw = 0
+        e_pnl = e_p = e_cost = e_sh = 0.0
+        series_vol: Dict[str, float] = {}
+        for mid, x in markets.items():
+            series_vol[x["sub"]] = series_vol.get(x["sub"], 0.0) + x["vol"]
+            won = [t for t, st in x["status"].items() if st == "WON"]
+            result: Optional[float] = None
+            if won and mid not in unknown:
+                share = 1.0 / len(won)
+                result = x["cash"] + sum(q * (share if t in won else 0.0) for t, q in x["shares"].items())
+                if result > RESULT_FLAT:
+                    wins += 1
+                elif result < -RESULT_FLAT:
+                    losses += 1
+                pnl += result
+            w = x["window"]
+            early = (w is not None and x["lead"] is not None and x["lead"] >= EARLY_LEAD_SEC
+                     and w[1] - w[0] <= EARLY_MAX_WINDOW_SEC)
+            if early:
+                e_n += 1
+                early_leads.append(x["lead"])
+                for b in x["buy"].values():
+                    e_sh += b[0]
+                    e_cost += b[1]
+                if result is not None:
+                    tokens = set(x["status"]) | set(x["shares"]) | set(x["names"])
+                    p_win = null_win_prob(x["cash"], x["shares"], sorted(tokens))
+                    if p_win is not None:
+                        e_rn += 1
+                        e_p += p_win
+                        e_pnl += result
+                        if result > RESULT_FLAT:
+                            e_rw += 1
+            held = [x["names"].get(t) or "?" for t, q in x["shares"].items() if q > 0.01]
+            buys = [b for b in x["buy"].values() if b[0] > 0]
+            windows.append({
+                "mid": mid, "title": x["title"], "slug": x["slug"], "s": x["sub"], "g": x["group"],
+                "start": w[0] if w else None, "end": w[1] if w else None,
+                "lead": round(x["lead"]) if x["lead"] is not None else None, "early": early,
+                "first": x["first"], "last": x["last"], "held": held,
+                "avg_buy": round(sum(b[1] for b in buys) / sum(b[0] for b in buys), 4) if buys else None,
+                "vol": round(x["vol"], 2), "status": "WON" if result is not None and result > RESULT_FLAT else
+                ("LOST" if result is not None and result < -RESULT_FLAT else ("FLAT" if result is not None else None)),
+                "pnl": None if result is None else round(result, 2), "partial": mid in unknown,
+                "role": "taker" if not x["maker"] else ("maker" if not x["taker"] else "both"),
+                "wash": round(w_market.get(mid, 0.0) + x["self"], 2),
+            })
+        windows.sort(key=lambda r: -r["first"])
 
-    # 下单节奏：同一个市场里相隔不到 BURST_GAP_SEC 的吃单算一次下单，看开始的时刻
-    bursts = clock = 0
-    last_fill: Dict[int, float] = {}
-    for mid, ts in sorted(taker_fills, key=lambda t: t[1]):
-        prev = last_fill.get(mid)
-        if prev is None or ts - prev > BURST_GAP_SEC:
-            bursts += 1
-            if ts % CLOCK_GRID_SEC <= CLOCK_SEC:
-                clock += 1
-        last_fill[mid] = ts
+        # 下单节奏：同一个市场里相隔不到 BURST_GAP_SEC 的吃单算一次下单，看开始的时刻
+        bursts = clock = 0
+        last_fill: Dict[int, float] = {}
+        for mid, ts in sorted(taker_fills, key=lambda t: t[1]):
+            prev = last_fill.get(mid)
+            if prev is None or ts - prev > BURST_GAP_SEC:
+                bursts += 1
+                if ts % CLOCK_GRID_SEC <= CLOCK_SEC:
+                    clock += 1
+            last_fill[mid] = ts
 
-    flags: List[Dict[str, str]] = []
-    luck = binom_tail(e_rn, e_p / e_rn, e_rw) if e_rn else 1.0
-    if e_n >= EARLY_MIN_WINDOWS:
-        detail = (f"{e_n} 个短涨跌盘在开盘前就主动买进（中位提前 {_median(early_leads) / 3600:.1f} 小时）"
-                  f"；已结算 {e_rn} 个，赢 {e_rw} 个，估算盈亏 {'+' if e_pnl >= 0 else '-'}${abs(e_pnl):,.0f}")
-        if e_rn and luck <= LUCK_FLAG:
-            detail += f"；按买入价算预期只赢 {e_p:.1f} 个，这么走运的概率不到 {_odds(luck)}"
-        flags.append({"code": "early", "title": "提前下注", "detail": detail})
-    if bursts >= 5 and clock / bursts >= 0.8:
-        flags.append({"code": "clock", "title": "定时下单",
-                      "detail": f"{bursts} 次主动下单里 {clock} 次在整 5 分钟后 {CLOCK_SEC:.0f} 秒内开始（多半是程序）"})
-    w_flag = wash_flag(wash)
-    if w_flag:
-        flags.append(w_flag)
-    top_cp = max(counter.items(), key=lambda kv: kv[1]) if counter else None
-    cp_total = sum(counter.values())
-    one_cp = None
-    if top_cp and cp_total > 0:
-        one_cp = {"addr": counter_disp.get(top_cp[0], top_cp[0]), "share": round(top_cp[1] / cp_total, 4),
-                  "vol": round(top_cp[1], 2)}
-        if n >= 10 and one_cp["share"] >= ONE_CP_SHARE:
-            flags.append({"code": "one_cp", "title": "几乎只和一个对手成交",
-                          "detail": f"{one_cp['share'] * 100:.0f}% 的成交对手是同一个钱包"
-                                    "（远期窗口里常常只有一家做市商挂单，单看这一条不说明问题）"})
-    top_series = sorted(series_vol.items(), key=lambda kv: -kv[1])[:4]
-    return {
-        "n": n, "from": first_ts, "to": last_ts, "vol": round(vol, 2),
-        "taker_share": round(taker_vol / vol, 4) if vol > 0 else 0.0,
-        "markets": len(markets), "wins": wins, "losses": losses, "pnl": round(pnl, 2),
-        "early": {"n": e_n, "settled": e_rn, "wins": e_rw, "pnl": round(e_pnl, 2), "expected": round(e_p, 2),
-                  "luck": luck, "median_lead": round(_median(early_leads)),
-                  "avg_price": round(e_cost / e_sh, 4) if e_sh > 0 else None},
-        "bursts": bursts, "clock": clock, "counterparty": one_cp,
-        "series": [{"s": k, "vol": round(v, 2), "share": round(v / vol, 4) if vol > 0 else 0.0} for k, v in top_series],
-        "flags": flags, "windows": windows[:80], "wash": wash,
-    }
+        flags: List[Dict[str, str]] = []
+        luck = binom_tail(e_rn, e_p / e_rn, e_rw) if e_rn else 1.0
+        if e_n >= EARLY_MIN_WINDOWS:
+            detail = (f"{e_n} 个短涨跌盘在开盘前就主动买进（中位提前 {_median(early_leads) / 3600:.1f} 小时）"
+                      f"；已结算 {e_rn} 个，赢 {e_rw} 个，估算盈亏 {'+' if e_pnl >= 0 else '-'}${abs(e_pnl):,.0f}")
+            if e_rn and luck <= LUCK_FLAG:
+                detail += f"；按买入价算预期只赢 {e_p:.1f} 个，这么走运的概率不到 {_odds(luck)}"
+            flags.append({"code": "early", "title": "提前下注", "detail": detail})
+        if bursts >= 5 and clock / bursts >= 0.8:
+            flags.append({"code": "clock", "title": "定时下单",
+                          "detail": f"{bursts} 次主动下单里 {clock} 次在整 5 分钟后 {CLOCK_SEC:.0f} 秒内开始（多半是程序）"})
+        w_flag = wash_flag(wash)
+        if w_flag:
+            flags.append(w_flag)
+        top_cp = max(counter.items(), key=lambda kv: kv[1]) if counter else None
+        cp_total = sum(counter.values())
+        one_cp = None
+        if top_cp and cp_total > 0:
+            one_cp = {"addr": counter_disp.get(top_cp[0], top_cp[0]), "share": round(top_cp[1] / cp_total, 4),
+                      "vol": round(top_cp[1], 2)}
+            if n >= 10 and one_cp["share"] >= ONE_CP_SHARE:
+                flags.append({"code": "one_cp", "title": "几乎只和一个对手成交",
+                              "detail": f"{one_cp['share'] * 100:.0f}% 的成交对手是同一个钱包"
+                                        "（远期窗口里常常只有一家做市商挂单，单看这一条不说明问题）"})
+        top_series = sorted(series_vol.items(), key=lambda kv: -kv[1])[:4]
+        return {
+            "n": n, "from": first_ts, "to": last_ts, "vol": round(vol, 2),
+            "taker_share": round(taker_vol / vol, 4) if vol > 0 else 0.0,
+            "markets": len(markets), "wins": wins, "losses": losses, "pnl": round(pnl, 2),
+            "partial": len(unknown),
+            "early": {"n": e_n, "settled": e_rn, "wins": e_rw, "pnl": round(e_pnl, 2), "expected": round(e_p, 2),
+                      "luck": luck, "median_lead": round(_median(early_leads)),
+                      "avg_price": round(e_cost / e_sh, 4) if e_sh > 0 else None},
+            "bursts": bursts, "clock": clock, "counterparty": one_cp,
+            "series": [{"s": k, "vol": round(v, 2), "share": round(v / vol, 4) if vol > 0 else 0.0} for k, v in top_series],
+            "flags": flags, "windows": windows[:80], "wash": wash,
+        }
+
+
+def _back_to(created: List[float], known: float, per_sec: float) -> Optional[float]:
+    """补窗口之前的买卖，整段往前翻到哪个时刻最省请求（None = 直接一个市场查一次更省）。
+    created 是要补的市场的创建时间：翻到那时就补齐了；翻得越早补齐的越多，但按这个钱包的成交密度，页数也越多。"""
+    created = sorted(created, reverse=True)
+    cost, back = min((1 + per_sec * (known - t) / MATCHES_PAGE_MAX + len(created) - 1 - i, t) for i, t in enumerate(created))
+    return back if cost < len(created) else None
+
+
+def profile_matches(wallet: str, rows: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
+    prof = WalletProfile(wallet)
+    prof.add(rows)
+    return prof.result()
 
 
 def _odds(p: float) -> str:
@@ -1137,6 +1207,12 @@ def pnl_metric_tiers(metrics: Iterable[str]) -> "set[str]":
     return tiers
 
 
+def missed_metrics(pnls: Dict[str, Optional[float]], failed: "set[str]") -> List[str]:
+    """哪些周期没有数、而且是因为接口没给出结果（failed = 没查到的档位）。总盈亏哪个档位查到了都能给。"""
+    return [m for m, v in pnls.items()
+            if v is None and (failed - {"pos"} if m == "all" else failed & pnl_metric_tiers([m]))]
+
+
 def parse_pnl_points(points: Any) -> List[Tuple[int, float]]:
     """/v1/account/{addr}/pnl 的 points → 按时间升序、去重后的 [(unix_sec, cumulative_pnl), ...]。"""
     if not isinstance(points, list):
@@ -1397,7 +1473,7 @@ class Market:
     __slots__ = (
         "id", "title", "slug", "variant", "series", "created", "group", "sub",
         "need_tags", "window_end", "first_obs", "next_check", "checks",
-        "payouts", "resolved_at", "booked", "wallets", "window_start", "tok0", "live_from",
+        "payouts", "resolved_at", "booked", "wallets", "window_start", "tok0", "live_from", "vol",
     )
 
     def __init__(self, mid: int) -> None:
@@ -1423,6 +1499,9 @@ class Market:
         self.tok0: Optional[str] = None
         # 盘前 → 盘中 / 开赛分界时刻（epoch 秒）；无固定开赛/开盘时间的市场为 None
         self.live_from: Optional[float] = None
+        # 还挂着账的各钱包在这个市场的成交额合计（= 这些持仓的 vol 之和）。入账时顺手累加，
+        # "热门市场"直接读它；不存盘，读状态文件时从持仓重算（见 _load_state）
+        self.vol = 0.0
 
     def dump(self) -> List[Any]:
         return [
@@ -1507,6 +1586,10 @@ EARLY_MIN_VOL = 50.0             # 而且提前下注的金额合计至少这么
 LUCK_FLAG = 1e-3                 # 按买入价算，这么走运的概率低于这个就在证据里点出来
 INSPECT_HOURS = 72.0             # 查地址拉最近多少小时的成交
 INSPECT_PAGES = 20               # 最多拉多少页（一页 150 条）；做市商一天能有上万条，拉不全就标出来
+# 窗口之前就买了的仓位，只看窗口里的成交算出来的盈亏是错的（正负都能反过来）。所以已结算、又早于窗口的市场，
+# 要把窗口之前的买卖补回来：整段往前翻几页（市场多的时候省请求），还缺的再一个市场查一次
+INSPECT_BACK_PAGES = 6
+INSPECT_BACK_MARKETS = 40
 INSPECT_TTL_SEC = 300.0
 INSPECT_PER_10MIN = 30           # 10 分钟里最多查这么多个地址
 # 钱包一天的统计里第 9 项（有提前下注才有）：
@@ -1827,14 +1910,24 @@ MARKET_PNL_TTL_SEC = 300.0    # 钱包总盈亏 / 近 7 天盈亏缓存 5 分钟
 MARKET_JOB_MAX = 2            # 最多同时跑 2 个市场分析任务
 MARKET_STARTS_PER_10MIN = 30  # 10 分钟内最多发起 30 次新市场分析
 MARKET_ENRICH_CONCURRENCY = 8 # 并发查持仓与官方盈亏
+MARKET_RETRY_DELAYS = (0.5, 1.5)   # 没应答 / 429 / 5xx：隔这么久再试（一共 3 次）
+MARKET_DOWN_RUN = 12          # 连着失败这么多次：多半是接口整个不通，先不重试了，免得一直耗着
+MARKET_SLOW_SEC = 5.0         # 一次就干等了这么久才失败（接口卡住了）：也不在原地重试
+MARKET_AGAIN_SEC = 15.0       # 全部查过一遍后再补查没查到的：连着这么久一个都没补上就算了
+MARKET_RETRY_AFTER_SEC = 10.0 # 做完但有没查到的：过这么久再打开，就把没查到的补查一遍
 MARKET_DUST_SHARES = 0.01     # 少于 0.01 份不计为持有者
 MARKET_ABANDON_SEC = 20.0     # 超过 20 秒没人轮询：分析任务不再派发新钱包，后台官方盈亏刷新也不再给它让路
 MARKET_RESOLVE_TIMEOUT_SEC = 12.0  # 解析市场链接（分类 + 市场详情）最多等 12 秒，免得被网页 20 秒连接超时直接掐断
 MARKET_RESOLVE_PAUSED_SEC = 1.0    # 限速桶暂停时只给缓存命中留 1 秒，要真发请求就直接回 busy
 MARKET_DETAIL_404_TTL_SEC = 60.0   # 市场详情 404 的负缓存
-LOCAL_METRICS_TTL_SEC = 30.0  # 热门市场 / 子盘口本地账本汇总缓存 30 秒（每次全扫持仓要几十到上百毫秒）
+LOCAL_METRICS_TTL_SEC = 30.0  # 热门市场 / 子盘口本地账本汇总缓存 30 秒（子盘口要把那个市场的持仓扫一遍）
 MARKET_RESP_TTL_SEC = 10.0      # 市场分析应答缓存最长复用秒数（版本号没变时；状态栏等字段最多滞后这么久）
 SNAPSHOT_CACHE_DAYS = 7       # 旧快照缓存几天（近 7 天的异常 / 对倒视图要 5 天快照）
+SNAPSHOT_IDLE_SEC = 600.0     # 旧快照 10 分钟没人看就从内存放掉：一天 20~30MB，7 天一直留着要一两百 MB
+# 市场分析的盈亏曲线 / 持仓缓存留多久。缓存本身 5 分钟就算过期，但正在展示的分析结果（最多再活 5 分钟）
+# 还会读它们，所以多留一轮；再久就没有谁会用到了。没人轮询的分析状态也按这个时间放掉
+MARKET_CACHE_KEEP_SEC = MARKET_PNL_TTL_SEC + MARKET_TTL_SEC + 60.0
+TRIM_WALLETS_PER_TICK = 200   # 清缓存每轮（30 秒）每个缓存最多放这么多个钱包：释放要占事件循环，分摊开
 TITLES_KEEP = 30000           # 已结算市场标题：内存和存盘保留同样多，重启后不会变回 #mid
 
 
@@ -1874,10 +1967,11 @@ class Board:
         self.pace_resolve = _Pace(self.bucket_other, cfg.resolve_rpm)
         self.pace_tags = _Pace(self.bucket_other, 20)
         # 查地址：管理员在网页上点开或搜一个地址时现拉它最近 3 天的成交，几秒内拉完
-        self.pace_inspect = _Pace(self.bucket_matches, 300)
+        self.pace_inspect = _Pace(self.bucket_matches, 300, burst=6)
         # 市场分析：按需拉单个市场的成交、持仓与持有者盈亏，复用同一套限速保护不挤占告警
         self.pace_market_matches = _Pace(self.bucket_matches, 480, burst=4)
         self.pace_market_other = _Pace(self.bucket_other, 240, burst=6)
+        self._market_fail_run = 0         # 市场分析的请求连着失败了几次（成功一次就清零）
 
         # ---- 账 ----
         self.markets: Dict[int, Market] = {}
@@ -1929,6 +2023,7 @@ class Board:
         self.started_at = time.time()
         self._board_cache: Dict[Tuple[Any, ...], Tuple[float, Dict[str, Any]]] = {}
         self._snapshot_cache: "OrderedDict[str, DayData]" = OrderedDict()
+        self._snapshot_used: Dict[str, float] = {}    # 那天的快照最后一次被读是什么时候（单调钟），见 _trim_caches
         self._warned: Dict[str, float] = {}
         self._dirty = False
         self._pruned_at = 0.0
@@ -2155,6 +2250,7 @@ class Board:
             pos.cash += d_cash
             pos.shares[token] = pos.shares.get(token, 0.0) + d_shares
             pos.vol += vol
+            m.vol += vol
             pos.n += 1
             if ts < pos.first:
                 pos.first = ts
@@ -2399,6 +2495,7 @@ class Board:
                 results.sort(key=lambda x: -abs(x[2]))
                 del results[RESULTS_KEEP:]
         m.wallets.clear()
+        m.vol = 0.0
         m.booked = True
         m.payouts = payouts
         m.resolved_at = resolved_at
@@ -2486,6 +2583,7 @@ class Board:
             for wallet in list(m.wallets):
                 self.pos.pop((wallet, m.id), None)
             m.wallets.clear()
+            m.vol = 0.0
             m.booked = True
             return
         m.checks += 1
@@ -2611,6 +2709,7 @@ class Board:
             self.pos.clear()
             for m in self.markets.values():
                 m.wallets.clear()
+                m.vol = 0.0      # 持仓清空了，市场成交额也从头记（这些市场没结账，重新补的成交还会进来）
             pending = []
             start = max(limit_from, self.clock.midnight(self.clock.day(now)) - 2 * 3600)
             self.coverage_from = start
@@ -3015,6 +3114,7 @@ class Board:
             now = time.time()
             if not self._frozen:
                 self._sweep_pairs(now)
+            self._trim_caches(now)
             today = self.clock.day(now)
             yday = DayClock.shift(today, -1)
             if (self.persist_ok and self.clock.local(now).hour >= SNAPSHOT_HOUR and yday in self.days
@@ -3037,6 +3137,54 @@ class Board:
                 await self.save()
                 await asyncio.to_thread(self._prune_files, today)
                 settle_gc()
+
+    def _trim_caches(self, now: float) -> None:
+        """半分钟一次：把不会再用到的缓存放掉。这些缓存都有条数上限，但只按"最久没用"淘汰，
+        用过一次的功能会一直占着内存（7 天的旧快照一百多 MB，几千个钱包的全历史盈亏曲线也是上百 MB）。
+
+        释放本身也要时间（一天的快照几十万个小对象，一次放 7 天实测卡事件循环 40 毫秒），所以每轮只放
+        一小批：一天快照、一份分析状态、每个缓存最多 TRIM_WALLETS_PER_TICK 个钱包，剩下的留到下一轮。"""
+        mono = time.monotonic()
+        for day in list(self._snapshot_cache):
+            if mono - self._snapshot_used.get(day, 0.0) > SNAPSHOT_IDLE_SEC:
+                del self._snapshot_cache[day]
+                break
+        for day in [d for d in self._snapshot_used if d not in self._snapshot_cache]:
+            del self._snapshot_used[day]
+        cutoff = now - MARKET_CACHE_KEEP_SEC
+        # 分析状态：没在跑、也很久没人轮询了（早过了能复用的时间）。大市场一份有上万个钱包的明细
+        for mid, st in list(self._market_states.items()):
+            if float(st.get("last_polled_at") or st.get("created_at") or 0.0) >= cutoff:
+                continue
+            job = self._market_jobs.get(mid)
+            if job is not None and not job.done():
+                continue
+            del self._market_states[mid]
+            cached = st.get("_resp_cache")
+            if isinstance(cached, dict):
+                self._resp_enc.pop(id(cached.get("resp")), None)
+            break
+        # 盈亏曲线 / 持仓：过了保留时间、而且没有哪份还留着的分析用到它。还在展示的分析每次轮询都从这些
+        # 缓存现算各周期盈亏（不看新旧），查得久的分析（几百个钱包、又赶上限速）最早那批会超过保留时间，
+        # 这时候删掉页面上的数字就没了，所以用到的一律不动
+        in_use: "set[str]" = set()
+        for st in self._market_states.values():
+            for done in st["enriched_tiers"].values():
+                in_use.update(done)
+        cap = TRIM_WALLETS_PER_TICK
+        for cache in (self._pnl1_cache, self._pnl30_cache, self._pnl_all_cache):
+            for wallet in [w for w, v in cache.items() if v[0] < cutoff and w not in in_use][:cap]:
+                del cache[wallet]
+        for key in [k for k, v in self._pos_cache.items()
+                    if v[0] < cutoff and k[0] not in self._market_states][:cap]:
+            del self._pos_cache[key]
+        for wallet in [w for w, at in self._pnl_404_cache.items() if at < cutoff][:cap]:
+            del self._pnl_404_cache[wallet]     # 这个只在 MARKET_PNL_TTL_SEC 内作数，过期的留着没用
+        # 算好的各周期盈亏里拿着曲线对象本身：曲线缓存都没有这个钱包了，这份也放掉，曲线才真的释放
+        for wallet in [w for w in self._pnl_vals_memo
+                       if w not in in_use and w not in self._pnl1_cache
+                       and w not in self._pnl30_cache and w not in self._pnl_all_cache][:cap]:
+            del self._pnl_vals_memo[wallet]
 
     def _prune_wallet_maps(self) -> None:
         """一天一次：名字和官方盈亏的缓存只留今天、昨天有成交和还有没结的账的钱包。"""
@@ -3223,6 +3371,7 @@ class Board:
                 del pos[key]
             else:
                 m.wallets.add(key[0])
+                m.vol += pos[key].vol
         self.sub_keys = [str(k) for k in meta.get("subs") or []]
         self.sub_index = {k: i for i, k in enumerate(self.sub_keys)}
         self.markets, self.pos, self.days = markets, pos, loaded["days"]
@@ -3329,6 +3478,7 @@ class Board:
         hit = self._snapshot_cache.get(day)
         if hit is not None:
             self._snapshot_cache.move_to_end(day)
+            self._snapshot_used[day] = time.monotonic()
             return hit
         path = self._day_path(day)
         if not (self.persist_ok and os.path.exists(path)):
@@ -3351,6 +3501,7 @@ class Board:
             if self._snapshot_loading.get(day) is me:
                 self._snapshot_cache[day] = data
                 self._snapshot_cache.move_to_end(day)
+                self._snapshot_used[day] = time.monotonic()
                 while len(self._snapshot_cache) > SNAPSHOT_CACHE_DAYS:
                     self._snapshot_cache.popitem(last=False)
             # 并发读好几天时只让最后读完的那个做一次 gc，不要每天各卡一次
@@ -4015,42 +4166,75 @@ class Board:
             LOG.debug("[board] 查地址出错", exc_info=True)
             self._inspect_cache[addr.lower()] = (time.time(), {"state": "error", "addr": addr, "error": "内部错误"})
 
+    async def _inspect_page(self, addr: str, **params: Any) -> Tuple[List[Dict[str, Any]], Optional[str], str]:
+        """这个钱包的一页成交：(成交, 下一页的游标, 出错原因)。"""
+        await self.pace_inspect.wait()
+        resp = await self._get("/v1/orders/matches", {"first": MATCHES_PAGE_MAX, "signerAddress": addr, **params},
+                               self.bucket_matches)
+        if resp is None or resp.status_code != 200:
+            return [], None, "接口没有应答" if resp is None else f"接口返回 {resp.status_code}"
+        try:
+            body = await asyncio.to_thread(json.loads, resp.content)
+        except ValueError:
+            return [], None, "接口返回的不是 JSON"
+        data = body.get("data") if isinstance(body, dict) else None
+        if not isinstance(data, list):
+            return [], None, "接口返回的格式不对"
+        cursor = body.get("cursor") if len(data) >= MATCHES_PAGE_MAX else None
+        return [x for x in data if isinstance(x, dict)], cursor or None, ""
+
+    async def _inspect_span(
+        self, addr: str, since: float, before: Optional[float], pages: int,
+    ) -> Tuple[List[Dict[str, Any]], float, bool, str]:
+        """从新到旧拉这个钱包 [since, before) 的成交，最多 pages 页。
+        返回 (成交, 从哪个时刻起是全的, 是不是页数用完了, 出错原因)。"""
+        rows: List[Dict[str, Any]] = []
+        params: Dict[str, Any] = {"executedAfter": int(since * 1000)}
+        if before is not None:
+            params["executedBefore"] = int(before * 1000)
+        error = ""
+        more = True
+        for _ in range(pages):
+            part, cursor, error = await self._inspect_page(addr, **params)
+            rows.extend(part)
+            more = cursor is not None
+            if error or not more:
+                break
+            params["after"] = cursor
+        if not error and not more:
+            return rows, since, False, ""
+        # 没拉到头：最旧那一秒可能只拉到一部分，从下一秒起才算全
+        oldest = min((t for t in (epoch_of(x.get("executedAt")) for x in rows) if t is not None), default=None)
+        return rows, (before or time.time()) if oldest is None else oldest + 1.0, not error, error
+
+    async def _inspect_profile(self, addr: str, rows: List[Dict[str, Any]], known: float) -> Dict[str, Any]:
+        """算账；有已结算的市场早于拉到的范围，就把更早的买卖补回来再算（见 WalletProfile）。
+        补查出错不影响结果：没补到、又看得出缺成本的，标"成本不全"。"""
+        prof = WalletProfile(addr)
+        await asyncio.to_thread(prof.add, rows)
+        full: List[int] = []
+        mids = prof.need(known)
+        if mids:
+            back = _back_to([prof.markets[m]["created"] for m in mids], known, prof.n / max(1.0, time.time() - known))
+            if back is not None:
+                earlier, known, _, _ = await self._inspect_span(addr, back, known, INSPECT_BACK_PAGES)
+                await asyncio.to_thread(prof.add, earlier, True)
+                mids = prof.need(known)
+            mids = mids[:INSPECT_BACK_MARKETS]
+            pages = await asyncio.gather(
+                *(self._inspect_page(addr, marketId=mid, executedBefore=int(known * 1000)) for mid in mids))
+            full = [mid for mid, (_, cursor, error) in zip(mids, pages) if not error and cursor is None]
+            await asyncio.to_thread(prof.add, [x for part, _, _ in pages for x in part], True)
+        return await asyncio.to_thread(prof.result, known, full)
+
     async def _inspect_fetch(self, addr: str) -> None:
         wallet = addr.lower()
         since = time.time() - INSPECT_HOURS * 3600
-        rows: List[Dict[str, Any]] = []
-        after: Optional[str] = None
-        truncated = False
-        error = ""
-        for page in range(INSPECT_PAGES + 1):
-            if page == INSPECT_PAGES:
-                truncated = True
-                break
-            await self.pace_inspect.wait()
-            params: Dict[str, Any] = {"first": MATCHES_PAGE_MAX, "signerAddress": addr, "executedAfter": int(since * 1000)}
-            if after:
-                params["after"] = after
-            resp = await self._get("/v1/orders/matches", params, self.bucket_matches)
-            if resp is None or resp.status_code != 200:
-                error = "接口没有应答" if resp is None else f"接口返回 {resp.status_code}"
-                break
-            try:
-                body = await asyncio.to_thread(json.loads, resp.content)
-            except ValueError:
-                error = "接口返回的不是 JSON"
-                break
-            data = body.get("data") if isinstance(body, dict) else None
-            if not isinstance(data, list):
-                error = "接口返回的格式不对"
-                break
-            rows.extend(x for x in data if isinstance(x, dict))
-            after = body.get("cursor")
-            if not after or len(data) < MATCHES_PAGE_MAX:
-                break
+        rows, known, truncated, error = await self._inspect_span(addr, since, None, INSPECT_PAGES)
         if error and not rows:
             out: Dict[str, Any] = {"state": "error", "addr": addr, "error": error}
         else:
-            prof = await asyncio.to_thread(profile_matches, wallet, rows)
+            prof = await self._inspect_profile(addr, rows, known)
             for w in prof["windows"]:
                 w["url"] = self._market_url(w.get("slug") or "")
             cp = prof.get("counterparty")
@@ -4115,6 +4299,27 @@ class Board:
             self.pace_market_matches.interval = 60.0 / rpm
         await self.pace_market_matches.wait()
 
+    async def _get_market(
+        self, path: str, params: Optional[Dict[str, Any]], bucket: _Bucket, wait: Callable[[], Awaitable[None]],
+    ) -> Optional[httpx.Response]:
+        """市场分析用的请求。接口偶尔没应答、429、5xx 是常事，不重试的话一次抖动就少一个人的数。"""
+        for delay in (*MARKET_RETRY_DELAYS, None):
+            await wait()
+            sent = time.monotonic()
+            resp = await self._get(path, params, bucket)
+            if resp is not None and resp.status_code != 429 and resp.status_code < 500:
+                self._market_fail_run = 0
+                return resp
+            self._market_fail_run += 1
+            if (delay is None or self._market_fail_run >= MARKET_DOWN_RUN
+                    or time.monotonic() - sent > MARKET_SLOW_SEC):
+                return resp
+            await asyncio.sleep(delay)
+        return None
+
+    async def _get_market_other(self, path: str, params: Optional[Dict[str, Any]]) -> Optional[httpx.Response]:
+        return await self._get_market(path, params, self.bucket_other, self._wait_market_other)
+
     @staticmethod
     def _outcome_price(o: Dict[str, Any]) -> Optional[float]:
         bid = _plain_float(o["bestBid"].get("price")) if isinstance(o.get("bestBid"), dict) else None
@@ -4124,14 +4329,11 @@ class Board:
         return round(bid, 4) if bid is not None else (round(ask, 4) if ask is not None else None)
 
     @staticmethod
-    def _pick_default_market(markets: List[Dict[str, Any]], preferred_id: Optional[int]) -> Optional[Dict[str, Any]]:
+    def _pick_default_market(markets: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """没点名要哪个盘口时，默认看哪个（赛事先看胜负盘）。点名了的不能走这里，见 _resolve_market_query。"""
         valid = [m for m in markets if isinstance(m, dict) and m.get("id") is not None]
         if not valid:
             return None
-        if preferred_id is not None:
-            for m in valid:
-                if int(m["id"]) == preferred_id:
-                    return m
         visible = [m for m in valid if m.get("isVisible", True)] or valid
         for m in visible:
             if str(m.get("marketType") or "").upper() == "SPORTS_MONEYLINE":
@@ -4158,8 +4360,7 @@ class Board:
                 self._market_cat_404_cache.pop(key, None)
         else:
             self._market_cat_404_cache.pop(key, None)
-        await self._wait_market_other()
-        resp = await self._get(f"/v1/categories/{quote(slug, safe='')}", {"includeStats": "true"}, self.bucket_other)
+        resp = await self._get_market_other(f"/v1/categories/{quote(slug, safe='')}", {"includeStats": "true"})
         if resp is None:
             return None, "Predict 接口没有应答，稍后再试"
         if resp.status_code == 404:
@@ -4256,8 +4457,7 @@ class Board:
                 self._market_detail_404_cache.pop(mid, None)
         else:
             self._market_detail_404_cache.pop(mid, None)
-        await self._wait_market_other()
-        resp = await self._get(f"/v1/markets/{mid}", {"includeStats": "true"}, self.bucket_other)
+        resp = await self._get_market_other(f"/v1/markets/{mid}", {"includeStats": "true"})
         if resp is None:
             return None, "Predict 接口没有应答，稍后再试"
         if resp.status_code == 404:
@@ -4271,7 +4471,7 @@ class Board:
             data = (resp.json() or {}).get("data")
         except (ValueError, AttributeError):
             return None, "接口返回的不是合法 JSON"
-        if not isinstance(data, dict) or data.get("id") is None:
+        if not isinstance(data, dict) or str(data.get("id")) != str(mid):
             return None, f"未找到市场 #{mid}"
         self._market_detail_404_cache.pop(mid, None)
         self._cache_lru(self._market_detail_cache, mid, (time.time(), data), 128)
@@ -4463,16 +4663,15 @@ class Board:
                     return None, None, err
             else:
                 cat_mkts = cat.get("markets") or []
-                pre_mid: Optional[int] = None
-                if want_mid is not None:
-                    pre_mid = want_mid
-                else:
-                    pre_pick = self._pick_default_market(cat_mkts, None)
+                pre_mid = want_mid
+                if pre_mid is None:
+                    pre_pick = self._pick_default_market(cat_mkts)
                     if pre_pick is not None:
                         pre_mid = int(pre_pick["id"])
                 pre_detail: Optional[Dict[str, Any]] = None
+                pre_err = ""
                 if pre_mid is not None:
-                    (parent_cat, all_cats), (pre_detail, _) = await asyncio.gather(
+                    (parent_cat, all_cats), (pre_detail, pre_err) = await asyncio.gather(
                         self._fetch_sports_siblings(cat, refresh=refresh),
                         self._fetch_market_detail(pre_mid, refresh=refresh),
                     )
@@ -4488,49 +4687,35 @@ class Board:
                                 seen_mids.add(imid)
                                 merged_mkts.append(item)
                 if want_mid is not None:
-                    chosen = self._pick_default_market(merged_mkts, want_mid)
-                else:
-                    chosen = self._pick_default_market(cat_mkts or merged_mkts, None)
-                if chosen is None:
-                    return None, None, "该页面下没有可分析的子市场"
-                chosen_id = int(chosen["id"])
-                if pre_detail is not None and int(pre_detail.get("id") or 0) == chosen_id:
+                    # 点名要的盘口：给不了就报错，绝不换成别的。它所在的子分类（让分、大小球……）没查到时，
+                    # 列表里就没有它，以前会落到默认的胜负盘上，页面还当成查成功了
                     mkt = pre_detail
+                    if mkt is None:
+                        mkt = next((m for m in merged_mkts if int(m["id"]) == want_mid), None)
+                    if mkt is None:
+                        return None, None, pre_err or f"未找到市场 #{want_mid}"
+                    own = str(mkt.get("categorySlug") or "").strip()
+                    if want_mid not in seen_mids and own and (
+                        _parent_slug_of_cat({"slug": own}).lower() != _parent_slug_of_cat(parent_cat or cat).lower()
+                    ):
+                        kind = "id"          # 盘口不属于链接里的那场：以点名的盘口为准，按它自己那场来
                 else:
-                    detail, _ = await self._fetch_market_detail(chosen_id, refresh=refresh)
-                    mkt = detail if detail is not None else chosen
+                    chosen = self._pick_default_market(cat_mkts or merged_mkts)
+                    if chosen is None:
+                        return None, None, "该页面下没有可分析的子市场"
+                    mkt = pre_detail
+                    if mkt is None or int(mkt["id"]) != int(chosen["id"]):
+                        mkt = (await self._fetch_market_detail(int(chosen["id"]), refresh=refresh))[0] or chosen
         if kind != "slug":
-            mkt, err = await self._fetch_market_detail(int(val), refresh=refresh)
+            mkt, err = await self._fetch_market_detail(want_mid or int(val), refresh=refresh)
             if mkt is None:
                 return None, None, err or "未找到该市场"
+            cat, parent_cat, all_cats = None, None, []
             cslug = str(mkt.get("categorySlug") or "").strip()
             if cslug:
                 cat, _ = await self._fetch_category_data(cslug, refresh=refresh)
                 if cat is not None:
-                    if want_mid is not None and int(mkt["id"]) != want_mid:
-                        (parent_cat, all_cats), (pre_detail2, _) = await asyncio.gather(
-                            self._fetch_sports_siblings(cat, refresh=refresh),
-                            self._fetch_market_detail(want_mid, refresh=refresh),
-                        )
-                        merged_mkts = []
-                        seen_mids = set()
-                        for c_obj in all_cats:
-                            for item in (c_obj.get("markets") or []):
-                                if isinstance(item, dict) and item.get("id") is not None:
-                                    imid = int(item["id"])
-                                    if imid not in seen_mids:
-                                        seen_mids.add(imid)
-                                        merged_mkts.append(item)
-                        chosen = self._pick_default_market(merged_mkts, want_mid)
-                        if chosen is not None:
-                            chosen_id = int(chosen["id"])
-                            if pre_detail2 is not None and int(pre_detail2.get("id") or 0) == chosen_id:
-                                mkt = pre_detail2
-                            else:
-                                detail, _ = await self._fetch_market_detail(chosen_id, refresh=refresh)
-                                mkt = detail if detail is not None else chosen
-                    else:
-                        parent_cat, all_cats = await self._fetch_sports_siblings(cat, refresh=refresh)
+                    parent_cat, all_cats = await self._fetch_sports_siblings(cat, refresh=refresh)
 
         assert mkt is not None
         mid = int(mkt["id"])
@@ -4713,6 +4898,22 @@ class Board:
         }
         return True
 
+    def _market_state_fresh(self, mid: int, st: Dict[str, Any], now: float) -> bool:
+        """这份分析状态还能不能接着用（不能就整份重新分析）。
+
+        以前只看"开始分析到现在不到 MARKET_TTL_SEC 秒"。查得久的分析（每边 200 个钱包、又赶上限速，
+        要 5 分钟以上）到点还没做完，下一次轮询就把它取消、连成交一起从头重拉，页面永远等不到结果；
+        做了 4 分半的，结果只能看半分钟。现在：还在跑的一直算数；做完的从第一次做完那一刻起算
+        （ready_at；之后调大 top / 加周期的补查不往后延，成交明细的新旧还是有上限）。"""
+        if st.get("state") == "error":
+            return False
+        job = self._market_jobs.get(mid)
+        if job is not None and not job.done():
+            return True
+        if st.get("partial_error") and now - float(st.get("fetched_at") or 0.0) > MARKET_RETRY_AFTER_SEC:
+            return False                # 成交没拉全的：再打开就整份重来，不拿残缺的结果用满 5 分钟
+        return now - float(st.get("ready_at") or st.get("created_at") or 0.0) < MARKET_TTL_SEC
+
     def _market_job_watched(self, now: float) -> bool:
         """有没有仍在跑、而且最近 MARKET_ABANDON_SEC 秒内还有人轮询的市场分析任务。"""
         for k, job in self._market_jobs.items():
@@ -4729,7 +4930,7 @@ class Board:
         self, mid: int, st: Dict[str, Any], q: str, top: int, m_list: List[str], now: float,
         cat_info: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
-        """复用 5 分钟内的分析状态：任务在跑就回快照；已完成但 top / 周期不够、或上次因没人轮询
+        """复用 5 分钟内的分析状态：任务在跑就回快照；已完成但 top / 周期不够、有人没查到、或上次因没人轮询
         中途停下（incomplete）就续跑补查（不重拉成交）。返回 None 表示这份状态没法复用。"""
         if cat_info is not None and st.get("category") is not cat_info:
             st["category"] = cat_info
@@ -4745,7 +4946,9 @@ class Board:
             return self._build_market_response(st, top, m_list)
         if st["state"] != "done":
             return None
-        if st["target_top"] >= top and not tier_need and not st.get("incomplete"):
+        # 有没查到的：过一会儿再打开就补查一遍（页面做完就不轮询了，不会因此一直查）
+        retry = bool(st.get("failed")) and now - st["fetched_at"] > MARKET_RETRY_AFTER_SEC
+        if st["target_top"] >= top and not tier_need and not st.get("incomplete") and not retry:
             return self._build_market_response(st, top, m_list)
         st["target_top"] = max(st["target_top"], top)
         st["state"] = "running"
@@ -4796,7 +4999,11 @@ class Board:
         # 轮询时前端带上已解析好的 market_id：直接走内存快照，不重查分类/市场详情
         if not refresh and market_id is not None and market_id > 0:
             st0 = self._market_states.get(int(market_id))
-            if st0 is not None and now - st0["created_at"] < MARKET_TTL_SEC and st0["state"] != "error":
+            if st0 is not None and st0.pop("untold", False) and now - st0["updated_at"] < MARKET_ABANDON_SEC:
+                # 刚分析失败：把原因告诉网页，再点一次才重新分析。以前这里直接从头再来，接口不通时网页一直停在
+                # "已拉 0 笔"，后台一两秒就重开一轮，直到次数用完
+                return self._build_market_response(st0, top, m_list)
+            if st0 is not None and self._market_state_fresh(int(market_id), st0, now):
                 reused = self._poll_market_state(int(market_id), st0, q, top, m_list, now)
                 if reused is not None:
                     return reused
@@ -4829,7 +5036,7 @@ class Board:
         job = self._market_jobs.get(mid)
         running = job is not None and not job.done()
 
-        if st is not None and not refresh and now - st["created_at"] < MARKET_TTL_SEC and st["state"] != "error":
+        if st is not None and not refresh and self._market_state_fresh(mid, st, now):
             reused = self._poll_market_state(mid, st, q, top, m_list, now, cat_info=cat_info)
             if reused is not None:
                 return reused
@@ -4865,7 +5072,7 @@ class Board:
             "req_tiers": set(req_tiers), "need_1d_curve": any(m.endswith("h") for m in m_list),
             "req_ver": 0, "enriched_tiers": {"1d": set(), "30d": set(), "all": set()},
             "matches_pages": 0, "matches_count": 0, "volume_phase": None,
-            "matches_truncated": False, "rate_limited": False,
+            "matches_truncated": False, "rate_limited": False, "failed": {},
             # rank_ver：wallets / live_pos / 选项列表变了才 +1（排序缓存用）；enrich_ver：每补完一个钱包 +1；
             # cat_ver：分类信息换了 +1；incomplete：没人轮询时中途停下，下次轮询续跑
             "rank_ver": 0, "enrich_ver": 0, "cat_ver": 0, "incomplete": False,
@@ -4890,6 +5097,10 @@ class Board:
 
         task.add_done_callback(_done)
 
+    @staticmethod
+    def _market_failed(st: Dict[str, Any], error: str) -> None:
+        st.update(state="error", phase="error", error=error, updated_at=time.time(), rate_limited=False, untold=True)
+
     async def _market_job(self, mid: int, st: Dict[str, Any], *, skip_matches: bool) -> None:
         try:
             if not skip_matches:
@@ -4903,6 +5114,7 @@ class Board:
             st["phase"] = "done"
             st["fetched_at"] = time.time()
             st["updated_at"] = st["fetched_at"]
+            st.setdefault("ready_at", st["fetched_at"])     # 第一次做完的时刻，见 _market_state_fresh
             st["rate_limited"] = False
             if complete is False:
                 # 没人轮询了，中途停下：标成 incomplete，下次有人轮询就续跑补查（refresh 标记留着，
@@ -4916,10 +5128,9 @@ class Board:
         except asyncio.CancelledError:
             raise
         except Exception:
-            LOG.debug("[board] 市场分析出错 (market=%s)", mid, exc_info=True)
-            st["state"] = "error"
-            st["phase"] = "error"
-            st["error"] = "分析过程发生内部错误"
+            # 以前是 DEBUG：线上日志里什么都看不到，网页只有一句"内部错误"，没法查
+            LOG.warning("[board] 市场分析出错 (market=%s)", mid, exc_info=True)
+            self._market_failed(st, "分析过程发生内部错误")
 
     @staticmethod
     def _trim_market_match(ev: Dict[str, Any], keep_market: bool) -> Dict[str, Any]:
@@ -4958,12 +5169,11 @@ class Board:
                 truncated = True
                 break
             st["rate_limited"] = time.monotonic() < self.bucket_matches.pause_until
-            await self._wait_market_matches()
-            st["rate_limited"] = False
             params: Dict[str, Any] = {"marketId": mid, "first": MATCHES_PAGE_MAX}
             if after:
                 params["after"] = after
-            resp = await self._get("/v1/orders/matches", params, self.bucket_matches)
+            resp = await self._get_market("/v1/orders/matches", params, self.bucket_matches, self._wait_market_matches)
+            st["rate_limited"] = False
             if resp is None or resp.status_code != 200:
                 error = "成交接口没有应答" if resp is None else f"成交接口返回 HTTP {resp.status_code}"
                 break
@@ -4991,9 +5201,7 @@ class Board:
                 break
 
         if error and not rows:
-            st["state"] = "error"
-            st["phase"] = "error"
-            st["error"] = error
+            self._market_failed(st, f"{error}，请稍后再试")
             return False
 
         outcome_tokens = [o["token"] for o in st["market"]["outcomes"]]
@@ -5099,8 +5307,9 @@ class Board:
 
     async def _fetch_wallet_pnl30(
         self, wallet: str, addr: str, force_refresh: bool,
-    ) -> Tuple[Optional[float], bool]:
-        """拉官方 30d 日线 PnL 曲线并缓存（覆盖 2d..30d 全部周期；若接口不支持 30d 则降级 7d）。"""
+    ) -> Optional[Tuple[Optional[float], bool]]:
+        """拉官方 30d 日线 PnL 曲线并缓存（覆盖 2d..30d 全部周期；若接口不支持 30d 则降级 7d）。
+        返回 (总盈亏, 有没有记录)；接口没给出结果返回 None，不能当成"没有记录"。"""
         now = time.time()
         if not force_refresh:
             if self._is_pnl_404(wallet, now):
@@ -5109,16 +5318,14 @@ class Board:
             if hit is not None and now - hit[0] < MARKET_PNL_TTL_SEC:
                 self._pnl30_cache.move_to_end(wallet)
                 return hit[1], hit[1] is not None
-        await self._wait_market_other()
         win_days = 30
-        resp = await self._get(f"/v1/account/{addr}/pnl", {"period": "30d"}, self.bucket_other)
+        resp = await self._get_market_other(f"/v1/account/{addr}/pnl", {"period": "30d"})
         if resp is not None and resp.status_code == 400:
             win_days = 7
-            await self._wait_market_other()
-            resp = await self._get(f"/v1/account/{addr}/pnl", {"period": "7d"}, self.bucket_other)
+            resp = await self._get_market_other(f"/v1/account/{addr}/pnl", {"period": "7d"})
         fetched_at = time.time()
         if resp is None or resp.status_code not in (200, 404):
-            return None, False
+            return None
         if resp.status_code == 404:
             self._cache_lru(self._pnl_404_cache, wallet, fetched_at, 5000)
             self._cache_lru(self._pnl30_cache, wallet, (fetched_at, None, [], win_days), 5000)
@@ -5128,7 +5335,7 @@ class Board:
         try:
             points = ((resp.json() or {}).get("data") or {}).get("points") or []
         except (ValueError, AttributeError):
-            return None, False
+            return None
         pts = parse_pnl_points(points)
         total_pnl = pts[-1][1] if pts else None
         self._cache_lru(self._pnl30_cache, wallet, (fetched_at, total_pnl, pts, win_days), 5000)
@@ -5137,8 +5344,8 @@ class Board:
 
     async def _fetch_wallet_pnl_all(
         self, wallet: str, addr: str, force_refresh: bool,
-    ) -> Tuple[Optional[float], bool]:
-        """按需拉官方全历史 PnL 曲线（用户自定义 > 30 天周期时才触发）。"""
+    ) -> Optional[Tuple[Optional[float], bool]]:
+        """按需拉官方全历史 PnL 曲线（用户自定义 > 30 天周期时才触发）。返回值同 _fetch_wallet_pnl30。"""
         now = time.time()
         if not force_refresh:
             if self._is_pnl_404(wallet, now):
@@ -5147,11 +5354,10 @@ class Board:
             if hit is not None and now - hit[0] < MARKET_PNL_TTL_SEC:
                 self._pnl_all_cache.move_to_end(wallet)
                 return hit[1], hit[1] is not None
-        await self._wait_market_other()
-        resp = await self._get(f"/v1/account/{addr}/pnl", {"period": "all"}, self.bucket_other)
+        resp = await self._get_market_other(f"/v1/account/{addr}/pnl", {"period": "all"})
         fetched_at = time.time()
         if resp is None or resp.status_code not in (200, 404):
-            return None, False
+            return None
         if resp.status_code == 404:
             self._cache_lru(self._pnl_404_cache, wallet, fetched_at, 5000)
             self._cache_lru(self._pnl_all_cache, wallet, (fetched_at, None, []), 5000)
@@ -5161,7 +5367,7 @@ class Board:
         try:
             points = ((resp.json() or {}).get("data") or {}).get("points") or []
         except (ValueError, AttributeError):
-            return None, False
+            return None
         pts = parse_pnl_points(points)
         total_pnl = pts[-1][1] if pts else None
         self._cache_lru(self._pnl_all_cache, wallet, (fetched_at, total_pnl, pts), 5000)
@@ -5170,7 +5376,8 @@ class Board:
 
     async def _fetch_wallet_pnl1(
         self, wallet: str, addr: str, force_refresh: bool, *, need_curve: bool = False,
-    ) -> Tuple[Optional[float], Optional[float], bool]:
+    ) -> Optional[Tuple[Optional[float], Optional[float], bool]]:
+        """拉官方 1d 小时 PnL 曲线。返回 (总盈亏, 今天的盈亏, 有没有记录)；接口没给出结果返回 None。"""
         now = time.time()
         today = self.today()
         if not force_refresh:
@@ -5187,11 +5394,10 @@ class Board:
                     cur = self.off_curve.get(wallet)
                     tot = cur[1][-1][1] if (cur is not None and cur[1]) else None
                     return tot, off[0], True
-        await self._wait_market_other()
-        resp = await self._get(f"/v1/account/{addr}/pnl", {"period": "1d"}, self.bucket_other)
+        resp = await self._get_market_other(f"/v1/account/{addr}/pnl", {"period": "1d"})
         fetched_at = time.time()
         if resp is None or resp.status_code not in (200, 404):
-            return None, None, False
+            return None
         if resp.status_code == 404:
             self._cache_lru(self._pnl_404_cache, wallet, fetched_at, 5000)
             self._cache_lru(self._pnl1_cache, wallet, (fetched_at, None, None, []), 5000)
@@ -5201,7 +5407,7 @@ class Board:
         try:
             points = ((resp.json() or {}).get("data") or {}).get("points") or []
         except (ValueError, AttributeError):
-            return None, None, False
+            return None
         if isinstance(points, list) and points:
             while self._frozen:
                 await asyncio.sleep(0.05)
@@ -5216,7 +5422,7 @@ class Board:
     async def _fetch_wallet_market_pos(
         self, mid: int, wallet: str, addr: str, market_tokens: "set[str]", force_refresh: bool,
     ) -> Tuple[Optional[Dict[str, Dict[str, Any]]], bool]:
-        """拉单个钱包在该市场的实时持仓；返回 (pos_map_or_none, ok_http)。"""
+        """拉单个钱包在该市场的实时持仓；返回 (持仓, 查没查到)。没查到的不能当成没有持仓。"""
         key = (mid, wallet)
         now = time.time()
         if not force_refresh:
@@ -5224,12 +5430,8 @@ class Board:
             if hit is not None and now - hit[0] < MARKET_TTL_SEC:
                 self._pos_cache.move_to_end(key)
                 return hit[1], hit[2]
-        await self._wait_market_other()
-        resp = await self._get(
-            f"/v1/positions/{addr}",
-            {"marketId": mid, "first": 100, "includeLost": "true"},
-            self.bucket_other,
-        )
+        resp = await self._get_market_other(
+            f"/v1/positions/{addr}", {"marketId": mid, "first": 100, "includeLost": "true"})
         if resp is None or resp.status_code != 200:
             return None, False
         try:
@@ -5307,29 +5509,28 @@ class Board:
                 phase1_tasks.append((missing_tiers[0], _tier_coro(missing_tiers[0])))
                 rest_tiers = missing_tiers[1:]
 
+        failed: "set[str]" = set()      # 重试后还是没查到的："pos" 或盈亏档位。不算查完，见 _enrich_market_holders
         results1 = await asyncio.gather(*(coro for _, coro in phase1_tasks)) if phase1_tasks else []
         for (kind, _), res in zip(phase1_tasks, results1):
-            if kind == "1d":
-                st["enriched_tiers"]["1d"].add(wallet)
-                if res[2]:
-                    has_account = True
-            elif kind == "30d":
-                st["enriched_tiers"]["30d"].add(wallet)
-                if res[1]:
-                    has_account = True
-            elif kind == "all":
-                st["enriched_tiers"]["all"].add(wallet)
-                if res[1]:
-                    has_account = True
-            elif kind == "pos":
-                st["pos_attempted"].add(wallet)
+            if kind == "pos":
                 pos_res = res
+            elif res is None:
+                failed.add(kind)
+            else:
+                st["enriched_tiers"][kind].add(wallet)
+                if res[-1]:
+                    has_account = True
 
         closed_zero = False
         if pos_res is not None:
             pos_map, pos_ok = pos_res
             if not has_account:
                 has_account = self._wallet_has_cached_account(wallet)
+            if not pos_ok or (not pos_map and not has_account and failed):
+                # 没查到；或者查到是空的，但盈亏没查到、不知道有没有账户，空的能不能信也就不知道
+                failed.add("pos")
+            else:
+                st["pos_attempted"].add(wallet)
             # 有实际持仓一定可信；空列表且确认有 Predict 账户说明已合并/平仓（确为 0）；
             # 没有 Predict 账户的地址（如代理签名 EOA）不把成交推算的份额抹零
             if pos_ok and pos_map is not None and (bool(pos_map) or has_account):
@@ -5351,8 +5552,15 @@ class Board:
                 phase2_tasks = [(t, _tier_coro(t)) for t in rest_tiers]
                 results2 = await asyncio.gather(*(coro for _, coro in phase2_tasks))
                 for (kind, _), res in zip(phase2_tasks, results2):
-                    st["enriched_tiers"][kind].add(wallet)
+                    if res is None:
+                        failed.add(kind)
+                    else:
+                        st["enriched_tiers"][kind].add(wallet)
 
+        if failed and not closed_zero:
+            st["failed"][wallet] = failed
+        else:
+            st["failed"].pop(wallet, None)
         if not closed_zero and all(wallet in st["enriched_tiers"][t] for t in st["req_tiers"]) and (
             st["market"]["resolved"] or wallet in st["pos_attempted"]
         ):
@@ -5401,10 +5609,11 @@ class Board:
         scanned_per_side: List[int] = [0] * len(st["market"]["outcomes"])
         in_flight: Dict["asyncio.Task[None]", str] = {}
         in_flight_wallets: "set[str]" = set()
-        abandoned = False
+        abandoned = again = False
+        again_until = 0.0
 
         def _fill_slots() -> None:
-            nonlocal seen_ver, attempted, scanned_per_side, abandoned
+            nonlocal seen_ver, attempted, scanned_per_side, abandoned, again
             # 网页关了 / 切走了：不再排新钱包，省下额度；在途的让它跑完
             last_poll = float(st.get("last_polled_at") or st.get("created_at") or 0.0)
             if time.time() - last_poll > MARKET_ABANDON_SEC:
@@ -5416,6 +5625,9 @@ class Board:
                 seen_ver = cur_ver
                 attempted = set(st["enriched_wallets"]) | in_flight_wallets
                 scanned_per_side = [0] * len(st["market"]["outcomes"])
+                again = False                   # 又多要了几个周期：从头算一轮
+            elif again and time.monotonic() > again_until:
+                attempted |= set(st["failed"])  # 还是不通：剩下的照实写"没查到"（新调大的人数照样接着查）
             if len(in_flight) >= MARKET_ENRICH_CONCURRENCY:
                 return
             target = st["target_top"]
@@ -5464,8 +5676,16 @@ class Board:
                     exc = t.exception()
                     if exc is not None:
                         LOG.warning("[board] 市场分析补查钱包 %s 出错（%s），跳过", w, type(exc).__name__, exc_info=exc)
+                        st["failed"][w] = set(st["req_tiers"]) | (set() if st["market"]["resolved"] else {"pos"})
                         st["enrich_ver"] = int(st.get("enrich_ver") or 0) + 1
+                    elif w not in st["failed"]:
+                        again_until = time.monotonic() + MARKET_AGAIN_SEC
                 _fill_slots()
+                if not in_flight and not again and st["failed"]:
+                    again = True                # 都查过一遍了，没查到的再来一轮（隔了一会儿，多半已经恢复）
+                    again_until = time.monotonic() + MARKET_AGAIN_SEC
+                    attempted -= set(st["failed"])
+                    _fill_slots()
         finally:
             if in_flight:
                 for t in list(in_flight):
@@ -5589,6 +5809,9 @@ class Board:
         live_pos = st["live_pos"]
         enriched_set = st["enriched_wallets"]
         verified_set = st["verified_wallets"]
+        # 还在跑的时候，没查到的后面还会再查一轮，先当成"查询中"；做完了才说"没查到"
+        failed_map: Dict[str, "set[str]"] = {} if st["state"] == "running" else (st.get("failed") or {})
+        failed_shown: "set[str]" = set()
 
         sides_out: List[Dict[str, Any]] = []
         shown_items: List[Dict[str, Any]] = []
@@ -5608,6 +5831,10 @@ class Board:
                 pnls_map, p_all, p_1d, p_7d = self._wallet_pnl_values(w, m_list, today)
                 lp = (live_pos.get(w) or {}).get(tok)
                 w_meta = wallets.get(w) or {}
+                failed = failed_map.get(w) or set()
+                miss = missed_metrics(pnls_map, failed)
+                if miss or "pos" in failed:
+                    failed_shown.add(w)
                 item = {
                     "rank": rank,
                     "addr": disp,
@@ -5626,7 +5853,9 @@ class Board:
                     "pnl_1d": None if p_1d is None else round(p_1d, 2),
                     "pnl_7d": None if p_7d is None else round(p_7d, 2),
                     "pnls": pnls_map,
-                    "pnl_ready": w in enriched_set,
+                    "pnl_ready": w in enriched_set or w in failed_map,
+                    "miss": miss,                       # 接口没给出结果的周期：不是"没有盈亏记录"
+                    "pos_failed": "pos" in failed,
                     "flags": self._wallet_anomaly_flags(w, today),
                 }
                 holders_out.append(item)
@@ -5685,6 +5914,7 @@ class Board:
                 "matches_truncated": st["matches_truncated"],
                 "enriched": enriched_shown,
                 "target": len(shown_wallets),
+                "failed": len(failed_shown),
                 "rate_limited": st["rate_limited"],
             },
             "fetched_at": st["fetched_at"] or st["updated_at"],
@@ -5718,7 +5948,7 @@ class Board:
 
     def hot_markets(self, limit: int = 10) -> Dict[str, Any]:
         """从内存账本挑出成交最活跃的未结算市场，供「市场分析」快捷一键点开（零额外 API 请求）。
-        按最大条数（20）缓存 LOCAL_METRICS_TTL_SEC 秒，避免每次打开页面都全扫内存持仓。"""
+        只过一遍市场表（成交额读 Market.vol），再按最大条数（20）缓存 LOCAL_METRICS_TTL_SEC 秒。"""
         limit = max(1, min(20, int(limit)))
         now = time.time()
         hit = self._hot_cache.get(0)
@@ -5732,7 +5962,7 @@ class Board:
                 continue
             if not (m.title or m.slug):
                 continue
-            vol, _ = self._local_market_totals(m.id, now)
+            vol = m.vol      # 入账时增量记的；以前这里每个市场都把持仓扫一遍，全表几十万条要卡事件循环上百毫秒
             if vol <= 0.0:
                 continue
             key = m.slug or f"#{m.id}"
@@ -6082,8 +6312,11 @@ class BoardServer:
     def __init__(
         self, board: Board, *, port: int, secret: bytes, is_admin: Callable[[int], bool],
         host: Optional[str] = None, password: str = "", telegram_login: bool = True,
+        ready: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.board = board
+        # /readyz：大单告警还通不通（bot 那边的 HealthWatch 判断），给外部监控看；不带任何细节
+        self.ready = ready
         self.port = port
         self.host = host
         self.secret = secret
@@ -6176,7 +6409,7 @@ class BoardServer:
         return method, target, headers, 0
 
     async def _serve_healthz_only(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        """主连接名额占满时的 /healthz 快速通道：避免慢连接把健康检查堵死导致平台误重启。"""
+        """主连接名额占满时的 /healthz、/readyz 快速通道：避免慢连接把健康检查堵死导致平台误重启。"""
         method, target, _headers, err = await self._read_head(reader, timeout=3.0)
         if err:
             if err == 431:
@@ -6187,10 +6420,18 @@ class BoardServer:
         if method is None or target is None:
             return
         path = urlsplit(target).path
-        if path == "/healthz" and method in ("GET", "HEAD"):
-            await self._send(writer, 200, "text/plain; charset=utf-8", b"ok", head_only=(method == "HEAD"))
+        if path in ("/healthz", "/readyz") and method in ("GET", "HEAD"):
+            await self._send_probe(writer, path, method == "HEAD")
         else:
             await self._send(writer, 503, "text/plain; charset=utf-8", b"server busy")
+
+    async def _send_probe(self, writer: asyncio.StreamWriter, path: str, head_only: bool) -> None:
+        """/healthz：进程活着就是 200。/readyz：大单告警停了是 503，给外部监控盯。"""
+        ok = path == "/healthz" or self.ready is None or self.ready()
+        await self._send(
+            writer, 200 if ok else 503, "text/plain; charset=utf-8", b"ok" if ok else b"alerts are down",
+            head_only=head_only,
+        )
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         if self._sem.locked():
@@ -6240,8 +6481,8 @@ class BoardServer:
         qmax = 12000 if path == "/api/names" else 2048     # 问名字一次带两百多个地址
         params = {k: v[0] for k, v in parse_qs(split.query[:qmax], keep_blank_values=True).items()}
         gz_ok = "gzip" in headers.get("accept-encoding", "")
-        if path == "/healthz":
-            return await self._send(writer, 200, "text/plain; charset=utf-8", b"ok", head_only=head_only)
+        if path in ("/healthz", "/readyz"):
+            return await self._send_probe(writer, path, head_only)
         secure = "; Secure" if headers.get("x-forwarded-proto", "").split(",")[0].strip() == "https" else ""
         if method == "POST":
             return await self._password_login(reader, writer, headers, secure)

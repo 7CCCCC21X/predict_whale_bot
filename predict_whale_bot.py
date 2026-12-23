@@ -134,21 +134,33 @@ def admin_ids_of(cfg: "Config") -> "frozenset[int]":
     return frozenset({int(cfg.tg_chat_id)}) if cfg.tg_chat_id.isdecimal() else frozenset()
 
 
+def is_http_url(url: str) -> bool:
+    try:
+        parts = urlsplit(url)
+        return parts.scheme in {"http", "https"} and bool(parts.hostname)
+    except ValueError:
+        return False
+
+
+def parse_heartbeat_url(raw: str) -> str:
+    """校验 HEARTBEAT_URL。写错了只告警、当作没填；值不打出来（谁拿到它都能冒充 bot 报平安）。"""
+    url = (raw or "").strip()
+    if url and not is_http_url(url):
+        LOG.warning("HEARTBEAT_URL 不是合法的 http(s) 地址，外部心跳没有开启")
+        return ""
+    return url
+
+
 def parse_rpc_url(raw: str) -> str:
     """校验 BSC_RPC_URL。写错了只告警、当作没填：一个可选功能配错，不该让整个 bot 起不来。"""
     url = (raw or "").strip()
     if not url:
         return ""
-    try:
-        parts = urlsplit(url)
-        ok = parts.scheme in {"http", "https"} and bool(parts.hostname)
-    except ValueError:
-        ok = False
-    if not ok:
+    if not is_http_url(url):
         # 不把值打出来：里面可能带着节点服务商的 key
         LOG.warning("BSC_RPC_URL 不是合法的 http(s) 地址，链上直连没有开启")
         return ""
-    if parts.scheme == "http":
+    if urlsplit(url).scheme == "http":
         LOG.warning("BSC_RPC_URL 用的是 http（明文）：节点地址里带 key 的话会被路上的人看到，建议换 https")
     return url
 
@@ -283,6 +295,10 @@ class Config:
     username_state_path: str = ""
     # ALLOWED_USER_IDS 里认不出来的项（写错了），启动时报错用。
     bad_user_ids: Tuple[str, ...] = ()
+    # 告警停了多久（秒）私聊通知管理员，恢复后再通知一次；0 = 不通知。见 HealthWatch。
+    health_alert_sec: float = 600.0
+    # 外部监控给的心跳地址（可选）：告警正常时每分钟访问一次。地址本身绝不进日志 / 消息。
+    heartbeat_url: str = ""
 
     @property
     def threshold_usdt_wei(self) -> int:
@@ -390,6 +406,8 @@ class Config:
             board_public_url=board_public_url_from_env(),
             username_state_path=username_state_path_from_env(),
             bad_user_ids=bad_admins,
+            health_alert_sec=max(0.0, env_float("HEALTH_ALERT_MINUTES", 10.0)) * 60,
+            heartbeat_url=parse_heartbeat_url(os.getenv("HEARTBEAT_URL", "")),
         )
 
 
@@ -1253,6 +1271,136 @@ class AlertTrace:
         self.last_sent_at = now
 
 
+# 告警这条路上每一环多久没动静算"不通"（秒）。拉成交正常每秒好几次；被限速（429）时最多停一分钟，
+# 那不算故障。Telegram 的长轮询最多 25 秒回来一次，单次最多等 35 秒。
+HEALTH_PULL_STALE_SEC = 75.0
+HEALTH_TG_STALE_SEC = 90.0
+# "拉得到、但一直没有新成交 / 金额都解不出来"的时限（秒）：通知关掉时也按它判断 /readyz。
+HEALTH_LIMIT_SEC = 600.0
+# 主频道连着被 Telegram 拒收这么多次才算发不进去（被踢 / 被拉黑这种一次就算）。
+HEALTH_CHAT_REJECTS = 3
+
+
+class Health:
+    """告警这条路通不通：拉成交、解金额、发 Telegram 每成功 / 失败一次就记一笔。都在热路径上，
+    只做赋值；/status 和 HealthWatch 来读。时刻都是 time.monotonic()，原因是 (中文, 英文)。"""
+
+    def __init__(self) -> None:
+        now = time.monotonic()
+        self.started_at = now
+        self.pulled = False            # 这次启动以来有没有成功拉到过
+        self.pull_ok_at = now          # 最近一次拉到并处理完一轮成交
+        self.pull_error = ("", "")
+        self.trade_at = now            # 最近一次拉到新成交
+        self.valued_at = now           # 最近一次有新成交算得出金额
+        self.tg_ok_at = now            # Telegram 最近一次正常应答
+        self.tg_error = ("", "")
+        self.chat_rejected_at = 0.0    # 主频道从什么时候起一直被 Telegram 拒收；0 = 没有
+        self.chat_rejects = 0
+        self.chat_error = ""
+        self.lost = 0                  # 启动以来主频道没发出去的告警
+        self.lost_at: Deque[float] = deque(maxlen=5000)
+
+    def note_tg_ok(self, to_main: bool = False) -> None:
+        self.tg_ok_at = time.monotonic()
+        if to_main and self.chat_rejects:
+            self.chat_rejects = 0
+            self.chat_rejected_at = 0.0
+
+    def note_chat_rejected(self, reason: str, permanent: bool) -> None:
+        """主频道拒收了一条。permanent = 被踢 / 被拉黑 / 找不到这个 chat，再发也一样。"""
+        if not self.chat_rejects:
+            self.chat_rejected_at = time.monotonic()
+        self.chat_rejects += HEALTH_CHAT_REJECTS if permanent else 1
+        self.chat_error = reason
+
+    def note_lost(self) -> None:
+        self.lost += 1
+        self.lost_at.append(time.monotonic())
+
+    def issues(self, now: float, limit: float = HEALTH_LIMIT_SEC) -> List[Tuple[str, float]]:
+        """现在哪些环节不通：[(代号, 从什么时候起)]。代号的说明文字见 health_issue_text。"""
+        found: List[Tuple[str, float]] = []
+        if now - self.pull_ok_at > HEALTH_PULL_STALE_SEC:
+            found.append(("pull", self.pull_ok_at))
+        elif now - self.trade_at >= limit:
+            found.append(("quiet", self.trade_at))
+        elif now - self.valued_at >= limit:
+            found.append(("value", self.valued_at))
+        if now - self.tg_ok_at > HEALTH_TG_STALE_SEC:
+            found.append(("telegram", self.tg_ok_at))
+        elif self.chat_rejects >= HEALTH_CHAT_REJECTS:
+            found.append(("chat", self.chat_rejected_at))
+        return found
+
+
+def health_issue_text(code: str, health: Health, lang: str = "zh") -> str:
+    """一个不通的环节用一句话说清楚（纯文本，进消息前要 escape）。"""
+    zh = lang == "zh"
+    if code == "pull":
+        reason = health.pull_error[0 if zh else 1]
+        text = "拉不到 Predict 的成交" if zh else "can't fetch trades from Predict"
+    elif code == "quiet":
+        reason = "平时几秒就有一笔；可能是 Predict 停了，也可能是接口卡在旧数据上" if zh else (
+            "normally there is one every few seconds; Predict may be down or its API stuck on old data")
+        text = "接口连得上，但一直没有新成交" if zh else "the API answers but shows no new trades"
+    elif code == "value":
+        reason = "多半是 Predict 改了接口格式，要改代码" if zh else (
+            "Predict probably changed its API format; the code needs an update")
+        text = "拉到的成交算不出金额" if zh else "trades arrive but their value can't be decoded"
+    elif code == "telegram":
+        reason = health.tg_error[0 if zh else 1]
+        text = "连不上 Telegram" if zh else "can't reach Telegram"
+    else:
+        reason = health.chat_error[:160]
+        text = "告警发不进主频道" if zh else "Telegram rejects alerts to the main chat"
+    if not reason:
+        return text
+    return f"{text}（{reason}）" if zh else f"{text} ({reason})"
+
+
+def span_text(seconds: float, lang: str = "zh") -> str:
+    """大概多久：42 秒 / 12 分钟 / 3 小时 5 分钟 / 2 天 4 小时。"""
+    total = max(0, int(seconds))
+    units = (("天", "d", 86400), ("小时", "h", 3600), ("分钟", "m", 60), ("秒", "s", 1))
+    for i, (zh, en, size) in enumerate(units):
+        if total >= size or size == 1:
+            parts = [(total // size, zh, en)]
+            if size > 60:  # 天带小时、小时带分钟；再细就没必要了
+                nxt = units[i + 1]
+                parts.append((total % size // nxt[2], nxt[0], nxt[1]))
+            return " ".join(
+                f"{n} {name}" if lang == "zh" else f"{n}{short}" for n, name, short in parts if n or len(parts) == 1
+            )
+    return ""
+
+
+def health_status_text(health: Health, lang: str = "zh") -> str:
+    """/status 里的运行状况：正常时一行，不通时每个环节一行。"""
+    zh = lang == "zh"
+    now = time.monotonic()
+    lines = [
+        f"🔴 {html.escape(health_issue_text(code, health, lang))}"
+        + (f"，已经 {span_text(now - since)}" if zh else f", for {span_text(now - since, lang)}")
+        for code, since in health.issues(now, limit=120.0)
+    ]
+    up = span_text(now - health.started_at, lang)
+    if not lines and not health.pulled:
+        lines.append(f"🟡 刚启动 {up}，还没拉到成交" if zh else f"🟡 Started {up} ago, no trades fetched yet")
+    elif not lines:
+        ago = span_text(max(1.0, now - health.trade_at), lang)
+        lines.append(
+            f"🟢 运行正常，已运行 {up}，最近一笔成交在 {ago}前" if zh
+            else f"🟢 Running fine for {up}, last trade {ago} ago"
+        )
+    if health.lost:
+        lines.append(
+            f"📭 这次启动以来有 {health.lost} 条告警没发出去" if zh
+            else f"📭 {health.lost} alerts were not delivered since start"
+        )
+    return "\n".join(lines)
+
+
 class SpeedStats:
     """各环节耗时的滚动样本：只在内存里、重启清零，/speed 和监控心跳日志读它。
 
@@ -1270,6 +1418,7 @@ class SpeedStats:
         self.name_wait: Deque[Tuple[float, float]] = deque(maxlen=600)   # 一批告警为等显示名停了多久
         self.tg_rtt: Deque[Tuple[float, float]] = deque(maxlen=600)      # sendMessage 请求的往返
         self.alerts: Deque[AlertTrace] = deque(maxlen=500)
+        self.health = Health()                    # 告警这条路通不通，见 HealthWatch
         self.tg_http = ""                         # 到 Telegram 的连接最近一次应答的协议版本（"HTTP/2"）
         self.cf_colo = ""                         # 最近一次 Predict 应答经过的 Cloudflare 机房（cf-ray 后缀）
         # ---- 链上直连（没开的时候这几个一直是空的）----
@@ -1877,6 +2026,14 @@ def _tg_retry_after(resp: httpx.Response) -> float:
         return 1.0
 
 
+def _tg_error_text(resp: httpx.Response) -> str:
+    """Telegram 错误应答里的那句说明（"Forbidden: bot was kicked from the group chat"）；取不到就给状态码。"""
+    try:
+        return str(resp.json().get("description") or "") or f"HTTP {resp.status_code}"
+    except Exception:
+        return f"HTTP {resp.status_code}"
+
+
 async def _acquire_within(lock: asyncio.Lock, timeout: float) -> bool:
     """在 timeout 秒内拿到锁返回 True，否则 False。锁空闲时直接拿（不经过 wait_for）。"""
     if not lock.locked():
@@ -2027,6 +2184,8 @@ class Telegram:
             dropped_trace = queue.popleft()[3]
             if dropped_trace is not None:
                 dropped_trace.note_result(False)
+                if target == self.cfg.tg_chat_id:
+                    self.perf.health.note_lost()
             dropped = self._outbox_dropped.get(target, 0) + 1
             self._outbox_dropped[target] = dropped
             # 1、2、4、8… 次时各提醒一次，持续拥堵也不会刷屏
@@ -2061,6 +2220,8 @@ class Telegram:
                         LOG.warning("[outbox] 发给 chat %s 失败（原因见上一条日志）", target)
                 if trace is not None:
                     trace.note_result(message_id is not None)
+                    if message_id is None and target == self.cfg.tg_chat_id:
+                        self.perf.health.note_lost()
         finally:
             # 从"队列空了"到这里之间没有 await，enqueue 不会插进来，不会漏起 worker
             self._outbox_workers.pop(target, None)
@@ -2251,6 +2412,7 @@ class Telegram:
                 now = time.monotonic()
                 self.perf.tg_rtt.append((now, now - started))
                 self.perf.tg_http = resp.http_version
+                self.perf.health.note_tg_ok(to_main=target == self.cfg.tg_chat_id)
 
             if resp.status_code == 429:
                 retry_after = _tg_retry_after(resp)
@@ -2293,6 +2455,8 @@ class Telegram:
                     LOG.warning(
                         "Telegram 拒收 chat=%s: %s %s", payload["chat_id"], resp.status_code, body,
                     )
+                    if target == self.cfg.tg_chat_id:
+                        self.perf.health.note_chat_rejected(_tg_error_text(resp), permanent=True)
                     if self.on_chat_unreachable is not None:
                         try:
                             self.on_chat_unreachable(str(payload["chat_id"]), body)
@@ -2302,6 +2466,8 @@ class Telegram:
 
                 # 4xx 一般是请求本身的问题（比如格式错误），重试也修不了。
                 LOG.error("Telegram sendMessage 失败: %s %s", resp.status_code, body)
+                if target == self.cfg.tg_chat_id and resp.status_code != 401:  # 401 = token 失效，算 Telegram 不通
+                    self.perf.health.note_chat_rejected(_tg_error_text(resp), permanent=False)
                 return None
 
             try:
@@ -2341,6 +2507,7 @@ class Telegram:
                 timeout=self.cfg.request_timeout_sec + 3,
             )
             if resp2.status_code < 400:
+                self.perf.health.note_tg_ok(to_main=str(payload["chat_id"]) == self.cfg.tg_chat_id)
                 try:
                     return int(resp2.json().get("result", {}).get("message_id"))
                 except Exception:
@@ -3979,6 +4146,14 @@ def format_speed_report(lang: str, snap: Dict[str, Any]) -> str:
                 f"Fan-out to all subscribers: slowest run took {sec(alerts['fanout'])}",
             ))
 
+    if snap.get("failed"):
+        lines.append(L(
+            f"⚠️ 近 1 小时有 <b>{snap['failed']}</b> 条告警没发出去（连不上 Telegram、被限流或对方拒收，原因见日志），"
+            "上面的耗时不含它们",
+            f"⚠️ <b>{snap['failed']}</b> alerts in the last hour were not delivered (Telegram unreachable, rate limited"
+            " or rejected; see the log). The timings above exclude them",
+        ))
+
     if poll_share is not None and chain_live:
         lines.append("")
         lines.append(L(
@@ -4336,6 +4511,7 @@ class TelegramBot:
         long_poll_timeout = 25
         # 长轮询要求 HTTP 超时大于 polling timeout
         http_timeout = httpx.Timeout(long_poll_timeout + 10)
+        health = self.tg.perf.health
 
         while not stop.is_set():
             try:
@@ -4350,6 +4526,7 @@ class TelegramBot:
                 )
             except Exception as exc:
                 LOG.warning("Telegram getUpdates 网络异常: %s", exc)
+                health.tg_error = (f"网络异常 {type(exc).__name__}", f"network error {type(exc).__name__}")
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=3)
                 except asyncio.TimeoutError:
@@ -4364,6 +4541,7 @@ class TelegramBot:
                     resp.status_code,
                     resp.text[:300],
                 )
+                health.tg_error = (f"HTTP {resp.status_code}",) * 2
                 await asyncio.sleep(3)
                 continue
 
@@ -4371,6 +4549,7 @@ class TelegramBot:
                 code = payload.get("error_code")
                 desc = payload.get("description", "")
                 if code == 409:
+                    health.note_tg_ok()  # 命令收不到，但 Telegram 连得上、token 也对，告警照发
                     LOG.warning(
                         "Telegram getUpdates 冲突 409：另一个实例占着轮询，或 webhook 还在生效。"
                         "正在重新尝试 deleteWebhook。详情：%s",
@@ -4379,15 +4558,18 @@ class TelegramBot:
                     await self._delete_webhook()
                 elif code == 401:
                     LOG.error("Telegram token 无效（401），命令机器人退出。检查 TG_BOT_TOKEN。")
+                    health.tg_error = ("token 无效 401，检查 TG_BOT_TOKEN", "invalid token (401), check TG_BOT_TOKEN")
                     return
                 else:
                     LOG.warning("Telegram getUpdates 错误 %s: %s", code, desc)
+                    health.tg_error = (f"HTTP {code}",) * 2
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=3)
                 except asyncio.TimeoutError:
                     pass
                 continue
 
+            health.note_tg_ok()
             updates = payload.get("result") or []
             for update in updates:
                 offset = int(update.get("update_id", 0)) + 1
@@ -4546,7 +4728,8 @@ class TelegramBot:
             )
         elif cmd == "/status":
             await self.tg.send(
-                _menu_text(self.state, chat_id=chat_id),
+                _menu_text(self.state, chat_id=chat_id)
+                + "\n\n" + health_status_text(self.tg.perf.health, self.state.get_lang_for(chat_id)),
                 reply_markup=_persistent_keyboard(),
                 chat_id=src,
             )
@@ -5172,8 +5355,12 @@ class TelegramBot:
         named = 0
         via_chain = 0
         late = 0
+        failed = 0
         for trace in list(tperf.alerts):
-            if now - trace.seen_at > 3600 or not trace.first_sent_at:
+            if now - trace.seen_at > 3600:
+                continue
+            failed += bool(trace.failed)
+            if not trace.first_sent_at:
                 continue
             took = trace.first_sent_at - trace.seen_at
             bot_side.append(took)
@@ -5199,6 +5386,8 @@ class TelegramBot:
                 "e2e": _percentile(sorted(e2e), 0.5) if e2e else None,
                 "fanout": max(fanout) if fanout else None,
             }
+
+        snap["failed"] = failed
 
         # 轮询节拍和限速
         floor = predict.poll_interval_floor()
@@ -6334,6 +6523,9 @@ class _MatchMonitor:
                 self.rest_ok_since = finished  # 接口刚断过一阵（失败 / 被限速暂停），从现在重新算
             self.rest_ok_at = finished
             alerted = self._ingest(fetched, hit_max, first=first, seeding=seeding, late_ids=late)
+            health = self.perf.health
+            health.pull_ok_at = finished
+            health.pulled = True
             if self.fail_streak:
                 LOG.info("[matches] 轮询恢复正常（之前连续失败 %d 次）", self.fail_streak)
                 self.fail_streak = 0
@@ -6357,13 +6549,14 @@ class _MatchMonitor:
                     "常见原因：同一个 app 的额度还有别的程序在用",
                     exc.wait,
                 )
+            self.perf.health.pull_error = ("被 Predict 限速 429", "rate limited by Predict (429)")
         except Exception as exc:
             self._poll_failed(started, exc)
         return False
 
     def _poll_failed(self, started: float, exc: Exception) -> None:
-        """记一次轮询失败并安排退避。监控异常只记日志，不往 Telegram 推"中断/恢复"提醒
-        （用户反馈是噪音）。
+        """记一次轮询失败并安排退避。这里只记日志；断得久了（默认连着 10 分钟）由 HealthWatch
+        通知管理员一次，零星的失败不往 Telegram 推（用户反馈是噪音）。
 
         第一次失败不退避：下一拍的请求就是重试，偶发的一次丢包 / 超时零点几秒就过去了。
         连着失败才把间隔拉长到 1s、2s、4s … 最多 POLL_MAX_BACKOFF_SEC：API key 失效这类
@@ -6383,16 +6576,27 @@ class _MatchMonitor:
         if self.fail_streak >= 2 and not self.patient:
             self.patient = True
             retry += "；改为保守轮询（一次只发一个请求、耐心等应答）"
+        health = self.perf.health
         if isinstance(exc, (asyncio.TimeoutError, httpx.TimeoutException)):
             reason = "请求超时"
+            health.pull_error = (reason, "request timed out")
         elif isinstance(exc, httpx.HTTPStatusError):
             code = exc.response.status_code
             reason = f"HTTP {code}" + ("（检查 PREDICT_API_KEY）" if code in (401, 403) else "")
+            health.pull_error = (
+                (f"HTTP {code}，检查 PREDICT_API_KEY", f"HTTP {code}, check PREDICT_API_KEY") if code in (401, 403)
+                else (f"HTTP {code}",) * 2
+            )
         elif isinstance(exc, httpx.HTTPError):
             reason = f"网络异常 {exc!r}"
+            health.pull_error = (f"网络异常 {type(exc).__name__}", f"network error {type(exc).__name__}")
         elif isinstance(exc, PredictBadResponse):
             reason = str(exc)
+            health.pull_error = ("应答格式不对", "unexpected response format")
         else:
+            health.pull_error = (
+                f"处理成交时出错 {type(exc).__name__}", f"error while processing trades: {type(exc).__name__}",
+            )
             # 不是网络 / 接口的问题，多半是处理逻辑出了岔子：带上完整 traceback
             LOG.error(
                 "[matches] 监控成交出错（连续第 %d 次，%s）", self.fail_streak, retry,
@@ -6498,10 +6702,12 @@ class _MatchMonitor:
         # notional 在这里算一次，随事件一路传到 _dispatch_match，不再重复解析。
         # 绝大多数轮次没有新成交，那时连最低门槛都不用算。
         min_threshold = state.threshold_usdt
+        health = self.perf.health
         # (成交, 金额, 成交 → 拉到 的秒数（时间戳缺失为 None）, 是不是深拉捞到的晚入库成交)
         fresh: List[Tuple[Dict[str, Any], Decimal, Optional[float], bool]] = []
         late_n = 0
         if new_events:
+            health.trade_at = received_mono
             min_threshold = self._min_threshold()
             feed_lag = self.perf.feed_lag
             chained = self.feed is not None
@@ -6523,6 +6729,8 @@ class _MatchMonitor:
                     # 这一轮不处理就再也不会被处理）
                     LOG.exception("[matches] 成交金额解码异常，跳过这一笔")
                     continue
+                if notional > 0:
+                    health.valued_at = received_mono
                 if notional >= min_threshold:
                     fresh.append((ev, notional, lag, late))
         filtered_n = len(fresh)
@@ -6744,6 +6952,7 @@ class _MatchMonitor:
                 sent_main += int(to_main)
                 sent_subs += to_subs
             except Exception:
+                self.perf.health.note_lost()
                 LOG.exception(
                     "[matches] 单笔事件分发异常 tx=%s — 继续下一笔",
                     extract_tx_hash(ev)[:16],
@@ -7277,6 +7486,171 @@ async def _supervise(
         delay = min(delay * 2, SUPERVISE_MAX_BACKOFF_SEC)
 
 
+# 每隔多久看一眼告警通不通；恢复后要连着正常这么久才算真好了（一通一断的时候不来回发消息）。
+HEALTH_CHECK_SEC = 20.0
+HEALTH_RECOVER_SEC = 120.0
+# 外部心跳多久报一次平安（秒）。
+HEARTBEAT_EVERY_SEC = 60.0
+
+
+class HealthWatch:
+    """告警停了要有人知道：连续异常满 cfg.health_alert_sec 就私聊管理员一条，恢复后再来一条。
+
+    - "连续异常"是指中间没有哪一段连着正常 HEALTH_RECOVER_SEC：一通一断算同一次，只通知一遍。
+    - 只发管理员的私聊，绝不往群 / 频道里发；这个人暂停了推送的，等他恢复推送再说。
+    - Telegram 自己断了的话当时发不出去，恢复时在同一条里说清楚停了多久、丢了几条。那种情况，还有
+      进程整个没了、机器停了，只能靠外面的监控发现：盯看板的 /readyz（停了就是 503），或者填
+      HEARTBEAT_URL（正常时每分钟访问一次，断了由对方报警）。
+    """
+
+    def __init__(
+        self, cfg: Config, state: RuntimeState, tg: "Telegram", health: Health,
+        feed: "Optional[ChainFeed]" = None, client: Optional[httpx.AsyncClient] = None,
+    ) -> None:
+        self.cfg, self.state, self.tg, self.health = cfg, state, tg, health
+        self.feed = feed
+        self.client = client           # 只给外部心跳用；没填 HEARTBEAT_URL 就是 None
+        self.limit = cfg.health_alert_sec or HEALTH_LIMIT_SEC
+        self.bad_since: Optional[float] = None    # 这一次异常从什么时候起；None = 正常
+        self.good_since: Optional[float] = None   # 异常之后又正常了，从什么时候起
+        self.alarmed = False           # 已经够久了，算出事了
+        self.told = False              # 这一次的故障通知发出去了
+        self.tries = 0
+        self.causes: Dict[str, Tuple[str, str]] = {}   # 这一次碰到过的问题 → (中文, 英文)
+        self.recovery: Dict[str, str] = {}             # 恢复通知的正文，按语言；没送到要重试时内容不变
+        self.pinged_at = float("-inf")
+        self.ping_fails = 0
+
+    def ready(self) -> bool:
+        """/readyz 用：False = 告警已经停了够久。"""
+        return not self.alarmed
+
+    async def run(self, stop: asyncio.Event) -> None:
+        while not stop.is_set():
+            await self.check()
+            await self._ping()
+            await _sleep_or_stop(stop, HEALTH_CHECK_SEC)
+
+    async def check(self) -> None:
+        now = time.monotonic()
+        issues = self.health.issues(now, self.limit)
+        if issues:
+            if self.good_since is not None:
+                self.good_since, self.tries = None, 0
+            if self.bad_since is None:
+                self.bad_since = min(since for _, since in issues)
+            for code, _ in issues:
+                self.causes[code] = tuple(health_issue_text(code, self.health, lang) for lang in ("zh", "en"))
+            if not self.alarmed and now - self.bad_since >= self.limit:
+                self.alarmed = True
+                LOG.error("[health] 告警不正常已经 %s：%s", span_text(now - self.bad_since), self._causes("zh"))
+            # Telegram 自己不通的时候发也白发，等它恢复再说
+            if self.alarmed and not self.told and all(code != "telegram" for code, _ in issues):
+                self.told = await self._tell(lambda lang: self._fault_text(issues, lang))
+            return
+        if self.bad_since is None:
+            return
+        if self.good_since is None:
+            self.good_since, self.tries = now, 0
+        if now - self.good_since < HEALTH_RECOVER_SEC:
+            return
+        if self.alarmed:
+            if self.tries == 0:
+                LOG.warning(
+                    "[health] 告警恢复正常，之前有 %s不正常：%s", span_text(self.good_since - self.bad_since), self._causes("zh"),
+                )
+                self.recovery = {lang: self._recovery_text(lang) for lang in ("zh", "en")}
+            # 发不出去就隔一阵再试，试满一阵还不行就算了（日志里有）
+            if not await self._tell(self.recovery.__getitem__) and self.tries < 64:
+                return
+        self.bad_since = self.good_since = None
+        self.alarmed = self.told = False
+        self.tries = 0
+        self.causes = {}
+
+    async def _tell(self, text_for: Callable[[str], str]) -> bool:
+        """私聊每个管理员。有一个收到就算通知到了；没人能收就按 1、2、4、8… 次检查的间隔重试。"""
+        if self.cfg.health_alert_sec <= 0:
+            return True
+        self.tries += 1
+        if self.tries & (self.tries - 1):
+            return False
+        told = False
+        for uid in sorted(admin_ids_of(self.cfg)):
+            if self.state.is_paused_for(uid):
+                continue
+            lang = self.state.get_lang_for(uid)
+            told = await self.tg.send(text_for(lang), chat_id=uid, max_wait=30.0) is not None or told
+        return told
+
+    def _causes(self, lang: str) -> str:
+        return ("；" if lang == "zh" else "; ").join(pair[0 if lang == "zh" else 1] for pair in self.causes.values())
+
+    def _clock(self, mono: float) -> str:
+        age = time.monotonic() - mono
+        at = datetime.fromtimestamp(time.time() - age, get_display_tz(self.cfg.display_tz)[0])
+        return at.strftime("%H:%M" if age < 72000 else "%m-%d %H:%M")
+
+    def _fault_text(self, issues: List[Tuple[str, float]], lang: str) -> str:
+        zh = lang == "zh"
+        now = time.monotonic()
+        lines = ["🚨 <b>大单告警出问题了</b>" if zh else "🚨 <b>Whale alerts have a problem</b>"]
+        for code, since in issues:
+            text = html.escape(health_issue_text(code, self.health, lang))
+            lines.append(
+                f"{text}。从 {self._clock(since)} 起，已经 {span_text(now - since)}" if zh
+                else f"{text}, since {self._clock(since)} ({span_text(now - since, lang)})"
+            )
+        if any(code == "pull" for code, _ in issues) and self.feed is not None and self.feed.healthy:
+            lines.append(
+                "链上直连还在工作：最近见过的市场照常告警，没见过的会漏" if zh
+                else "The on-chain feed still works: known markets keep alerting, new ones are missed"
+            )
+        lines.append("恢复后会再发一条" if zh else "You'll get one more message when it recovers")
+        return "\n".join(lines)
+
+    def _recovery_text(self, lang: str) -> str:
+        zh = lang == "zh"
+        since, until = self.bad_since or 0.0, self.good_since or 0.0
+        span = span_text(until - since, lang)
+        lines = [
+            "✅ <b>大单告警恢复正常了</b>" if zh else "✅ <b>Whale alerts are back to normal</b>",
+            f"{self._clock(since)}–{self._clock(until)}，共 {span}：{html.escape(self._causes(lang))}" if zh
+            else f"{self._clock(since)}–{self._clock(until)} ({span}): {html.escape(self._causes(lang))}",
+        ]
+        # 起点取的是最后一次正常应答的时刻，前后脚失败的告警也算这一次的
+        lost = sum(1 for ts in list(self.health.lost_at) if ts >= since - 30)
+        if lost:
+            lines.append(f"这期间有 {lost} 条告警没发出去" if zh else f"{lost} alerts were not delivered")
+        if "pull" in self.causes and self.cfg.max_alert_age_sec > 0:
+            age = span_text(self.cfg.max_alert_age_sec, lang)
+            lines.append(
+                f"这段时间的成交，只补推了恢复前 {age}内的大单" if zh
+                else f"Of the trades made meanwhile, only those from the last {age} were alerted"
+            )
+        return "\n".join(lines)
+
+    async def _ping(self) -> None:
+        """告警正常时向 HEARTBEAT_URL 报平安；有环节不通就不报，对方过了宽限时间会报警。"""
+        now = time.monotonic()
+        if self.client is None or not self.health.pulled or now - self.pinged_at < HEARTBEAT_EVERY_SEC:
+            return
+        if self.health.issues(now, self.limit):
+            return
+        self.pinged_at = now
+        try:
+            resp = await asyncio.wait_for(self.client.get(self.cfg.heartbeat_url), timeout=15.0)
+            problem = "" if resp.status_code < 400 else f"HTTP {resp.status_code}"
+        except Exception as exc:
+            problem = type(exc).__name__   # 只留异常类型：消息里可能带着完整地址
+        if not problem:
+            self.ping_fails = 0
+            return
+        self.ping_fails += 1
+        if self.ping_fails & (self.ping_fails - 1) == 0:
+            LOG.warning("[health] 外部心跳没报上去（连续第 %d 次）：%s", self.ping_fails, problem)
+
+
 USERNAME_SAVE_EVERY_SEC = 300.0
 
 
@@ -7298,6 +7672,7 @@ async def username_saver(cfg: Config, predict: "Predict", stop: asyncio.Event) -
 
 def _make_board(
     cfg: Config, predict: "Predict", client: Optional[httpx.AsyncClient],
+    ready: Optional[Callable[[], bool]] = None,
 ) -> "Tuple[Optional[leaderboard.Board], Optional[leaderboard.BoardServer]]":
     """建网页盈亏看板。出任何问题只关看板、记日志，不影响告警。"""
     if client is None or leaderboard is None:
@@ -7325,7 +7700,7 @@ def _make_board(
             board, port=cfg.board_port, secret=board_secret_of(cfg),
             # Telegram 登录的会话每个请求都重新判断：只认 ALLOWED_USER_IDS 里的人（空名单 = 这条路不通）
             is_admin=lambda uid: bool(admins) and uid in admins,
-            password=cfg.board_password, telegram_login=bool(admins),
+            password=cfg.board_password, telegram_login=bool(admins), ready=ready,
         )
     except Exception:
         LOG.exception("[board] 看板启动失败，这次不开看板（告警照常）")
@@ -7392,6 +7767,11 @@ async def main() -> None:
     )
     if not cfg.bsc_rpc_url:
         LOG.info("链上直连没有开启（BSC_RPC_URL 没填），告警只走 Predict 接口")
+    LOG.info(
+        "[health] 告警停了%s；外部心跳%s",
+        f"超过 {span_text(cfg.health_alert_sec)} 会私聊管理员" if cfg.health_alert_sec > 0 else "不通知（HEALTH_ALERT_MINUTES=0）",
+        "已开" if cfg.heartbeat_url else "没开（HEARTBEAT_URL 没填）",
+    )
 
     # 持久化路径自检：试着原子写一个 probe 文件。Railway 没挂 volume 时会失败，
     # 提早报警避免静默丢订阅者/seen/阈值。
@@ -7477,8 +7857,12 @@ async def main() -> None:
         )
     elif cfg.board_enabled:
         LOG.error("[board] 看板模块加载失败，这次不开看板（告警照常）：%s", _LEADERBOARD_IMPORT_ERROR)
+    # - 外部心跳（填了 HEARTBEAT_URL 才有）：一分钟一个请求，不和别的连接混在一起
+    ping_client: Optional[httpx.AsyncClient] = None
+    if cfg.heartbeat_url:
+        ping_client = httpx.AsyncClient(timeout=httpx.Timeout(10.0), headers=headers, follow_redirects=True)
     async with client, predict_client, (chain_client or contextlib.nullcontext()), \
-            (board_client or contextlib.nullcontext()):
+            (board_client or contextlib.nullcontext()), (ping_client or contextlib.nullcontext()):
         perf = SpeedStats()  # 各环节耗时的滚动统计，/speed 读它
         tg = Telegram(cfg, client, perf)
         predict = Predict(cfg, predict_client, perf)
@@ -7487,8 +7871,9 @@ async def main() -> None:
         if restored:
             LOG.info("[username] 从存盘读回 %d 个钱包的显示名", restored)
         feed = ChainFeed(cfg.bsc_rpc_url, chain_client, perf) if chain_client is not None else None
+        watch = HealthWatch(cfg, state, tg, perf.health, feed, ping_client)
         # 看板要在监控开始之前建好：它先读上次的存盘、定好要回补哪一段，再接实时成交
-        board, board_server = _make_board(cfg, predict, board_client)
+        board, board_server = _make_board(cfg, predict, board_client, watch.ready)
         bot = TelegramBot(cfg, state, tg, client, predict, feed, board)
 
         def _on_chat_unreachable(chat_id: str, reason: str) -> None:
@@ -7524,6 +7909,8 @@ async def main() -> None:
         )
         # 钱包显示名缓存定期存盘
         names_task = _spawn("username_saver", lambda: username_saver(cfg, predict, stop))
+        # 告警停久了通知管理员；填了 HEARTBEAT_URL 的话顺带向外部监控报平安
+        watch_task = _spawn("health_watch", lambda: watch.run(stop))
 
         # 启动通知：每个进程只发一次。（不放在 monitor_matches 里 —— 那个任务万一被
         # _supervise 原地重启，不该再往主频道报一遍"已启动"。）
@@ -7549,7 +7936,8 @@ async def main() -> None:
         bot_task.cancel()
         summary_task.cancel()
         names_task.cancel()
-        await asyncio.gather(bot_task, summary_task, names_task, return_exceptions=True)
+        watch_task.cancel()
+        await asyncio.gather(bot_task, summary_task, names_task, watch_task, return_exceptions=True)
         try:
             # 强制同步落盘（不走 persist 的合并写）：telegram_offset 和最后几次改动马上在盘上
             state.flush_now()

@@ -6163,8 +6163,11 @@ class BoardServer:
     def __init__(
         self, board: Board, *, port: int, secret: bytes, is_admin: Callable[[int], bool],
         host: Optional[str] = None, password: str = "", telegram_login: bool = True,
+        ready: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.board = board
+        # /readyz：大单告警还通不通（bot 那边的 HealthWatch 判断），给外部监控看；不带任何细节
+        self.ready = ready
         self.port = port
         self.host = host
         self.secret = secret
@@ -6257,7 +6260,7 @@ class BoardServer:
         return method, target, headers, 0
 
     async def _serve_healthz_only(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        """主连接名额占满时的 /healthz 快速通道：避免慢连接把健康检查堵死导致平台误重启。"""
+        """主连接名额占满时的 /healthz、/readyz 快速通道：避免慢连接把健康检查堵死导致平台误重启。"""
         method, target, _headers, err = await self._read_head(reader, timeout=3.0)
         if err:
             if err == 431:
@@ -6268,10 +6271,18 @@ class BoardServer:
         if method is None or target is None:
             return
         path = urlsplit(target).path
-        if path == "/healthz" and method in ("GET", "HEAD"):
-            await self._send(writer, 200, "text/plain; charset=utf-8", b"ok", head_only=(method == "HEAD"))
+        if path in ("/healthz", "/readyz") and method in ("GET", "HEAD"):
+            await self._send_probe(writer, path, method == "HEAD")
         else:
             await self._send(writer, 503, "text/plain; charset=utf-8", b"server busy")
+
+    async def _send_probe(self, writer: asyncio.StreamWriter, path: str, head_only: bool) -> None:
+        """/healthz：进程活着就是 200。/readyz：大单告警停了是 503，给外部监控盯。"""
+        ok = path == "/healthz" or self.ready is None or self.ready()
+        await self._send(
+            writer, 200 if ok else 503, "text/plain; charset=utf-8", b"ok" if ok else b"alerts are down",
+            head_only=head_only,
+        )
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         if self._sem.locked():
@@ -6321,8 +6332,8 @@ class BoardServer:
         qmax = 12000 if path == "/api/names" else 2048     # 问名字一次带两百多个地址
         params = {k: v[0] for k, v in parse_qs(split.query[:qmax], keep_blank_values=True).items()}
         gz_ok = "gzip" in headers.get("accept-encoding", "")
-        if path == "/healthz":
-            return await self._send(writer, 200, "text/plain; charset=utf-8", b"ok", head_only=head_only)
+        if path in ("/healthz", "/readyz"):
+            return await self._send_probe(writer, path, head_only)
         secure = "; Secure" if headers.get("x-forwarded-proto", "").split(",")[0].strip() == "https" else ""
         if method == "POST":
             return await self._password_login(reader, writer, headers, secure)

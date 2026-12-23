@@ -3241,7 +3241,7 @@ CHAIN_TOKEN_CACHE_MAX = 40000
 # 两条通道互相去重用的交易哈希表各记这么多条（每秒几笔成交 → 一个多小时）。
 CHAIN_TX_MEMORY = 20000
 # 市场对象里卡片和分发用得到的字段。接口给的市场对象有 3KB 多（带长篇规则说明），表里只留这些。
-_CHAIN_MARKET_KEYS = ("id", "title", "question", "name", "slug", "urlSlug", "categorySlug")
+_CHAIN_MARKET_KEYS = ("id", "title", "question", "name", "slug", "urlSlug", "categorySlug", "marketVariant")
 # 大小盘市场的选项名（"Over 212.5"），成交方带的写法只有前半截（"Over"）
 _TOTALS_OUTCOME_RE = re.compile(r"(Over|Under) [0-9]+(?:\.[0-9]+)?")
 
@@ -3705,11 +3705,83 @@ class ChainFeed:
                 self._switch_mode(f"节点不让用{method}")
 
 
-def market_title_of(m: Dict[str, Any]) -> str:
-    mid = m.get("id") or m.get("marketId") or "?"
-    return str(
-        m.get("title") or m.get("question") or m.get("name") or f"Market {mid}"
-    )
+_SPORTS_VARIANTS = ("SPORTS_", "ESPORTS_")
+
+
+def market_title_of(market: Dict[str, Any]) -> str:
+    """盘口的标题；什么都没有返回空串。
+
+    体育 / 电竞盘口的 title 是给网页盘口列表用的缩写（"PSG"、"Spread -8.5"、"Match Winner"），单独拿出来
+    看不懂，让分盘还会读反；question 才写全了（"Will Paris Saint-Germain FC win on 2026-12-08?"）。
+    别的市场 title 就是想要的短写法（"No change"），父标题另有一行，照旧用 title。
+    """
+    title = str(market.get("title") or market.get("question") or market.get("name") or "")
+    if str(market.get("marketVariant") or "").startswith(_SPORTS_VARIANTS):
+        return str(market.get("question") or title)
+    return title
+
+
+def _team_key(name: Any) -> str:
+    return re.sub(r"[\W_]+", "", str(name or "")).casefold()
+
+
+def market_sides(market: Dict[str, Any]) -> Dict[str, set]:
+    """市场每个选项的所有叫法：{链上 token id: {"sea", "seattleseahawks", "seahawks"}}。"""
+    sides = market.get("sides")   # 链上通道记下的精简市场里已经算好了
+    if isinstance(sides, dict):
+        return sides
+    out: Dict[str, set] = {}
+    outcomes = market.get("outcomes")
+    for outcome in outcomes if isinstance(outcomes, list) else ():
+        if not isinstance(outcome, dict):
+            continue
+        names = {_team_key(outcome.get("name"))}
+        for holder in (outcome.get("variantData"), outcome):
+            team = holder.get("team") if isinstance(holder, dict) else None
+            if isinstance(team, dict):
+                names |= {_team_key(team.get("name")), _team_key(team.get("alias"))}
+        out[str(outcome.get("onChainId") or "")] = names - {""}
+    return out
+
+
+# "Spread: Celtics (-8.5)"；电竞的两边都写："Map Handicap: FUT (-1.5) vs Natus Vincere (+1.5)"
+_HANDICAP_RE = re.compile(
+    r"(?P<kind>[^:]*(?:Spread|Handicap))\s*:\s*(?P<a>.+?)\s*\((?P<line_a>[+-]?\d+(?:\.\d+)?)\)"
+    r"(?:\s+vs\.?\s+(?P<b>.+?)\s*\((?P<line_b>[+-]?\d+(?:\.\d+)?)\))?",
+    re.IGNORECASE,
+)
+
+
+def handicap_text(title: str, outcome: Dict[str, Any], sides: Dict[str, set]) -> str:
+    """让分盘里成交的那一方自己的盘口："Spread: Celtics (-8.5)" 买老鹰 → "Spread: Hawks +8.5"。
+
+    标题的让分是写给某一队的，买的是另一队时正负号要反过来。靠队名认出成交的是哪一方：题面写的队名要和
+    某一边的叫法一字不差。认不出（不是让分盘、题面用了没见过的缩写）返回空串，由调用方照原题显示，绝不猜。
+    """
+    hit = _HANDICAP_RE.fullmatch(title.strip())
+    name = str(outcome.get("name") or "").strip()
+    if hit is None or not name:
+        return ""
+
+    def signed(line: str, flip: bool = False) -> str:
+        size = line.lstrip("+-")
+        if not size.strip("0."):
+            return size  # 平手盘，没有正负
+        return ("+" if line.startswith("-") == flip else "-") + size
+
+    token = str(outcome.get("onChainId") or "")
+    mine = {_team_key(name)} | sides.get(token, set())
+    rival = set().union(*(names for key, names in sides.items() if key != token)) if token in sides else set()
+    team_a, team_b = _team_key(hit["a"]), _team_key(hit["b"])
+    is_a = team_a in mine or team_b in rival
+    is_b = team_b in mine or team_a in rival
+    if is_a == is_b:
+        return ""
+    if is_a:
+        line = signed(hit["line_a"])
+    else:
+        line = signed(hit["line_b"]) if hit["line_b"] else signed(hit["line_a"], flip=True)
+    return f"{hit['kind'].strip()}: {name} {line}"
 
 
 PRESET_AMOUNTS = (Decimal("100"), Decimal("300"), Decimal("500"), Decimal("1000"))
@@ -6098,13 +6170,7 @@ def build_match_card(
     else:
         outcome_name = "-"
 
-    raw_title = str(
-        market.get("title")
-        or market.get("question")
-        or market.get("name")
-        or event.get("marketTitle")
-        or ""
-    )
+    raw_title = market_title_of(market) or str(event.get("marketTitle") or "")
     mid = market.get("id") or event.get("marketId")
     mid_str = str(mid) if mid is not None else ""
     slug = _market_slug_of(market)
@@ -6117,6 +6183,10 @@ def build_match_card(
     title_safe = normalize_text(raw_title)
     outcome_safe = normalize_text(outcome_name)
     has_outcome = bool(outcome_name) and outcome_name != "-"
+    # 让分盘只写成交的那一方自己的盘口（"Spread: Hawks +8.5"），原题的正负号可能是写给另一队的
+    handicap = handicap_text(raw_title, outcome_raw, market_sides(market)) if isinstance(outcome_raw, dict) else ""
+    if handicap:
+        title_safe, has_outcome = normalize_text(handicap), False  # 队名已经写在里面了
     if parent_clean:
         market_block = f"📊 <b>{normalize_text(parent_clean)}</b>\n" + (
             f"{title_safe} — {outcome_safe}" if has_outcome else title_safe
@@ -7053,6 +7123,8 @@ class _MatchMonitor:
                     continue
                 if slim is None:
                     slim = {key: market[key] for key in _CHAIN_MARKET_KEYS if market.get(key) is not None}
+                    if _HANDICAP_RE.fullmatch(market_title_of(market)):
+                        slim["sides"] = market_sides(market)   # 让分卡片要靠两边的队名认正负号
                 known[token] = (
                     slim,
                     {

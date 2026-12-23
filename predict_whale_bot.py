@@ -1823,8 +1823,10 @@ TG_ALERT_MAX_WAIT_SEC = 120.0
 # 命令应答 / 按钮回调最多等这么久（秒）：再久用户早就不等了，接着等还会把这个 chat
 # 后面的命令一起拖住。超过就直接放弃这条回复（快速失败）。
 TG_INTERACTIVE_MAX_WAIT_SEC = 8.0
-# 网络异常 / 5xx 的重试次数（429 和限速排队不计）。
-TG_SEND_ATTEMPTS = 5
+# 请求确定没发出去（连接失败）/ Telegram 回 5xx 时，隔多久再试：1、2、4 秒，之后每次最多隔这么久。
+# 不限次数，只看这条消息肯等多久（告警 TG_ALERT_MAX_WAIT_SEC，命令应答 TG_INTERACTIVE_MAX_WAIT_SEC）。
+# 以前最多试 5 次，约 15 秒就放弃：Telegram 断 60 秒，这期间的告警就永久丢了一大半。
+TG_RETRY_MAX_DELAY_SEC = 5.0
 # 命令处理（每条 update 一个后台任务）最多同时在途多少个；超了长轮询先缓一缓再拉新的。
 UPDATE_MAX_IN_FLIGHT = 200
 # 退出时给正在处理的命令留多久做完（秒），之后取消。
@@ -1932,8 +1934,10 @@ class _ChatPacer:
 class Telegram:
     # 每个 chat 最多积压多少条待发告警。超了丢最旧的：告警讲究实时，一个 chat 被
     # Telegram 限流（群/频道 20 条/分钟）堵住时，与其把几分钟前的旧单排队发完，
-    # 不如保证轮到它时发出去的是最新的。30 条 ≈ 群聊限速下 90 秒的量。
+    # 不如保证轮到它时发出去的是最新的。30 条 ≈ 群聊限速下 90 秒的量；私聊每秒能发 1 条，
+    # 同样按 90 秒算（只给 30 条的话，停机补单 / Telegram 断线恢复时攒下的一批会被挤掉）。
     OUTBOX_MAX_PENDING = 30
+    OUTBOX_MAX_PENDING_PRIVATE = 90
 
     def __init__(
         self, cfg: Config, client: httpx.AsyncClient, perf: Optional[SpeedStats] = None,
@@ -1999,7 +2003,8 @@ class Telegram:
         if queue is None:
             queue = self._outbox[target] = deque()
         queue.append((text, reply_markup, silent, trace))
-        if len(queue) > self.OUTBOX_MAX_PENDING:
+        cap = self.OUTBOX_MAX_PENDING_PRIVATE if target.isdigit() else self.OUTBOX_MAX_PENDING
+        if len(queue) > cap:
             dropped_trace = queue.popleft()[3]
             if dropped_trace is not None:
                 dropped_trace.note_result(False)
@@ -2008,9 +2013,9 @@ class Telegram:
             # 1、2、4、8… 次时各提醒一次，持续拥堵也不会刷屏
             if dropped & (dropped - 1) == 0:
                 LOG.warning(
-                    "[outbox] chat %s 积压超过 %d 条（多半被 Telegram 限流），"
+                    "[outbox] chat %s 积压超过 %d 条（多半被 Telegram 限流，或者连不上 Telegram），"
                     "已丢弃最旧的告警，累计丢弃 %d 条",
-                    target, self.OUTBOX_MAX_PENDING, dropped,
+                    target, cap, dropped,
                 )
         if target not in self._outbox_workers:
             self._outbox_workers[target] = asyncio.create_task(self._drain_chat(target))
@@ -2153,7 +2158,7 @@ class Telegram:
 
         重试规则：
         - 429：按 retry_after 冷却后重发，不计入重试次数；只看总等待有没有超出 deadline。
-        - 确定没送出去的网络错误（_TG_NOT_SENT_ERRORS）和 5xx：退避重试，最多 TG_SEND_ATTEMPTS 次。
+        - 确定没送出去的网络错误（_TG_NOT_SENT_ERRORS）和 5xx：隔几秒重试，同样只看 deadline。
         - 请求已经发出、但应答没回来（读超时 / 外层总时限到点）：Telegram 很可能已经收到，
           只记日志、不重发，免得同一条告警推两遍。
         - 连接被对端直接断掉、一个字节应答都没有（RemoteProtocolError / ReadError）：最常见的是
@@ -2174,7 +2179,8 @@ class Telegram:
         target = str(payload["chat_id"])
         pacer = self._pacer_for(target)
 
-        attempts = 0  # 只数网络异常 / 5xx；429 和限速排队不计
+        attempts = 0  # 连接失败 / 5xx 的次数；429 和限速排队不计
+        first_try = time.monotonic()
         dropped_conn_retried = False
         while True:
             # 1) 这个 chat 自己的节奏 + 上一次 429 要求的冷却
@@ -2204,7 +2210,8 @@ class Telegram:
                 )
             except _TG_NOT_SENT_ERRORS as exc:
                 attempts += 1
-                LOG.warning("Telegram sendMessage 连接失败（请求没发出去，第 %d 次）: %r", attempts, exc)
+                if attempts & (attempts - 1) == 0:  # 1、2、4、8… 次时各记一行，断得久也不刷屏
+                    LOG.warning("Telegram sendMessage 连接失败（请求没发出去，第 %d 次）: %r", attempts, exc)
                 if not await self._backoff(attempts, deadline):
                     break
                 continue
@@ -2241,7 +2248,8 @@ class Telegram:
 
             if 500 <= resp.status_code < 600:
                 attempts += 1
-                LOG.warning("Telegram %s，重试", resp.status_code)
+                if attempts & (attempts - 1) == 0:
+                    LOG.warning("Telegram sendMessage 返回 %s，稍后重试（第 %d 次）", resp.status_code, attempts)
                 if not await self._backoff(attempts, deadline):
                     break
                 continue
@@ -2282,16 +2290,17 @@ class Telegram:
             except Exception:
                 return None
 
-        LOG.error("Telegram sendMessage 多次重试仍失败，丢弃消息")
+        LOG.error(
+            "Telegram 一直发不出去（试了 %d 次、%.0f 秒），放弃发给 chat %s 的这条消息",
+            attempts, time.monotonic() - first_try, target,
+        )
         return None
 
     @staticmethod
     async def _backoff(attempts: int, deadline: float) -> bool:
-        """网络异常 / 5xx 之后的退避（1、2、4、8… 秒，最多 10 秒）。次数用完或者等完会超出
-        deadline 就返回 False（不再重试）。"""
-        if attempts >= TG_SEND_ATTEMPTS:
-            return False
-        delay = min(2 ** (attempts - 1), 10)
+        """连接失败 / 5xx 之后等一会儿再试（1、2、4 秒，之后每次 TG_RETRY_MAX_DELAY_SEC 秒）。
+        等完会超出 deadline 就返回 False（不再重试）。"""
+        delay = min(2.0 ** min(attempts - 1, 6), TG_RETRY_MAX_DELAY_SEC)
         if time.monotonic() + delay > deadline:
             return False
         await asyncio.sleep(delay)
